@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod backup;
 pub mod deploy;
 pub mod discovery;
 pub mod hosts;
@@ -16,6 +17,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub use audit::{AuditRecord, AuditRepo, NewAuditEntry};
+pub use backup::{
+    BackupRecord, BackupRepo, CleanupItem, CleanupPlanRecord, CleanupPlanRepo, NewBackup,
+};
 pub use deploy::{
     DeploymentProgress, DeploymentRecord, DeploymentRepo, NewDeployment, SecretMetadata, SecretRepo,
 };

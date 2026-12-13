@@ -500,6 +500,73 @@ export async function rollbackDeployment(
   );
 }
 
+export interface BackupView {
+  id: string;
+  kind: string;
+  target_name: string;
+  artifact_path: string;
+  size_bytes: number;
+  sha256_hex: string;
+  restore_verified: boolean;
+  restore_verified_at: string | null;
+  state: string;
+  created_by: string;
+  created_at: string;
+}
+
+export interface CleanupPlanView {
+  id: string;
+  items: Array<{
+    id: string;
+    kind: string;
+    path_or_target: string;
+    estimated_bytes: number;
+    risk: string;
+    reason: string;
+    protected: boolean;
+  }>;
+  estimated_bytes: number;
+  expires_at: string;
+  state: string;
+  created_at: string;
+}
+
+export async function listBackups(signal?: AbortSignal): Promise<{ backups: BackupView[] }> {
+  return apiFetch<{ backups: BackupView[] }>('/api/v1/backups', { signal });
+}
+
+export async function createBackup(label = 'rustops-panel'): Promise<{ backup: BackupView }> {
+  return apiFetch<{ backup: BackupView }>('/api/v1/backups', {
+    method: 'POST',
+    body: JSON.stringify({ label }),
+  });
+}
+
+export async function verifyBackupRestore(
+  id: string,
+): Promise<{ verified: boolean; detail: string; backup: BackupView }> {
+  return apiFetch<{ verified: boolean; detail: string; backup: BackupView }>(
+    `/api/v1/backups/${encodeURIComponent(id)}/verify-restore`,
+    { method: 'POST', body: JSON.stringify({}) },
+  );
+}
+
+export async function createCleanupPlan(): Promise<{ plan: CleanupPlanView }> {
+  return apiFetch<{ plan: CleanupPlanView }>('/api/v1/cleanup/plan', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function executeCleanupPlan(
+  planId: string,
+): Promise<{ executed: boolean; removed_count: number; reclaimed_bytes: number }> {
+  return apiFetch<{ executed: boolean; removed_count: number; reclaimed_bytes: number }>(
+    '/api/v1/cleanup/execute',
+    { method: 'POST', body: JSON.stringify({ plan_id: planId, confirm: true }) },
+  );
+}
+
 export async function listAudit(
   limit = 50,
   offset = 0,

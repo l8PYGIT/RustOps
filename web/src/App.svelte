@@ -15,6 +15,7 @@
     type User,
   } from './lib/api';
   import Audit from './routes/Audit.svelte';
+  import Backups from './routes/Backups.svelte';
   import Deployments from './routes/Deployments.svelte';
   import Discovery from './routes/Discovery.svelte';
   import Jobs from './routes/Jobs.svelte';
@@ -22,7 +23,7 @@
   import Overview from './routes/Overview.svelte';
   import Services from './routes/Services.svelte';
 
-  type Route = 'overview' | 'discovery' | 'services' | 'deployments' | 'jobs' | 'audit';
+  type Route = 'overview' | 'discovery' | 'services' | 'deployments' | 'backups' | 'jobs' | 'audit';
   type AuthPhase = 'checking' | 'unauthenticated' | 'authenticated' | 'error';
 
   const ROUTE_PATHS: Record<Route, string> = {
@@ -30,6 +31,7 @@
     discovery: '/discovery',
     services: '/services',
     deployments: '/deployments',
+    backups: '/backups',
     jobs: '/jobs',
     audit: '/audit',
   };
@@ -38,6 +40,7 @@
     if (pathname.startsWith('/discovery')) return 'discovery';
     if (pathname.startsWith('/services')) return 'services';
     if (pathname.startsWith('/deployments')) return 'deployments';
+    if (pathname.startsWith('/backups')) return 'backups';
     if (pathname.startsWith('/jobs')) return 'jobs';
     if (pathname.startsWith('/audit')) return 'audit';
     return 'overview';
@@ -264,7 +267,7 @@
             </span>
             <div class="min-w-0">
               <div class="text-sm font-semibold leading-tight truncate">RustOps</div>
-              <div class="text-[11px] tabular-nums" style="color: var(--muted);">v0.4 Git & Deploy</div>
+              <div class="text-[11px] tabular-nums" style="color: var(--muted);">v0.5 Backups & Cleanup</div>
             </div>
           </div>
         </div>
@@ -313,6 +316,17 @@
             class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
           >
             Deployments
+          </a>
+          <a
+            href="/backups"
+            onclick={(e) => {
+              e.preventDefault();
+              navigate('backups');
+            }}
+            aria-current={activeRoute === 'backups' ? 'page' : undefined}
+            class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
+          >
+            Backups
           </a>
           <a
             href="/jobs"
@@ -380,6 +394,8 @@
         <Services {subscribeSse} />
       {:else if activeRoute === 'deployments'}
         <Deployments {subscribeSse} />
+      {:else if activeRoute === 'backups'}
+        <Backups />
       {:else if activeRoute === 'jobs'}
         <Jobs {sseStatus} {subscribeSse} />
       {:else}

@@ -1,6 +1,7 @@
 pub mod agent_client;
 pub mod api;
 pub mod auth;
+pub mod backup;
 pub mod config;
 pub mod crypto;
 pub mod db;

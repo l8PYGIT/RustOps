@@ -73,6 +73,17 @@ enum Commands {
         /// Deployment ID
         deployment_id: String,
     },
+    /// Manage backups and isolated restore verification drills
+    Backup {
+        #[command(subcommand)]
+        command: BackupCommands,
+    },
+    /// Generate a safe dry-run cleanup plan
+    Cleanup {
+        /// Generate dry-run cleanup plan without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Inspect background jobs
     Jobs {
         #[command(subcommand)]
@@ -114,6 +125,19 @@ enum ServiceCommands {
     Stop { id: String },
     /// Restart an adopted/managed service
     Restart { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupCommands {
+    /// List recorded backups
+    List,
+    /// Create a WAL-safe online SQLite backup
+    Create {
+        #[arg(long, default_value = "rustops-panel")]
+        label: String,
+    },
+    /// Run isolated checksum + integrity_check restore drill
+    Verify { id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -246,6 +270,35 @@ async fn main() -> ExitCode {
                 "rollback",
             )
             .await
+        }
+        Commands::Backup { command } => match command {
+            BackupCommands::List => run_simple_get(&client, "/api/v1/backups", "backup list").await,
+            BackupCommands::Create { label } => {
+                run_post_body(
+                    &client,
+                    "/api/v1/backups",
+                    serde_json::json!({ "label": label }),
+                    "backup create",
+                )
+                .await
+            }
+            BackupCommands::Verify { id } => {
+                run_simple_post(
+                    &client,
+                    &format!("/api/v1/backups/{id}/verify-restore"),
+                    "backup verify",
+                )
+                .await
+            }
+        },
+        Commands::Cleanup { dry_run } => {
+            if !dry_run {
+                eprintln!(
+                    "safety gate: pass `--dry-run` to generate a cleanup plan before executing via API/UI"
+                );
+                return ExitCode::FAILURE;
+            }
+            run_simple_post(&client, "/api/v1/cleanup/plan", "cleanup --dry-run").await
         }
         Commands::Jobs { command } => match command {
             JobsCommands::List { limit } => run_jobs_list(&client, limit).await,
@@ -642,6 +695,46 @@ async fn run_services_list(client: &CliClient) -> ExitCode {
         }
         Err(err) => {
             print_client_error("service list", client.socket_path(), &err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_simple_get(client: &CliClient, path: &str, label: &str) -> ExitCode {
+    match client.get_json::<serde_json::Value>(path).await {
+        Ok(val) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_client_error(label, client.socket_path(), &err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_post_body(
+    client: &CliClient,
+    path: &str,
+    body: serde_json::Value,
+    label: &str,
+) -> ExitCode {
+    match client
+        .post_json::<serde_json::Value>(path, Some(&body))
+        .await
+    {
+        Ok(val) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_client_error(label, client.socket_path(), &err);
             ExitCode::FAILURE
         }
     }

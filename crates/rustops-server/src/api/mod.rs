@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod auth;
+pub mod backup;
 pub mod deploy;
 pub mod discovery;
 pub mod events;
@@ -189,6 +190,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/services/{id}/metrics",
             get(services::get_service_metrics),
+        )
+        .route(
+            "/api/v1/backups",
+            get(backup::list_backups).post(backup::create_backup),
+        )
+        .route(
+            "/api/v1/backups/{id}/verify-restore",
+            post(backup::verify_backup_restore),
+        )
+        .route("/api/v1/cleanup/plans", get(backup::list_cleanup_plans))
+        .route("/api/v1/cleanup/plan", post(backup::create_cleanup_plan))
+        .route(
+            "/api/v1/cleanup/execute",
+            post(backup::execute_cleanup_plan),
         )
         .route("/api/v1/jobs", get(jobs::list_jobs))
         .route("/api/v1/jobs/{id}", get(jobs::get_job))
