@@ -2,8 +2,9 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#09090b" />
     <title>RustOps</title>
     <script>
       (function () {
@@ -14,6 +15,10 @@
           var meta = document.querySelector('meta[name="color-scheme"]');
           if (meta) {
             meta.setAttribute('content', theme);
+          }
+          var themeMeta = document.querySelector('meta[name="theme-color"]');
+          if (themeMeta) {
+            themeMeta.setAttribute('content', theme === 'light' ? '#f8fafc' : '#09090b');
           }
         } catch (e) {
           document.documentElement.dataset.theme = 'dark';

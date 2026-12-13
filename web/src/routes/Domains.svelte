@@ -52,7 +52,9 @@
   let errorMessage = $state<string | null>(null);
   let feedback = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  // Add / Edit Site form state
+  // Managed Sites toolbar & composer state
+  let searchQuery = $state('');
+  let showComposer = $state(false);
   let editingDomain = $state<string | null>(null);
   let newDomain = $state('');
   let newUpstream = $state('http://127.0.0.1:8000');
@@ -97,8 +99,28 @@
 
   let projectById = $derived(new Map(projects.map((p) => [p.id, p])));
 
+  let tlsCount = $derived(domains.filter((d) => d.ssl_enabled).length);
+
+  let filteredDomains = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return domains;
+    return domains.filter((d) => {
+      const linked = d.project_id ? projectById.get(d.project_id)?.slug ?? '' : '';
+      return (
+        d.domain.toLowerCase().includes(q) ||
+        d.upstream.toLowerCase().includes(q) ||
+        d.ssl_mode.toLowerCase().includes(q) ||
+        linked.toLowerCase().includes(q)
+      );
+    });
+  });
+
   let legacyCandidates = $derived(
     (legacyScan?.files ?? []).filter((f) => !f.is_rustops_managed && f.sites.length > 0),
+  );
+
+  let hasWildcardDefaults = $derived(
+    Boolean((settings?.default_ssl_cert_path || cfgCertPath) && (settings?.default_ssl_key_path || cfgKeyPath)),
   );
 
   function hydrateSettingsForm(s: NginxSettingsView) {
@@ -217,6 +239,18 @@
     }
   }
 
+  function openNewDomainComposer() {
+    editingDomain = null;
+    newDomain = '';
+    newUpstream = 'http://127.0.0.1:8000';
+    newProjectId = '';
+    newIssueCert = false;
+    applySettingsDefaultsToSiteForm(settings);
+    showComposer = true;
+    activeTab = 'sites';
+    feedback = null;
+  }
+
   function handleProjectPickerChange(projectId: string) {
     newProjectId = projectId;
     const proj = projectById.get(projectId);
@@ -243,11 +277,13 @@
     newMaxBodySize = d.client_max_body_size ?? '20m';
     newReadTimeout = d.proxy_read_timeout_secs || 120;
     newIssueCert = false;
+    showComposer = true;
     activeTab = 'sites';
     feedback = null;
   }
 
-  function cancelEdit() {
+  function closeComposer() {
+    showComposer = false;
     editingDomain = null;
     newDomain = '';
     newProjectId = '';
@@ -278,11 +314,9 @@
       });
       feedback = {
         kind: 'ok',
-        text: `Applied ${res.domain.domain} -> ${res.domain.upstream} (${res.domain.ssl_mode.toUpperCase()}, ${res.reloaded ? 'Nginx reloaded' : 'saved'}).`,
+        text: `Applied ${res.domain.domain} → ${res.domain.upstream} (${res.domain.ssl_mode.toUpperCase()}, ${res.reloaded ? 'Nginx reloaded' : 'saved'}).`,
       };
-      editingDomain = null;
-      newDomain = '';
-      newIssueCert = false;
+      closeComposer();
       await loadAll(true);
     } catch (err) {
       feedback = {
@@ -347,8 +381,8 @@
         base_domain: cfgBaseDomain.trim() || null,
         auto_subdomain_enabled: cfgAutoEnabled,
         default_ssl_mode: cfgSslMode,
-        default_ssl_cert_path: cfgSslMode === 'custom' ? cfgCertPath.trim() || null : cfgCertPath.trim() || null,
-        default_ssl_key_path: cfgSslMode === 'custom' ? cfgKeyPath.trim() || null : cfgKeyPath.trim() || null,
+        default_ssl_cert_path: cfgCertPath.trim() || null,
+        default_ssl_key_path: cfgKeyPath.trim() || null,
         default_force_https: cfgForceHttps,
         default_websocket: cfgWebsocket,
         default_proxy_buffering: !cfgDisableBuffering,
@@ -372,6 +406,14 @@
       };
     } finally {
       savingSettings = false;
+    }
+  }
+
+  function setAllDraftsSelected(filePath: string, selected: boolean) {
+    const list = migrationDrafts[filePath];
+    if (!list) return;
+    for (const item of list) {
+      item.selected = selected;
     }
   }
 
@@ -432,9 +474,9 @@
   }
 
   function sslBadgeLabel(mode: NginxSslMode): string {
-    if (mode === 'custom') return 'Custom / Wildcard TLS';
+    if (mode === 'custom') return 'Wildcard / Custom TLS';
     if (mode === 'certbot') return 'Certbot TLS';
-    return 'HTTP';
+    return 'HTTP Only';
   }
 
   function sslBadgeStyle(mode: NginxSslMode): string {
@@ -451,66 +493,119 @@
 </script>
 
 <section class="space-y-6" aria-labelledby="domains-heading">
-  <header class="flex flex-wrap items-center justify-between gap-4">
-    <div>
-      <h1 id="domains-heading" class="text-xl font-semibold tracking-tight">Nginx Manager & Domains</h1>
-      <p class="text-sm mt-0.5" style="color: var(--muted);">
-        Managed <code class="mono-tabular text-xs">/etc/nginx/conf.d/rustops-*.conf</code> sites, auto-subdomains, Certbot SSL, and atomic legacy migration.
+  <!-- Page Header -->
+  <header class="flex flex-wrap items-start justify-between gap-4">
+    <div class="space-y-1">
+      <h1 id="domains-heading" class="text-xl font-semibold tracking-tight">Nginx Manager &amp; Domains</h1>
+      <p class="text-sm" style="color: var(--muted);">
+        Reverse-proxy routing in <code class="mono-tabular text-xs">/etc/nginx/conf.d/</code>, automatic project subdomains, TLS certificates, and atomic legacy migration.
       </p>
     </div>
 
-    <div class="flex items-center gap-2">
+    <div class="flex flex-wrap items-center gap-2">
       <button
         type="button"
-        class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
+        class="btn-secondary rounded-lg px-3 py-2 text-xs font-medium"
         onclick={() => loadAll()}
       >
         Refresh
       </button>
+      <button
+        type="button"
+        class="btn-primary rounded-lg px-3.5 py-2 text-xs font-medium"
+        onclick={() => (showComposer && !editingDomain ? closeComposer() : openNewDomainComposer())}
+      >
+        {showComposer && !editingDomain ? 'Close Form' : '+ Add Domain'}
+      </button>
     </div>
   </header>
 
-  <div class="panel-card px-5 py-3.5 text-xs flex flex-wrap items-center justify-between gap-3">
-    <div class="flex flex-wrap items-center gap-3">
-      <div>
-        <span class="font-medium">Auto-Subdomain:</span>
+  <!-- Compact Summary Strip -->
+  <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+    <div class="panel-card p-4 flex items-center justify-between gap-3">
+      <div class="space-y-0.5">
+        <div class="text-xs font-medium" style="color: var(--muted);">Managed Sites</div>
+        <div class="text-xl font-semibold tabular-nums">{domains.length}</div>
+        <div class="text-[11px] tabular-nums" style="color: var(--muted);">
+          {tlsCount} HTTPS · {Math.max(0, domains.length - tlsCount)} HTTP
+        </div>
+      </div>
+      <span
+        class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border"
+        style="background-color: var(--surface-elevated); color: var(--muted);"
+        aria-hidden="true"
+      >
+        <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18" />
+        </svg>
+      </span>
+    </div>
+
+    <div class="panel-card p-4 flex items-center justify-between gap-3">
+      <div class="min-w-0 space-y-0.5">
+        <div class="text-xs font-medium" style="color: var(--muted);">Auto-Subdomain</div>
         {#if settings?.auto_subdomain_enabled && settings.base_domain}
-          <span class="ml-1.5 mono-tabular font-medium" style="color: var(--ok);">
+          <div class="text-sm font-semibold mono-tabular truncate" style="color: var(--ok);">
             *.{settings.base_domain}
-          </span>
-          <span class="ml-1" style="color: var(--muted);">({sslBadgeLabel(settings.default_ssl_mode)})</span>
+          </div>
+          <div class="text-[11px] truncate" style="color: var(--muted);">
+            {sslBadgeLabel(settings.default_ssl_mode)}
+          </div>
         {:else}
-          <span class="ml-1.5" style="color: var(--muted);">Disabled</span>
+          <div class="text-sm font-semibold">Disabled</div>
+          <div class="text-[11px]" style="color: var(--muted);">Manual domain setup</div>
         {/if}
       </div>
-      {#if sslStatus}
-        <span style="color: var(--border);">|</span>
-        <div>
-          <span class="font-medium">Certbot:</span>
-          <span class="ml-1.5 wrap-anywhere" style="color: var(--muted);">{sslStatus.detail}</span>
-        </div>
-      {/if}
+      <button
+        type="button"
+        class="btn-secondary rounded-md px-2.5 py-1 text-[11px] font-medium shrink-0"
+        onclick={() => (activeTab = 'defaults')}
+      >
+        Configure
+      </button>
     </div>
-    <div class="flex items-center gap-2">
-      {#if sslStatus}
-        <span
-          class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap"
-          style={sslStatus.certbot_available
-            ? 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);'
-            : 'background-color: var(--surface-elevated); color: var(--muted);'}
+
+    <div class="panel-card p-4 flex items-center justify-between gap-3">
+      <div class="min-w-0 space-y-0.5">
+        <div class="text-xs font-medium" style="color: var(--muted);">SSL &amp; Legacy Configs</div>
+        {#if legacyCandidates.length > 0}
+          <div class="text-sm font-semibold" style="color: var(--warn);">
+            {legacyCandidates.length} legacy file{legacyCandidates.length === 1 ? '' : 's'}
+          </div>
+        {:else}
+          <div class="text-sm font-semibold" style={sslStatus?.certbot_available ? 'color: var(--ok);' : ''}>
+            {sslStatus?.certbot_available ? 'Certbot Ready' : 'Nginx Clean'}
+          </div>
+        {/if}
+        <div class="text-[11px] truncate" title={sslStatus?.detail ?? ''} style="color: var(--muted);">
+          {sslStatus?.detail ?? 'Ready to scan /etc/nginx'}
+        </div>
+      </div>
+      {#if legacyCandidates.length > 0}
+        <button
+          type="button"
+          class="btn-secondary rounded-md px-2.5 py-1 text-[11px] font-medium shrink-0"
+          onclick={() => (activeTab = 'migrate')}
         >
-          {sslStatus.certbot_available ? 'Certbot Ready' : 'No Certbot'}
-        </span>
+          Migrate →
+        </button>
       {/if}
     </div>
   </div>
 
-  <div class="flex flex-wrap items-center gap-1 border-b pb-2" role="tablist" aria-label="Nginx sections">
+  <!-- Segmented Pill Tabs -->
+  <div
+    class="inline-flex flex-wrap items-center gap-1 rounded-xl border p-1 w-full sm:w-auto"
+    style="background-color: var(--surface);"
+    role="tablist"
+    aria-label="Nginx sections"
+  >
     <button
       type="button"
       role="tab"
       aria-selected={activeTab === 'sites'}
-      class="rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors"
+      class="flex-1 sm:flex-none rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors"
       style={activeTab === 'sites'
         ? 'background-color: var(--accent); color: var(--accent-text);'
         : 'color: var(--muted);'}
@@ -522,7 +617,7 @@
       type="button"
       role="tab"
       aria-selected={activeTab === 'defaults'}
-      class="rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors"
+      class="flex-1 sm:flex-none rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors"
       style={activeTab === 'defaults'
         ? 'background-color: var(--accent); color: var(--accent-text);'
         : 'color: var(--muted);'}
@@ -534,7 +629,7 @@
       type="button"
       role="tab"
       aria-selected={activeTab === 'migrate'}
-      class="rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors inline-flex items-center gap-1.5"
+      class="flex-1 sm:flex-none rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors inline-flex items-center justify-center gap-1.5"
       style={activeTab === 'migrate'
         ? 'background-color: var(--accent); color: var(--accent-text);'
         : 'color: var(--muted);'}
@@ -543,10 +638,10 @@
       <span>Migrate Legacy Nginx</span>
       {#if legacyCandidates.length > 0}
         <span
-          class="rounded-full px-1.5 py-0.2 text-[10px] font-semibold mono-tabular"
+          class="rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none mono-tabular"
           style={activeTab === 'migrate'
-            ? 'background-color: rgba(255,255,255,0.2);'
-            : 'background-color: var(--warn-bg, var(--surface-elevated)); color: var(--warn, var(--text));'}
+            ? 'background-color: rgba(255,255,255,0.22);'
+            : 'background-color: var(--warn-bg); color: var(--warn);'}
         >
           {legacyCandidates.length}
         </span>
@@ -557,193 +652,237 @@
   {#if feedback}
     <div
       role={feedback.kind === 'err' ? 'alert' : 'status'}
-      class="rounded-md border px-4 py-3 text-sm wrap-anywhere"
+      class="rounded-lg border px-4 py-3 text-sm flex items-start justify-between gap-3 wrap-anywhere"
       style={feedback.kind === 'ok'
         ? 'background-color: var(--ok-bg); border-color: var(--ok-border);'
         : 'background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);'}
     >
-      {feedback.text}
+      <span>{feedback.text}</span>
+      <button
+        type="button"
+        class="text-xs opacity-75 hover:opacity-100 shrink-0 px-1"
+        aria-label="Dismiss notification"
+        onclick={() => (feedback = null)}
+      >
+        ✕
+      </button>
     </div>
   {/if}
 
   {#if activeTab === 'sites'}
-    <form class="panel-card p-5 space-y-4" onsubmit={handleSubmitSite}>
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <h2 class="text-sm font-semibold">
-          {editingDomain ? `Edit Site: ${editingDomain}` : 'Add Nginx Site'}
-        </h2>
-        {#if editingDomain}
+    <!-- Collapsible Add / Edit Composer -->
+    {#if showComposer}
+      <form class="panel-card p-5 space-y-5" onsubmit={handleSubmitSite}>
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
+          <div>
+            <h2 class="text-sm font-semibold">
+              {editingDomain ? `Edit Nginx Site: ${editingDomain}` : 'Add Nginx Site'}
+            </h2>
+            <p class="text-xs mt-0.5" style="color: var(--muted);">
+              Writes an isolated <code class="mono-tabular">rustops-*.conf</code> file, validates with <code class="mono-tabular">nginx -t</code>, and reloads cleanly.
+            </p>
+          </div>
           <button
             type="button"
-            class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
-            onclick={cancelEdit}
+            class="btn-secondary rounded-lg px-2.5 py-1 text-xs font-medium"
+            onclick={closeComposer}
           >
-            Cancel Edit
+            Cancel
           </button>
-        {/if}
-      </div>
+        </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
-        <div>
-          <label for="project-picker" class="block text-xs font-medium mb-1" style="color: var(--muted);">
-            Link Project (optional)
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div>
+            <label for="project-picker" class="block text-xs font-medium mb-1.5" style="color: var(--muted);">
+              Project (optional autofill)
+            </label>
+            <select
+              id="project-picker"
+              value={newProjectId}
+              onchange={(e) => handleProjectPickerChange(e.currentTarget.value)}
+              class="field-input"
+            >
+              <option value="">Standalone / External service</option>
+              {#each projects as p (p.id)}
+                <option value={p.id}>{p.name} ({p.slug}{p.port ? ` :${p.port}` : ''})</option>
+              {/each}
+            </select>
+          </div>
+
+          <div>
+            <label for="domain-input" class="block text-xs font-medium mb-1.5" style="color: var(--muted);">
+              Domain Name
+            </label>
+            <input
+              id="domain-input"
+              type="text"
+              required
+              autocapitalize="none"
+              autocorrect="off"
+              placeholder={settings?.base_domain ? `app.${settings.base_domain}` : 'app.example.com'}
+              bind:value={newDomain}
+              class="field-input mono-tabular"
+            />
+          </div>
+
+          <div>
+            <label for="upstream-input" class="block text-xs font-medium mb-1.5" style="color: var(--muted);">
+              Loopback Upstream
+            </label>
+            <input
+              id="upstream-input"
+              type="text"
+              required
+              autocapitalize="none"
+              autocorrect="off"
+              placeholder="http://127.0.0.1:8000"
+              bind:value={newUpstream}
+              class="field-input mono-tabular"
+            />
+          </div>
+        </div>
+
+        <!-- SSL Mode Selector Cards -->
+        <div class="space-y-2.5">
+          <label for="ssl-mode-select" class="block text-xs font-medium" style="color: var(--muted);">
+            TLS / SSL Certificate Mode
           </label>
-          <select
-            id="project-picker"
-            value={newProjectId}
-            onchange={(e) => handleProjectPickerChange(e.currentTarget.value)}
-            class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
-            style="background-color: var(--bg); color: var(--text);"
-          >
-            <option value="">Standalone / External service</option>
-            {#each projects as p (p.id)}
-              <option value={p.id}>{p.name} ({p.slug}{p.port ? ` :${p.port}` : ''})</option>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            {#each [
+              { id: 'custom', title: 'Wildcard / Custom Cert', desc: 'Instant HTTPS via shared .crt/.key' },
+              { id: 'certbot', title: "Certbot (Let's Encrypt)", desc: 'Automatic HTTP-01 certificate' },
+              { id: 'http', title: 'HTTP Only', desc: 'Port 80 without TLS' },
+            ] as opt (opt.id)}
+              <button
+                type="button"
+                class="rounded-lg border p-3 text-left transition-colors"
+                style={newSslMode === opt.id
+                  ? 'background-color: var(--accent-soft); border-color: var(--accent-border);'
+                  : 'background-color: var(--bg);'}
+                onclick={() => (newSslMode = opt.id as NginxSslMode)}
+              >
+                <div class="text-xs font-semibold">{opt.title}</div>
+                <div class="text-[11px] mt-0.5" style="color: var(--muted);">{opt.desc}</div>
+              </button>
             {/each}
-          </select>
-        </div>
-
-        <div>
-          <label for="domain-input" class="block text-xs font-medium mb-1" style="color: var(--muted);">Domain</label>
-          <input
-            id="domain-input"
-            type="text"
-            required
-            placeholder={settings?.base_domain ? `app.${settings.base_domain}` : 'app.example.com'}
-            bind:value={newDomain}
-            class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
-            style="background-color: var(--bg); color: var(--text);"
-          />
-        </div>
-
-        <div>
-          <label for="upstream-input" class="block text-xs font-medium mb-1" style="color: var(--muted);">
-            Loopback Upstream
-          </label>
-          <input
-            id="upstream-input"
-            type="text"
-            required
-            placeholder="http://127.0.0.1:8000"
-            bind:value={newUpstream}
-            class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
-            style="background-color: var(--bg); color: var(--text);"
-          />
-        </div>
-
-        <div>
-          <label for="ssl-mode-select" class="block text-xs font-medium mb-1" style="color: var(--muted);">
-            SSL Mode
-          </label>
-          <select
-            id="ssl-mode-select"
-            bind:value={newSslMode}
-            class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
-            style="background-color: var(--bg); color: var(--text);"
-          >
-            <option value="http">HTTP Only (Port 80)</option>
+          </div>
+          <select id="ssl-mode-select" bind:value={newSslMode} class="sr-only" aria-label="SSL Mode">
+            <option value="http">HTTP Only</option>
             <option value="custom">Custom / Wildcard Cert</option>
             <option value="certbot">Certbot (Let's Encrypt)</option>
           </select>
         </div>
-      </div>
 
-      {#if newSslMode === 'custom'}
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <div>
-            <label for="ssl-cert-path" class="block text-xs font-medium mb-1" style="color: var(--muted);">
-              SSL Certificate Path
-            </label>
-            <input
-              id="ssl-cert-path"
-              type="text"
-              required
-              placeholder="/etc/ssl/certs/l8py.crt"
-              bind:value={newSslCertPath}
-              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
-              style="background-color: var(--bg); color: var(--text);"
-            />
+        {#if newSslMode === 'custom'}
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label for="ssl-cert-path" class="block text-xs font-medium mb-1.5" style="color: var(--muted);">
+                SSL Certificate Path
+              </label>
+              <input
+                id="ssl-cert-path"
+                type="text"
+                required
+                placeholder="/etc/ssl/certs/l8py.crt"
+                bind:value={newSslCertPath}
+                class="field-input mono-tabular"
+              />
+            </div>
+            <div>
+              <label for="ssl-key-path" class="block text-xs font-medium mb-1.5" style="color: var(--muted);">
+                SSL Private Key Path
+              </label>
+              <input
+                id="ssl-key-path"
+                type="text"
+                required
+                placeholder="/etc/ssl/private/l8py.key"
+                bind:value={newSslKeyPath}
+                class="field-input mono-tabular"
+              />
+            </div>
           </div>
-          <div>
-            <label for="ssl-key-path" class="block text-xs font-medium mb-1" style="color: var(--muted);">
-              SSL Private Key Path
-            </label>
-            <input
-              id="ssl-key-path"
-              type="text"
-              required
-              placeholder="/etc/ssl/private/l8py.key"
-              bind:value={newSslKeyPath}
-              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
-              style="background-color: var(--bg); color: var(--text);"
-            />
-          </div>
-        </div>
-      {/if}
+        {:else if newSslMode === 'certbot'}
+          <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
+            <input type="checkbox" bind:checked={newIssueCert} />
+            <span>Run Certbot to issue a fresh Let's Encrypt certificate before activating HTTPS</span>
+          </label>
+        {/if}
 
-      <div class="grid grid-cols-1 md:grid-cols-5 gap-3 items-end">
-        <div>
-          <label for="max-body-size" class="block text-xs font-medium mb-1" style="color: var(--muted);">
-            Max Upload Size
-          </label>
-          <input
-            id="max-body-size"
-            type="text"
-            placeholder="20m"
-            bind:value={newMaxBodySize}
-            class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
-            style="background-color: var(--bg); color: var(--text);"
-          />
+        <details class="rounded-lg border px-4 py-3" style="background-color: var(--bg);">
+          <summary class="text-xs font-medium" style="color: var(--muted);">
+            Advanced Proxy Options ({newWebsocket ? 'WebSocket ON' : 'WebSocket OFF'} · {newMaxBodySize || 'default'} · {newReadTimeout}s)
+          </summary>
+          <div class="mt-4 space-y-4">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label for="max-body-size" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+                  Max Upload Size
+                </label>
+                <input
+                  id="max-body-size"
+                  type="text"
+                  placeholder="20m"
+                  bind:value={newMaxBodySize}
+                  class="field-input mono-tabular"
+                />
+              </div>
+              <div>
+                <label for="read-timeout" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+                  Proxy Read Timeout (seconds)
+                </label>
+                <input
+                  id="read-timeout"
+                  type="number"
+                  min="5"
+                  max="3600"
+                  bind:value={newReadTimeout}
+                  class="field-input mono-tabular"
+                />
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-5 text-xs">
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" bind:checked={newWebsocket} />
+                <span>WebSocket Upgrade</span>
+              </label>
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" bind:checked={newDisableBuffering} />
+                <span>Disable Buffering (SSE / bots)</span>
+              </label>
+              {#if newSslMode !== 'http'}
+                <label class="inline-flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" bind:checked={newForceHttps} />
+                  <span>Force HTTP → HTTPS redirect</span>
+                </label>
+              {/if}
+            </div>
+          </div>
+        </details>
+
+        <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            class="btn-secondary rounded-lg px-3.5 py-2 text-xs font-medium"
+            onclick={closeComposer}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            class="btn-primary rounded-lg px-4 py-2 text-xs font-medium disabled:opacity-60"
+            disabled={submitting}
+          >
+            {submitting ? 'Validating with nginx -t…' : editingDomain ? 'Update Site' : 'Apply Domain'}
+          </button>
         </div>
-        <div>
-          <label for="read-timeout" class="block text-xs font-medium mb-1" style="color: var(--muted);">
-            Proxy Timeout (s)
-          </label>
-          <input
-            id="read-timeout"
-            type="number"
-            min="5"
-            max="3600"
-            bind:value={newReadTimeout}
-            class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
-            style="background-color: var(--bg); color: var(--text);"
-          />
-        </div>
-        <div class="md:col-span-2 flex flex-wrap items-center gap-4 text-xs py-2">
-          <label class="inline-flex items-center gap-1.5 cursor-pointer">
-            <input type="checkbox" bind:checked={newWebsocket} />
-            <span>WebSocket</span>
-          </label>
-          <label class="inline-flex items-center gap-1.5 cursor-pointer">
-            <input type="checkbox" bind:checked={newDisableBuffering} />
-            <span>No Buffering</span>
-          </label>
-          {#if newSslMode !== 'http'}
-            <label class="inline-flex items-center gap-1.5 cursor-pointer">
-              <input type="checkbox" bind:checked={newForceHttps} />
-              <span>Force HTTPS</span>
-            </label>
-          {/if}
-          {#if newSslMode === 'certbot'}
-            <label class="inline-flex items-center gap-1.5 cursor-pointer">
-              <input type="checkbox" bind:checked={newIssueCert} />
-              <span>Issue Certbot Now</span>
-            </label>
-          {/if}
-        </div>
-        <button
-          type="submit"
-          class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium disabled:opacity-60"
-          disabled={submitting}
-        >
-          {submitting ? 'Validating…' : editingDomain ? 'Update Site' : 'Apply Domain'}
-        </button>
-      </div>
-    </form>
+      </form>
+    {/if}
 
     {#if viewState === 'loading'}
       <div class="panel-card p-6 space-y-3 animate-pulse" aria-busy="true">
-        {#each [1, 2] as row (row)}
-          <div class="h-8 rounded" style="background-color: var(--surface-elevated);"></div>
+        {#each [1, 2, 3] as row (row)}
+          <div class="h-10 rounded-lg" style="background-color: var(--surface-elevated);"></div>
         {/each}
       </div>
     {:else if viewState === 'error'}
@@ -752,186 +891,351 @@
         <p class="mt-1 text-sm">{errorMessage}</p>
       </div>
     {:else if viewState === 'empty'}
-      <div class="panel-card p-8 text-center space-y-3">
-        <h2 class="text-base font-medium">No RustOps-managed Nginx sites yet</h2>
-        <p class="text-sm" style="color: var(--muted);">
-          Add a domain above, enable Auto-Subdomain Defaults, or import your existing server blocks from <strong>Migrate Legacy Nginx</strong>.
-        </p>
-        {#if legacyCandidates.length > 0}
+      <div class="panel-card p-8 text-center space-y-4">
+        <div class="space-y-1.5">
+          <h2 class="text-base font-semibold">No RustOps-managed domains yet</h2>
+          <p class="text-sm max-w-md mx-auto" style="color: var(--muted);">
+            Add a domain manually, configure Auto-Subdomain Defaults, or import your existing Nginx server blocks with zero downtime.
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center justify-center gap-2.5">
           <button
             type="button"
-            class="btn-primary rounded-md px-4 py-2 text-xs font-medium"
-            onclick={() => (activeTab = 'migrate')}
+            class="btn-primary rounded-lg px-4 py-2 text-xs font-medium"
+            onclick={openNewDomainComposer}
           >
-            Inspect {legacyCandidates.length} Legacy Config{legacyCandidates.length === 1 ? '' : 's'}
+            + Add First Domain
           </button>
-        {/if}
+          {#if legacyCandidates.length > 0}
+            <button
+              type="button"
+              class="btn-secondary rounded-lg px-4 py-2 text-xs font-medium"
+              onclick={() => (activeTab = 'migrate')}
+            >
+              Migrate {legacyCandidates.length} Legacy Config{legacyCandidates.length === 1 ? '' : 's'}
+            </button>
+          {/if}
+        </div>
       </div>
     {:else}
-      <div class="panel-card overflow-hidden">
-        <div class="table-scroll-region" role="region" aria-label="Managed Nginx sites table">
-          <table class="w-full text-left border-collapse text-sm">
-            <thead>
-              <tr class="border-b text-xs uppercase tracking-wider" style="color: var(--muted); background-color: var(--surface-elevated);">
-                <th class="py-3 px-4 font-medium">Domain</th>
-                <th class="py-3 px-4 font-medium">Upstream</th>
-                <th class="py-3 px-4 font-medium">SSL</th>
-                <th class="py-3 px-4 font-medium">Options</th>
-                <th class="py-3 px-4 font-medium text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y">
-              {#each domains as d (d.id)}
-                {@const linked = d.project_id ? projectById.get(d.project_id) : null}
-                <tr class="table-row">
-                  <td class="py-3 px-4">
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <a
-                        href={`${d.ssl_enabled ? 'https' : 'http'}://${d.domain}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="font-medium text-xs hover:underline"
-                      >
-                        {d.domain}
-                      </a>
-                      {#if d.auto_managed}
-                        <span
-                          class="rounded-full border px-1.5 py-0.5 text-[10px] font-medium"
-                          style="background-color: var(--surface-elevated); color: var(--muted);"
-                        >
-                          Auto
-                        </span>
-                      {/if}
-                      {#if linked}
-                        <span
-                          class="rounded-full border px-1.5 py-0.5 text-[10px] font-medium"
-                          style="background-color: var(--surface-elevated); color: var(--text);"
-                        >
-                          {linked.slug}
-                        </span>
-                      {/if}
-                    </div>
-                    <div class="text-[11px] mono-tabular mt-0.5 wrap-anywhere" style="color: var(--muted);">
-                      {d.config_path}
-                    </div>
-                  </td>
-                  <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs">{d.upstream}</td>
-                  <td class="py-3 px-4 whitespace-nowrap">
+      <!-- Search Toolbar -->
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="relative flex-1 min-w-[220px] max-w-sm">
+          <input
+            type="search"
+            placeholder="Filter by domain, port, SSL mode, or project…"
+            bind:value={searchQuery}
+            aria-label="Filter domains"
+            class="field-input"
+          />
+        </div>
+        <span class="text-xs tabular-nums" style="color: var(--muted);">
+          Showing {filteredDomains.length} of {domains.length}
+        </span>
+      </div>
+
+      {#if filteredDomains.length === 0}
+        <div class="panel-card p-6 text-center text-sm" style="color: var(--muted);">
+          No managed domains match "{searchQuery}".
+        </div>
+      {:else}
+        <!-- Mobile & Tablet Card Stack (< lg) -->
+        <div class="space-y-3 lg:hidden">
+          {#each filteredDomains as d (d.id)}
+            {@const linked = d.project_id ? projectById.get(d.project_id) : null}
+            <article class="panel-card p-4 space-y-3">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0 space-y-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span
+                      class="h-2 w-2 rounded-full shrink-0"
+                      style={`background-color: ${d.ssl_enabled ? 'var(--ok)' : 'var(--muted)'};`}
+                    ></span>
+                    <a
+                      href={`${d.ssl_enabled ? 'https' : 'http'}://${d.domain}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="font-semibold text-sm hover:underline wrap-anywhere"
+                    >
+                      {d.domain} ↗
+                    </a>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-1.5">
                     <span
                       class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium"
                       style={sslBadgeStyle(d.ssl_mode)}
                     >
                       {sslBadgeLabel(d.ssl_mode)}
                     </span>
-                    {#if d.ssl_cert_path && d.ssl_mode === 'custom'}
-                      <div class="text-[10px] mono-tabular mt-0.5 max-w-52 truncate" title={d.ssl_cert_path} style="color: var(--muted);">
-                        {d.ssl_cert_path}
-                      </div>
-                    {/if}
-                  </td>
-                  <td class="py-3 px-4 whitespace-nowrap text-[11px] mono-tabular" style="color: var(--muted);">
-                    {d.websocket ? 'WS' : 'HTTP'} · {d.client_max_body_size ?? 'default'} · {d.proxy_read_timeout_secs}s
-                  </td>
-                  <td class="py-3 px-4 whitespace-nowrap text-right">
-                    <div class="inline-flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
-                        onclick={() => startEditDomain(d)}
+                    {#if d.auto_managed}
+                      <span
+                        class="rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                        style="background-color: var(--surface-elevated); color: var(--muted);"
                       >
-                        Edit
-                      </button>
-                      {#if d.ssl_mode !== 'custom'}
-                        <button
-                          type="button"
-                          class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
-                          disabled={issuingDomainId === d.id}
-                          onclick={() => handleIssueSsl(d)}
-                        >
-                          {issuingDomainId === d.id ? 'Issuing…' : d.ssl_mode === 'certbot' ? 'Renew SSL' : 'Certbot SSL'}
-                        </button>
-                      {/if}
-                      {#if confirmDeleteId === d.id}
-                        <button
-                          type="button"
-                          class="rounded border px-2.5 py-1 text-xs font-medium disabled:opacity-60"
-                          style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
-                          disabled={deletingDomainId === d.id}
-                          onclick={() => handleDeleteDomain(d)}
-                        >
-                          {deletingDomainId === d.id ? 'Removing…' : 'Confirm'}
-                        </button>
-                        <button
-                          type="button"
-                          class="btn-secondary rounded px-2 py-1 text-xs"
-                          onclick={() => (confirmDeleteId = null)}
-                        >
-                          Cancel
-                        </button>
-                      {:else}
-                        <button
-                          type="button"
-                          class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
-                          style="color: var(--err);"
-                          onclick={() => (confirmDeleteId = d.id)}
-                        >
-                          Delete
-                        </button>
-                      {/if}
-                    </div>
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
+                        Auto
+                      </span>
+                    {/if}
+                    {#if linked}
+                      <span
+                        class="rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                        style="background-color: var(--surface-elevated); color: var(--text);"
+                      >
+                        {linked.slug}
+                      </span>
+                    {/if}
+                  </div>
+                </div>
+              </div>
+
+              <div
+                class="rounded-lg border px-3 py-2 text-xs mono-tabular space-y-1"
+                style="background-color: var(--bg);"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span style="color: var(--muted);">Upstream</span>
+                  <span class="font-medium">{d.upstream}</span>
+                </div>
+                <div class="flex items-center justify-between gap-2">
+                  <span style="color: var(--muted);">Proxy</span>
+                  <span>{d.websocket ? 'WS' : 'HTTP'} · {d.client_max_body_size ?? 'default'} · {d.proxy_read_timeout_secs}s</span>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  class="btn-secondary flex-1 rounded-lg px-3 py-1.5 text-xs font-medium"
+                  onclick={() => startEditDomain(d)}
+                >
+                  Edit
+                </button>
+                {#if d.ssl_mode !== 'custom'}
+                  <button
+                    type="button"
+                    class="btn-secondary flex-1 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+                    disabled={issuingDomainId === d.id}
+                    onclick={() => handleIssueSsl(d)}
+                  >
+                    {issuingDomainId === d.id ? 'Issuing…' : d.ssl_mode === 'certbot' ? 'Renew SSL' : 'Certbot SSL'}
+                  </button>
+                {/if}
+                {#if confirmDeleteId === d.id}
+                  <button
+                    type="button"
+                    class="flex-1 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+                    style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
+                    disabled={deletingDomainId === d.id}
+                    onclick={() => handleDeleteDomain(d)}
+                  >
+                    {deletingDomainId === d.id ? 'Removing…' : 'Confirm'}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs"
+                    onclick={() => (confirmDeleteId = null)}
+                  >
+                    Cancel
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium"
+                    style="color: var(--err);"
+                    onclick={() => (confirmDeleteId = d.id)}
+                  >
+                    Delete
+                  </button>
+                {/if}
+              </div>
+            </article>
+          {/each}
         </div>
-      </div>
+
+        <!-- Desktop Table (lg+) -->
+        <div class="panel-card overflow-hidden hidden lg:block">
+          <div class="table-scroll-region" role="region" aria-label="Managed Nginx sites table">
+            <table class="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr class="border-b text-[11px] uppercase tracking-wider" style="color: var(--muted); background-color: var(--surface-elevated);">
+                  <th class="py-3 px-4 font-medium">Domain</th>
+                  <th class="py-3 px-4 font-medium">Upstream</th>
+                  <th class="py-3 px-4 font-medium">TLS / SSL</th>
+                  <th class="py-3 px-4 font-medium">Proxy</th>
+                  <th class="py-3 px-4 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y">
+                {#each filteredDomains as d (d.id)}
+                  {@const linked = d.project_id ? projectById.get(d.project_id) : null}
+                  <tr class="table-row">
+                    <td class="py-3.5 px-4">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span
+                          class="h-2 w-2 rounded-full shrink-0"
+                          style={`background-color: ${d.ssl_enabled ? 'var(--ok)' : 'var(--muted)'};`}
+                        ></span>
+                        <a
+                          href={`${d.ssl_enabled ? 'https' : 'http'}://${d.domain}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="font-medium text-xs hover:underline"
+                        >
+                          {d.domain} ↗
+                        </a>
+                        {#if d.auto_managed}
+                          <span
+                            class="rounded-full border px-1.5 py-0.5 text-[10px] font-medium"
+                            style="background-color: var(--surface-elevated); color: var(--muted);"
+                          >
+                            Auto
+                          </span>
+                        {/if}
+                        {#if linked}
+                          <span
+                            class="rounded-full border px-1.5 py-0.5 text-[10px] font-medium"
+                            style="background-color: var(--surface-elevated); color: var(--text);"
+                          >
+                            {linked.slug}
+                          </span>
+                        {/if}
+                      </div>
+                      <div class="text-[11px] mono-tabular mt-0.5 pl-4 truncate max-w-xs" title={d.config_path} style="color: var(--muted);">
+                        {d.config_path}
+                      </div>
+                    </td>
+                    <td class="py-3.5 px-4 whitespace-nowrap">
+                      <code
+                        class="rounded border px-2 py-0.5 mono-tabular text-xs"
+                        style="background-color: var(--bg);"
+                      >
+                        {d.upstream}
+                      </code>
+                    </td>
+                    <td class="py-3.5 px-4 whitespace-nowrap">
+                      <span
+                        class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
+                        style={sslBadgeStyle(d.ssl_mode)}
+                      >
+                        {sslBadgeLabel(d.ssl_mode)}
+                      </span>
+                      {#if d.ssl_cert_path && d.ssl_mode === 'custom'}
+                        <div class="text-[10px] mono-tabular mt-0.5 max-w-48 truncate" title={d.ssl_cert_path} style="color: var(--muted);">
+                          {d.ssl_cert_path}
+                        </div>
+                      {/if}
+                    </td>
+                    <td class="py-3.5 px-4 whitespace-nowrap text-xs mono-tabular" style="color: var(--muted);">
+                      {d.websocket ? 'WS' : 'HTTP'} · {d.client_max_body_size ?? 'default'} · {d.proxy_read_timeout_secs}s
+                    </td>
+                    <td class="py-3.5 px-4 whitespace-nowrap text-right">
+                      <div class="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium"
+                          onclick={() => startEditDomain(d)}
+                        >
+                          Edit
+                        </button>
+                        {#if d.ssl_mode !== 'custom'}
+                          <button
+                            type="button"
+                            class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                            disabled={issuingDomainId === d.id}
+                            onclick={() => handleIssueSsl(d)}
+                          >
+                            {issuingDomainId === d.id ? 'Issuing…' : d.ssl_mode === 'certbot' ? 'Renew SSL' : 'Certbot SSL'}
+                          </button>
+                        {/if}
+                        {#if confirmDeleteId === d.id}
+                          <button
+                            type="button"
+                            class="rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                            style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
+                            disabled={deletingDomainId === d.id}
+                            onclick={() => handleDeleteDomain(d)}
+                          >
+                            {deletingDomainId === d.id ? 'Removing…' : 'Confirm'}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn-secondary rounded-md px-2 py-1 text-xs"
+                            onclick={() => (confirmDeleteId = null)}
+                          >
+                            Cancel
+                          </button>
+                        {:else}
+                          <button
+                            type="button"
+                            class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium"
+                            style="color: var(--err);"
+                            onclick={() => (confirmDeleteId = d.id)}
+                          >
+                            Delete
+                          </button>
+                        {/if}
+                      </div>
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      {/if}
     {/if}
   {:else if activeTab === 'defaults'}
-    <form class="panel-card p-6 space-y-5" onsubmit={handleSaveSettings}>
+    <form class="panel-card p-5 sm:p-6 space-y-6" onsubmit={handleSaveSettings}>
       <div class="space-y-1">
-        <h2 class="text-base font-semibold">Auto-Subdomain & Wildcard SSL Defaults</h2>
+        <h2 class="text-base font-semibold">Auto-Subdomain &amp; Wildcard SSL Defaults</h2>
         <p class="text-xs leading-relaxed" style="color: var(--muted);">
-          When enabled, every deployed project with a port automatically gets <code class="mono-tabular">&lt;slug&gt;.&lt;base-domain&gt;</code> provisioned in Nginx.
-          Point a wildcard DNS record (<code class="mono-tabular">*.yourdomain.com → VPS IP</code>) and use a Wildcard / Cloudflare Origin certificate for instant HTTPS with zero Certbot wait.
+          Automatically assign <code class="mono-tabular">&lt;subdomain-or-slug&gt;.&lt;base-domain&gt;</code> in Nginx whenever a project with a port deploys. Projects can also set a custom label via <code class="mono-tabular">[network].subdomain</code> in <code class="mono-tabular">rustops.toml</code>.
         </p>
       </div>
 
-      <label class="inline-flex items-center gap-2.5 text-sm font-medium cursor-pointer">
-        <input type="checkbox" bind:checked={cfgAutoEnabled} />
-        <span>Automatically assign a subdomain on every project deployment</span>
+      <label
+        class="flex items-start gap-3 rounded-xl border p-4 cursor-pointer"
+        style={cfgAutoEnabled
+          ? 'background-color: var(--accent-soft); border-color: var(--accent-border);'
+          : 'background-color: var(--bg);'}
+      >
+        <input type="checkbox" class="mt-0.5" bind:checked={cfgAutoEnabled} />
+        <div class="space-y-0.5">
+          <div class="text-sm font-medium">Automatically assign a subdomain on every project deployment</div>
+          <div class="text-xs" style="color: var(--muted);">
+            Requires a wildcard DNS record (<code class="mono-tabular">*.yourdomain.com → VPS IP</code>) pointed to this server.
+          </div>
+        </div>
       </label>
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div>
-          <label for="cfg-base-domain" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+          <label for="cfg-base-domain" class="block text-xs font-medium mb-1.5" style="color: var(--muted);">
             Base Domain
           </label>
           <input
             id="cfg-base-domain"
             type="text"
+            autocapitalize="none"
+            autocorrect="off"
             placeholder="l8py.com"
             bind:value={cfgBaseDomain}
-            class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
-            style="background-color: var(--bg); color: var(--text);"
+            class="field-input mono-tabular"
           />
           {#if cfgBaseDomain.trim()}
-            <p class="text-[11px] mono-tabular mt-1" style="color: var(--ok);">
-              Preview: my-app → {cfgSslMode === 'http' ? 'http' : 'https'}://my-app.{cfgBaseDomain.trim().replace(/^\*\./, '')}
-            </p>
+            <div
+              class="mt-2 inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] mono-tabular"
+              style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
+            >
+              <span>my-app → {cfgSslMode === 'http' ? 'http' : 'https'}://my-app.{cfgBaseDomain.trim().replace(/^\*\./, '')}</span>
+            </div>
           {/if}
         </div>
 
         <div>
-          <label for="cfg-ssl-mode" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+          <label for="cfg-ssl-mode" class="block text-xs font-medium mb-1.5" style="color: var(--muted);">
             Default SSL Mode
           </label>
-          <select
-            id="cfg-ssl-mode"
-            bind:value={cfgSslMode}
-            class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
-            style="background-color: var(--bg); color: var(--text);"
-          >
+          <select id="cfg-ssl-mode" bind:value={cfgSslMode} class="field-input">
             <option value="custom">Wildcard / Cloudflare Origin Certificate (Instant HTTPS)</option>
             <option value="certbot">Certbot HTTP-01 (Auto Let's Encrypt per subdomain)</option>
             <option value="http">HTTP Only</option>
@@ -939,7 +1243,7 @@
         </div>
 
         <div>
-          <label for="cfg-cert-path" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+          <label for="cfg-cert-path" class="block text-xs font-medium mb-1.5" style="color: var(--muted);">
             Wildcard / Custom Certificate Path
           </label>
           <input
@@ -947,13 +1251,12 @@
             type="text"
             placeholder="/etc/ssl/certs/l8py.crt"
             bind:value={cfgCertPath}
-            class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
-            style="background-color: var(--bg); color: var(--text);"
+            class="field-input mono-tabular"
           />
         </div>
 
         <div>
-          <label for="cfg-key-path" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+          <label for="cfg-key-path" class="block text-xs font-medium mb-1.5" style="color: var(--muted);">
             Wildcard / Custom Private Key Path
           </label>
           <input
@@ -961,13 +1264,12 @@
             type="text"
             placeholder="/etc/ssl/private/l8py.key"
             bind:value={cfgKeyPath}
-            class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
-            style="background-color: var(--bg); color: var(--text);"
+            class="field-input mono-tabular"
           />
         </div>
 
         <div>
-          <label for="cfg-email" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+          <label for="cfg-email" class="block text-xs font-medium mb-1.5" style="color: var(--muted);">
             Certbot Email (optional)
           </label>
           <input
@@ -975,14 +1277,13 @@
             type="email"
             placeholder="admin@l8py.com"
             bind:value={cfgCertbotEmail}
-            class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
-            style="background-color: var(--bg); color: var(--text);"
+            class="field-input"
           />
         </div>
 
         <div class="grid grid-cols-2 gap-3">
           <div>
-            <label for="cfg-body-size" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+            <label for="cfg-body-size" class="block text-xs font-medium mb-1.5" style="color: var(--muted);">
               Default Max Body
             </label>
             <input
@@ -990,12 +1291,11 @@
               type="text"
               placeholder="20m"
               bind:value={cfgMaxBodySize}
-              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
-              style="background-color: var(--bg); color: var(--text);"
+              class="field-input mono-tabular"
             />
           </div>
           <div>
-            <label for="cfg-timeout" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+            <label for="cfg-timeout" class="block text-xs font-medium mb-1.5" style="color: var(--muted);">
               Proxy Timeout (s)
             </label>
             <input
@@ -1004,32 +1304,31 @@
               min="5"
               max="3600"
               bind:value={cfgReadTimeout}
-              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
-              style="background-color: var(--bg); color: var(--text);"
+              class="field-input mono-tabular"
             />
           </div>
         </div>
       </div>
 
-      <div class="flex flex-wrap items-center gap-5 text-xs">
+      <div class="border-t pt-4 flex flex-wrap items-center gap-5 text-xs">
         <label class="inline-flex items-center gap-2 cursor-pointer">
           <input type="checkbox" bind:checked={cfgForceHttps} />
-          <span>Force HTTP → HTTPS redirect (keeps ACME challenge open)</span>
+          <span>Force HTTP → HTTPS (preserves ACME challenge)</span>
         </label>
         <label class="inline-flex items-center gap-2 cursor-pointer">
           <input type="checkbox" bind:checked={cfgWebsocket} />
-          <span>Enable WebSocket Upgrade headers</span>
+          <span>WebSocket Upgrade headers</span>
         </label>
         <label class="inline-flex items-center gap-2 cursor-pointer">
           <input type="checkbox" bind:checked={cfgDisableBuffering} />
-          <span>Disable proxy buffering (recommended for bots/SSE)</span>
+          <span>Disable buffering (SSE / bots)</span>
         </label>
       </div>
 
       <div class="flex justify-end">
         <button
           type="submit"
-          class="btn-primary rounded-md px-4 py-2 text-xs font-medium disabled:opacity-60"
+          class="btn-primary rounded-lg px-4 py-2 text-xs font-medium disabled:opacity-60"
           disabled={savingSettings}
         >
           {savingSettings ? 'Saving…' : 'Save Auto-Subdomain Settings'}
@@ -1039,15 +1338,15 @@
   {:else}
     <div class="space-y-5">
       <div class="panel-card p-5 flex flex-wrap items-center justify-between gap-3">
-        <div>
+        <div class="space-y-1 max-w-2xl">
           <h2 class="text-sm font-semibold">Legacy Nginx Config Migration</h2>
-          <p class="text-xs mt-0.5" style="color: var(--muted);">
-            Parses <code class="mono-tabular">/etc/nginx/sites-enabled</code> and <code class="mono-tabular">/etc/nginx/conf.d</code> (including <code class="mono-tabular">map $host</code> blocks). Every migration backs up the original file, validates with <code class="mono-tabular">nginx -t</code>, and rolls back atomically on any error.
+          <p class="text-xs leading-relaxed" style="color: var(--muted);">
+            Scans <code class="mono-tabular">/etc/nginx/sites-enabled</code> and <code class="mono-tabular">/etc/nginx/conf.d</code> (resolving <code class="mono-tabular">map $host</code> ports). Every migration creates a backup, runs <code class="mono-tabular">nginx -t</code>, and rolls back atomically on any error.
           </p>
         </div>
         <button
           type="button"
-          class="btn-secondary rounded-md px-3.5 py-2 text-xs font-medium disabled:opacity-60"
+          class="btn-secondary rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-60 shrink-0"
           disabled={scanningLegacy}
           onclick={handleRescanLegacy}
         >
@@ -1057,9 +1356,9 @@
 
       {#if legacyCandidates.length === 0}
         <div class="panel-card p-8 text-center space-y-2">
-          <h3 class="text-base font-medium">No unmigrated legacy Nginx configs found</h3>
+          <h3 class="text-base font-semibold">No unmigrated legacy Nginx configs found</h3>
           <p class="text-sm" style="color: var(--muted);">
-            All active proxy configs in <code class="mono-tabular">/etc/nginx</code> are either already managed by RustOps or system defaults.
+            All active proxy configs in <code class="mono-tabular">/etc/nginx</code> are already managed by RustOps or system defaults.
           </p>
         </div>
       {:else}
@@ -1067,13 +1366,13 @@
           {@const drafts = migrationDrafts[file.path] ?? []}
           {@const selectedCount = drafts.filter((d) => d.selected).length}
           <article class="panel-card p-5 space-y-4">
-            <div class="flex flex-wrap items-start justify-between gap-3">
-              <div class="space-y-1">
+            <div class="flex flex-wrap items-start justify-between gap-3 border-b pb-4">
+              <div class="space-y-1.5 min-w-0">
                 <div class="flex flex-wrap items-center gap-2">
                   <h3 class="text-sm font-semibold mono-tabular wrap-anywhere">{file.path}</h3>
                   {#if file.is_symlink}
-                    <span class="rounded-full border px-2 py-0.5 text-[10px]" style="color: var(--muted);">
-                      symlink → {file.canonical_path}
+                    <span class="rounded-full border px-2 py-0.5 text-[10px] mono-tabular" style="color: var(--muted);">
+                      → {file.canonical_path}
                     </span>
                   {/if}
                   {#if file.has_stream_or_unsupported}
@@ -1092,110 +1391,129 @@
                 {/if}
               </div>
 
-              <button
-                type="button"
-                class="btn-primary rounded-md px-4 py-2 text-xs font-medium disabled:opacity-60"
-                disabled={migratingFile === file.path || selectedCount === 0}
-                onclick={() => handleMigrateFile(file)}
-              >
-                {migratingFile === file.path
-                  ? 'Migrating & Testing…'
-                  : `Migrate Selected (${selectedCount})`}
-              </button>
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="btn-secondary rounded-md px-2.5 py-1.5 text-xs"
+                  onclick={() => setAllDraftsSelected(file.path, selectedCount < drafts.length)}
+                >
+                  {selectedCount < drafts.length ? 'Select All' : 'Deselect All'}
+                </button>
+                <button
+                  type="button"
+                  class="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium disabled:opacity-60"
+                  disabled={migratingFile === file.path || selectedCount === 0}
+                  onclick={() => handleMigrateFile(file)}
+                >
+                  {migratingFile === file.path
+                    ? 'Migrating & Testing…'
+                    : `Migrate Selected (${selectedCount})`}
+                </button>
+              </div>
             </div>
 
-            <div class="table-scroll-region rounded-md border" role="region" aria-label="Parsed legacy sites">
-              <table class="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr class="border-b uppercase tracking-wider text-[11px]" style="color: var(--muted); background-color: var(--surface-elevated);">
-                    <th class="py-2.5 px-3 font-medium">Use</th>
-                    <th class="py-2.5 px-3 font-medium">Domain</th>
-                    <th class="py-2.5 px-3 font-medium">Upstream</th>
-                    <th class="py-2.5 px-3 font-medium">SSL Mode & Certs</th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y">
-                  {#each drafts as item, idx (item.domain)}
-                    <tr class="table-row align-top">
-                      <td class="py-2.5 px-3">
-                        <input type="checkbox" bind:checked={item.selected} aria-label={`Select ${item.domain}`} />
-                      </td>
-                      <td class="py-2.5 px-3 space-y-1">
-                        <div class="font-medium mono-tabular">{item.domain}</div>
-                        {#if item.cert_expired}
-                          <span
-                            class="inline-flex rounded-full border px-1.5 py-0.5 text-[10px] font-medium"
-                            style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
-                          >
-                            Cert EXPIRED
-                          </span>
-                        {/if}
-                        {#each item.notes as note (note)}
-                          <div class="text-[11px] max-w-64" style="color: var(--muted);">{note}</div>
-                        {/each}
-                      </td>
-                      <td class="py-2.5 px-3">
+            <!-- Responsive Per-Site Migration Cards (Zero horizontal table squish) -->
+            <div class="space-y-3">
+              {#each drafts as item, idx (item.domain)}
+                <div
+                  class="rounded-xl border p-4 space-y-3 transition-colors"
+                  style={item.selected
+                    ? 'background-color: var(--bg); border-color: var(--border);'
+                    : 'background-color: var(--bg); opacity: 0.6;'}
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <label class="inline-flex items-center gap-2.5 cursor-pointer min-w-0">
+                      <input type="checkbox" bind:checked={item.selected} aria-label={`Select ${item.domain}`} />
+                      <span class="font-semibold text-sm mono-tabular wrap-anywhere">{item.domain}</span>
+                    </label>
+
+                    <div class="flex flex-wrap items-center gap-2">
+                      {#if item.cert_expired}
+                        <span
+                          class="inline-flex rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                          style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
+                        >
+                          Cert EXPIRED
+                        </span>
+                      {/if}
+                      {#if hasWildcardDefaults}
+                        <button
+                          type="button"
+                          class="btn-secondary rounded-md px-2.5 py-1 text-[11px] font-medium"
+                          onclick={() => applyWildcardToDraft(file.path, idx)}
+                        >
+                          Use Default Wildcard Cert
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+
+                  <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <span class="block text-[11px] font-medium mb-1" style="color: var(--muted);">Loopback Upstream</span>
+                      <input
+                        type="text"
+                        bind:value={item.upstream}
+                        aria-label={`Upstream for ${item.domain}`}
+                        class="field-input mono-tabular"
+                      />
+                    </div>
+                    <div>
+                      <span class="block text-[11px] font-medium mb-1" style="color: var(--muted);">SSL Mode</span>
+                      <select
+                        bind:value={item.ssl_mode}
+                        aria-label={`SSL mode for ${item.domain}`}
+                        class="field-input"
+                      >
+                        <option value="custom">Custom / Wildcard Cert</option>
+                        <option value="certbot">Certbot (Let's Encrypt)</option>
+                        <option value="http">HTTP Only</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {#if item.ssl_mode === 'custom'}
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div>
+                        <span class="block text-[11px] font-medium mb-1" style="color: var(--muted);">Certificate Path</span>
                         <input
                           type="text"
-                          bind:value={item.upstream}
-                          aria-label={`Upstream for ${item.domain}`}
-                          class="w-44 rounded border px-2 py-1 text-xs mono-tabular"
-                          style="background-color: var(--bg); color: var(--text);"
+                          placeholder="/etc/ssl/certs/..."
+                          bind:value={item.ssl_cert_path}
+                          class="field-input mono-tabular"
                         />
-                      </td>
-                      <td class="py-2.5 px-3 space-y-1.5">
-                        <div class="flex flex-wrap items-center gap-2">
-                          <select
-                            bind:value={item.ssl_mode}
-                            aria-label={`SSL mode for ${item.domain}`}
-                            class="rounded border px-2 py-1 text-xs"
-                            style="background-color: var(--bg); color: var(--text);"
-                          >
-                            <option value="custom">Custom / Wildcard</option>
-                            <option value="certbot">Certbot</option>
-                            <option value="http">HTTP Only</option>
-                          </select>
-                          {#if (settings?.default_ssl_cert_path || cfgCertPath) && (settings?.default_ssl_key_path || cfgKeyPath)}
-                            <button
-                              type="button"
-                              class="btn-secondary rounded px-2 py-1 text-[11px]"
-                              onclick={() => applyWildcardToDraft(file.path, idx)}
-                            >
-                              Use Default Wildcard Cert
-                            </button>
-                          {/if}
-                        </div>
-                        {#if item.ssl_mode === 'custom'}
-                          <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                            <input
-                              type="text"
-                              placeholder="Cert path"
-                              bind:value={item.ssl_cert_path}
-                              class="rounded border px-2 py-1 text-[11px] mono-tabular"
-                              style="background-color: var(--bg); color: var(--text);"
-                            />
-                            <input
-                              type="text"
-                              placeholder="Key path"
-                              bind:value={item.ssl_key_path}
-                              class="rounded border px-2 py-1 text-[11px] mono-tabular"
-                              style="background-color: var(--bg); color: var(--text);"
-                            />
-                          </div>
-                        {/if}
-                      </td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
+                      </div>
+                      <div>
+                        <span class="block text-[11px] font-medium mb-1" style="color: var(--muted);">Private Key Path</span>
+                        <input
+                          type="text"
+                          placeholder="/etc/ssl/private/..."
+                          bind:value={item.ssl_key_path}
+                          class="field-input mono-tabular"
+                        />
+                      </div>
+                    </div>
+                  {/if}
+
+                  {#if item.notes.length > 0}
+                    <div class="text-[11px] space-y-0.5" style="color: var(--muted);">
+                      {#each item.notes as note (note)}
+                        <div>• {note}</div>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/each}
             </div>
 
-            <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
-              <input type="checkbox" bind:checked={disableSourceByFile[file.path]} />
-              <span>
-                Back up and disable <code class="mono-tabular">{file.path}</code> once <code class="mono-tabular">nginx -t</code> succeeds (prevents duplicate <code class="mono-tabular">server_name</code> conflicts)
-              </span>
-            </label>
+            <div class="border-t pt-4 flex flex-wrap items-center justify-between gap-3">
+              <label class="inline-flex items-start gap-2.5 text-xs cursor-pointer">
+                <input type="checkbox" class="mt-0.5" bind:checked={disableSourceByFile[file.path]} />
+                <span>
+                  Back up and disable <code class="mono-tabular">{file.path}</code> once <code class="mono-tabular">nginx -t</code> passes (prevents duplicate <code class="mono-tabular">server_name</code> conflicts)
+                </span>
+              </label>
+            </div>
           </article>
         {/each}
       {/if}
@@ -1207,36 +1525,30 @@
               Host Certbot Certificates ({legacyScan.certbot_certs.length})
             </h3>
           </div>
-          <div class="table-scroll-region">
-            <table class="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr class="border-b" style="color: var(--muted);">
-                  <th class="py-2.5 px-4 font-medium">Name</th>
-                  <th class="py-2.5 px-4 font-medium">Status</th>
-                  <th class="py-2.5 px-4 font-medium">Expiry</th>
-                  <th class="py-2.5 px-4 font-medium">Certificate Path</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y">
-                {#each legacyScan.certbot_certs as cert (cert.name)}
-                  <tr class="table-row">
-                    <td class="py-2.5 px-4 font-medium mono-tabular">{cert.name}</td>
-                    <td class="py-2.5 px-4">
-                      <span
-                        class="inline-flex rounded-full border px-2 py-0.5 text-[10px] font-medium"
-                        style={cert.expired
-                          ? 'background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);'
-                          : 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);'}
-                      >
-                        {cert.expired ? 'EXPIRED' : 'VALID'}
-                      </span>
-                    </td>
-                    <td class="py-2.5 px-4 mono-tabular" style="color: var(--muted);">{cert.expiry ?? '—'}</td>
-                    <td class="py-2.5 px-4 mono-tabular wrap-anywhere" style="color: var(--muted);">{cert.cert_path ?? '—'}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
+          <div class="divide-y">
+            {#each legacyScan.certbot_certs as cert (cert.name)}
+              <div class="px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div class="min-w-0 space-y-0.5">
+                  <div class="flex items-center gap-2">
+                    <span class="font-semibold mono-tabular">{cert.name}</span>
+                    <span
+                      class="inline-flex rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                      style={cert.expired
+                        ? 'background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);'
+                        : 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);'}
+                    >
+                      {cert.expired ? 'EXPIRED' : 'VALID'}
+                    </span>
+                  </div>
+                  <div class="text-[11px] mono-tabular wrap-anywhere" style="color: var(--muted);">
+                    {cert.cert_path ?? '—'}
+                  </div>
+                </div>
+                <div class="text-[11px] mono-tabular" style="color: var(--muted);">
+                  {cert.expiry ?? '—'}
+                </div>
+              </div>
+            {/each}
           </div>
         </div>
       {/if}

@@ -65,16 +65,16 @@ test('v1.2 end-to-end UI smoke: auth gate, all 10 views, reusable GitHub credent
   const navLinks = page.locator('nav[aria-label="Primary"] a');
   await expect(navLinks).toHaveCount(10);
   await expect(navLinks).toHaveText([
-    'Overview',
-    'Projects',
-    'Credentials',
-    'Discovery',
-    'Services',
-    'Deployments',
-    'Backups',
-    'Domains',
-    'Jobs',
-    'Audit Log',
+    /Overview/,
+    /Projects/,
+    /Deployments/,
+    /Domains/,
+    /Credentials/,
+    /Services/,
+    /Discovery/,
+    /Backups/,
+    /Jobs/,
+    /Audit Log/,
   ]);
 
   // 3a. Reusable Credentials journey: save GitHub credential once, never expose token.
@@ -209,9 +209,21 @@ test('v1.2 end-to-end UI smoke: auth gate, all 10 views, reusable GitHub credent
   await expect(auditTable).toContainText('auth.login');
   await expect(auditTable).toContainText('backup.verify_restore');
 
-  // 8. Reload preserves session; Sign out returns to Login gate.
+  // 8. Verify mobile responsive drawer (390x844) opens, navigates, closes, with zero horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByRole('button', { name: 'Open navigation menu' })).toBeVisible();
+  await page.getByRole('button', { name: 'Open navigation menu' }).click();
+  await page.getByRole('link', { name: 'Domains' }).click();
+  await expect(page.getByRole('heading', { name: 'Nginx Manager & Domains' })).toBeVisible();
+  const hasHorizontalOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 2,
+  );
+  expect(hasHorizontalOverflow).toBe(false);
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  // 9. Reload preserves session; Sign out returns to Login gate.
   await page.reload();
-  await expect(page.getByRole('heading', { name: 'Audit Log' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Nginx Manager & Domains' })).toBeVisible();
   await page.getByRole('button', { name: 'Sign out' }).click();
   await expect(page.getByLabel('Username')).toBeVisible();
 
