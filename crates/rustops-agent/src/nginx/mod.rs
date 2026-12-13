@@ -355,15 +355,38 @@ fn ensure_acme_webroot() -> Result<(), RpcError> {
     Ok(())
 }
 
+fn resolve_nginx_binary() -> &'static str {
+    for candidate in ["/usr/sbin/nginx", "/sbin/nginx", "/usr/bin/nginx"] {
+        if Path::new(candidate).is_file() {
+            return candidate;
+        }
+    }
+    "nginx"
+}
+
 async fn validate_and_reload_nginx() -> Result<bool, RpcError> {
-    let test_out = Command::new("nginx")
-        .arg("-t")
-        .output()
-        .await
-        .map_err(|err| RpcError {
-            code: RpcErrorCode::RuntimeError,
-            message: format!("failed executing nginx -t (rolled back): {err}"),
-        })?;
+    let nginx_bin = resolve_nginx_binary();
+    // On systemd hosts running as root under ProtectSystem=strict, execute `nginx -t`
+    // in PID 1's host mount namespace via `systemd-run --pipe --wait --quiet --collect`
+    // so nginx can validate `/run/nginx.pid`, custom log paths, and certs under `/root`
+    // without weakening rustops-agent's sandboxing or bind-mounting a volatile PID file.
+    let use_systemd_run = Path::new("/run/systemd/system").is_dir()
+        && unsafe { libc::geteuid() } == 0
+        && (Path::new("/usr/bin/systemd-run").is_file() || Path::new("/bin/systemd-run").is_file());
+
+    let test_out = if use_systemd_run {
+        Command::new("systemd-run")
+            .args(["--pipe", "--wait", "--quiet", "--collect", nginx_bin, "-t"])
+            .output()
+            .await
+    } else {
+        Command::new(nginx_bin).arg("-t").output().await
+    }
+    .map_err(|err| RpcError {
+        code: RpcErrorCode::RuntimeError,
+        message: format!("failed executing nginx -t (rolled back): {err}"),
+    })?;
+
     if !test_out.status.success() {
         return Err(RpcError {
             code: RpcErrorCode::InvalidRequest,
@@ -373,12 +396,37 @@ async fn validate_and_reload_nginx() -> Result<bool, RpcError> {
             ),
         });
     }
-    let reloaded = Command::new("nginx")
-        .args(["-s", "reload"])
-        .status()
-        .await
-        .map(|s| s.success())
-        .unwrap_or(false);
+
+    let reloaded = if use_systemd_run {
+        match Command::new("systemctl")
+            .args(["reload", "nginx"])
+            .status()
+            .await
+        {
+            Ok(s) if s.success() => true,
+            _ => Command::new("systemd-run")
+                .args([
+                    "--pipe",
+                    "--wait",
+                    "--quiet",
+                    "--collect",
+                    nginx_bin,
+                    "-s",
+                    "reload",
+                ])
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false),
+        }
+    } else {
+        Command::new(nginx_bin)
+            .args(["-s", "reload"])
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
     Ok(reloaded)
 }
 

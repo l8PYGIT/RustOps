@@ -300,7 +300,7 @@
             <div class="min-w-0">
               <div class="text-sm font-semibold leading-tight truncate">RustOps</div>
               <div class="text-[11px] tabular-nums" style="color: var(--muted);">
-                v{updateInfo?.current_version ?? '1.5.4'}
+                v{updateInfo?.current_version ?? '1.5.5'}
               </div>
             </div>
           </div>

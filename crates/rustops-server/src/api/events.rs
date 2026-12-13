@@ -31,6 +31,7 @@ pub async fn events_stream(
     let stream = stream::unfold((rx, shutdown), |(mut rx, shutdown)| async move {
         loop {
             tokio::select! {
+                biased;
                 _ = shutdown.cancelled() => return None,
                 res = rx.recv() => match res {
                     Ok(ev) => {
