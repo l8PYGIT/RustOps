@@ -478,6 +478,11 @@ impl AgentClient for FakeAgentClient {
                 certbot_available: true,
                 detail: "fake certbot ok".to_owned(),
             }),
+            AgentOperation::SelfUpdate { target_tag } => Ok(AgentResponse::SelfUpdateApplied {
+                target_tag: target_tag.clone(),
+                restarted: false,
+                message: format!("fake self-update to {target_tag} ok"),
+            }),
         }
     }
 }

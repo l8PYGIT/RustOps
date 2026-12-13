@@ -22,6 +22,7 @@ use crate::nginx;
 use crate::ops::OperationRegistry;
 use crate::policy_engine::PolicyEngine;
 use crate::runtime;
+use crate::update;
 
 pub struct AgentServer {
     listener: UnixListener,
@@ -222,9 +223,9 @@ async fn process_request(
         )
     };
     let max_timeout = match &req.operation {
-        AgentOperation::StageRelease { .. } | AgentOperation::ActivateRelease { .. } => {
-            policy_build_timeout.max(policy_default_timeout)
-        }
+        AgentOperation::StageRelease { .. }
+        | AgentOperation::ActivateRelease { .. }
+        | AgentOperation::SelfUpdate { .. } => policy_build_timeout.max(policy_default_timeout),
         _ => policy_default_timeout,
     };
     let timeout_secs = req
@@ -469,6 +470,19 @@ async fn dispatch_operation(
             Ok(AgentResponse::SslRenewalStatus {
                 certbot_available,
                 detail,
+            })
+        }
+        AgentOperation::SelfUpdate { target_tag } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (tag, restarted, message) =
+                update::perform_self_update(&engine, &target_tag).await?;
+            Ok(AgentResponse::SelfUpdateApplied {
+                target_tag: tag,
+                restarted,
+                message,
             })
         }
     }

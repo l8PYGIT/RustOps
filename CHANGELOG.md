@@ -2,6 +2,13 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [1.4.0] - 2026-12-13 — In-Panel Update Checker & Verified 1-Click Self-Update
+
+### Added
+- **Update Checker (`GET /api/v1/system/update/check`):** Compares running version against latest GitHub Release (`l8PYGIT/RustOps`), displays a non-intrusive update badge in the sidebar when a newer version is available, and provides a **Panel Updates** card on Overview with release notes link and manual **Check for Updates**.
+- **Verified 1-Click Self-Update (`POST /api/v1/system/update/apply` → `AgentOperation::SelfUpdate`):** Hardcoded official repo (`l8PYGIT/RustOps`) in `rustops-agent`, strict semver tag validation, TLS 1.2+ download, mandatory `SHA256SUMS.txt` verification before extraction, atomic binary install (`install -m 0755`), unit refresh + `systemctl daemon-reload`, detached post-reply service restart, and automatic browser reconnect/reload.
+- Added `-/usr/local/bin` to `ReadWritePaths` in `packaging/systemd/rustops-agent.service` so future updates run directly from the panel without CLI access.
+
 ## [1.3.2] - 2026-12-13 — Live `.env` Load, Edit & Sync
 
 ### Added

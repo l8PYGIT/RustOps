@@ -143,6 +143,9 @@ pub enum AgentOperation {
         ssl_enabled: bool,
     },
     CheckSslRenewal,
+    SelfUpdate {
+        target_tag: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -243,6 +246,11 @@ pub enum AgentResponse {
     SslRenewalStatus {
         certbot_available: bool,
         detail: String,
+    },
+    SelfUpdateApplied {
+        target_tag: String,
+        restarted: bool,
+        message: String,
     },
 }
 

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -10,11 +11,32 @@ use rustops_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::process::Command;
 
+use crate::api::services::map_rpc_error;
 use crate::auth::Actor;
 use crate::db::{AuditRepo, HostRepo, NewAuditEntry, NewJob, now_rfc3339};
 
 use super::{ApiError, AppState, RequestId, publish_audit_event};
+
+const UPDATE_RELEASES_API: &str = "https://api.github.com/repos/l8PYGIT/RustOps/releases/latest";
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ApplyUpdateRequest {
+    pub target_tag: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateCheckResponse {
+    pub current_version: String,
+    pub latest_version: String,
+    pub latest_tag: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub release_notes: Option<String>,
+    pub published_at: Option<String>,
+    pub checked_at: String,
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct SystemCheckRequest {
@@ -41,7 +63,223 @@ pub struct SystemInfoResponse {
 }
 
 pub async fn health() -> Json<serde_json::Value> {
-    Json(json!({ "status": "ok" }))
+    Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+pub async fn check_update(
+    _actor: Actor,
+    Extension(RequestId(req_id)): Extension<RequestId>,
+) -> Result<Json<UpdateCheckResponse>, ApiError> {
+    let info = fetch_latest_release_info(&req_id).await?;
+    Ok(Json(info))
+}
+
+pub async fn apply_update(
+    actor: Actor,
+    State(state): State<Arc<AppState>>,
+    Extension(RequestId(req_id)): Extension<RequestId>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let payload: ApplyUpdateRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ApplyUpdateRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|err| {
+            ApiError::bad_request(&req_id, format!("invalid JSON request body: {err}"))
+        })?
+    };
+
+    let target_tag = match payload
+        .target_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(tag) => tag.to_owned(),
+        None => fetch_latest_release_info(&req_id).await?.latest_tag,
+    };
+
+    let resp = state
+        .agent
+        .call(RpcRequestEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: req_id.clone(),
+            actor: actor.audit_actor(),
+            timeout_secs: Some(180),
+            operation: AgentOperation::SelfUpdate {
+                target_tag: target_tag.clone(),
+            },
+        })
+        .await
+        .map_err(|err| map_rpc_error(err, &req_id))?;
+
+    match resp {
+        AgentResponse::SelfUpdateApplied {
+            target_tag: applied_tag,
+            restarted,
+            message,
+        } => {
+            if let Ok(audit) = AuditRepo::record(
+                &state.db.writer,
+                NewAuditEntry {
+                    actor: actor.audit_actor(),
+                    actor_type: actor.actor_type().to_owned(),
+                    action: "system.update".to_owned(),
+                    target_type: Some("system".to_owned()),
+                    target_id: Some(applied_tag.clone()),
+                    result: "ok".to_owned(),
+                    request_id: req_id,
+                    details_json: json!({
+                        "target_tag": applied_tag,
+                        "restarted": restarted,
+                        "message": message,
+                    }),
+                },
+            )
+            .await
+            {
+                publish_audit_event(&state.events, &audit);
+            }
+            Ok(Json(json!({
+                "ok": true,
+                "target_tag": applied_tag,
+                "restarted": restarted,
+                "message": message,
+            })))
+        }
+        other => Err(ApiError::internal(
+            req_id,
+            format!("unexpected response to SelfUpdate: {other:?}"),
+        )),
+    }
+}
+
+async fn fetch_latest_release_info(req_id: &str) -> Result<UpdateCheckResponse, ApiError> {
+    let api_url =
+        std::env::var("RUSTOPS_UPDATE_API_URL").unwrap_or_else(|_| UPDATE_RELEASES_API.to_owned());
+    let allow_http =
+        api_url.starts_with("http://127.0.0.1") || api_url.starts_with("http://localhost");
+
+    let mut cmd = Command::new("curl");
+    if allow_http {
+        cmd.args([
+            "-fsSL",
+            "--max-time",
+            "10",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: RustOps-Updater",
+            &api_url,
+        ]);
+    } else {
+        cmd.args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "10",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: RustOps-Updater",
+            &api_url,
+        ]);
+    }
+
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout",
+                "timed out checking GitHub Releases for updates",
+                req_id,
+            )
+        })?
+        .map_err(|err| ApiError::internal(req_id, format!("failed executing curl: {err}")))?;
+
+    if !out.status.success() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "update_check_failed",
+            format!(
+                "failed checking latest release: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            req_id,
+        ));
+    }
+
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "update_parse_failed",
+            format!("invalid release JSON from GitHub: {err}"),
+            req_id,
+        )
+    })?;
+
+    let latest_tag = parsed["tag_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "update_parse_failed",
+                "release JSON missing tag_name",
+                req_id,
+            )
+        })?
+        .to_owned();
+    let latest_version = latest_tag
+        .strip_prefix('v')
+        .unwrap_or(&latest_tag)
+        .to_owned();
+    let current_version = env!("CARGO_PKG_VERSION").to_owned();
+    let update_available = is_newer_version(&current_version, &latest_version);
+    let release_url = parsed["html_url"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("https://github.com/l8PYGIT/RustOps/releases/tag/{latest_tag}"));
+    let release_notes = parsed["body"]
+        .as_str()
+        .map(|s| s.chars().take(600).collect::<String>())
+        .filter(|s| !s.trim().is_empty());
+    let published_at = parsed["published_at"].as_str().map(str::to_owned);
+
+    Ok(UpdateCheckResponse {
+        current_version,
+        latest_version,
+        latest_tag,
+        update_available,
+        release_url,
+        release_notes,
+        published_at,
+        checked_at: now_rfc3339(),
+    })
+}
+
+pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let cleaned = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let core = cleaned.split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver_triple(current), parse_semver_triple(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
 }
 
 pub async fn system_info(
@@ -193,4 +431,19 @@ async fn fetch_live_agent_info(
     };
 
     Ok((agent_version, uptime_secs, host, policy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_semver_versions_accurately() {
+        assert!(is_newer_version("1.3.2", "1.4.0"));
+        assert!(is_newer_version("1.3.2", "v1.3.3"));
+        assert!(is_newer_version("1.9.9", "2.0.0"));
+        assert!(!is_newer_version("1.4.0", "1.4.0"));
+        assert!(!is_newer_version("1.4.0", "1.3.9"));
+        assert!(!is_newer_version("1.4.0", "invalid"));
+    }
 }

@@ -151,6 +151,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/auth/me", get(auth::me))
         .route("/api/v1/system/info", get(system::system_info))
         .route("/api/v1/system/check", post(system::system_check))
+        .route("/api/v1/system/update/check", get(system::check_update))
+        .route("/api/v1/system/update/apply", post(system::apply_update))
         .route("/api/v1/discovery/scan", post(discovery::trigger_scan))
         .route("/api/v1/discovery/results", get(discovery::get_results))
         .route(

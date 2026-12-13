@@ -145,8 +145,15 @@ test('v1.2 end-to-end UI smoke: auth gate, all 10 views, reusable GitHub credent
   await page.getByRole('link', { name: 'Overview' }).click();
   await expect(page.getByRole('heading', { name: 'System Overview' })).toBeVisible();
 
-  // 4. Overview host metrics + System Check -> Jobs live SSE completion.
+  // 4. Overview host metrics + Panel Updates checker + System Check -> Jobs live SSE completion.
   await expect(page.getByText('Agent Online')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Panel Updates' })).toBeVisible();
+  if (process.env.RUSTOPS_EXPECT_UPDATE_TAG) {
+    const tag = process.env.RUSTOPS_EXPECT_UPDATE_TAG;
+    await page.getByRole('button', { name: 'Check for Updates' }).click();
+    await expect(page.getByText(`Update available: ${tag}`)).toBeVisible();
+    await expect(page.getByRole('button', { name: `Update to ${tag}` })).toBeVisible();
+  }
   await page.getByRole('button', { name: 'Run System Check' }).click();
   await expect(page.getByText(/System check queued/)).toBeVisible();
   await page.getByRole('button', { name: 'View Jobs →' }).click();

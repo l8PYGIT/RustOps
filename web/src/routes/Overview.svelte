@@ -2,6 +2,9 @@
   import { onMount } from 'svelte';
   import {
     ApiClientError,
+    applySystemUpdate,
+    checkForUpdates,
+    checkHealth,
     formatBytes,
     formatPercent,
     formatTimestamp,
@@ -12,6 +15,7 @@
     type HostInfoSnapshot,
     type SseSubscribe,
     type SystemInfoResponse,
+    type UpdateCheckResponse,
   } from '../lib/api';
 
   interface Props {
@@ -29,9 +33,11 @@
         | 'audit',
     ) => void;
     subscribeSse: SseSubscribe;
+    updateInfo?: UpdateCheckResponse | null;
+    onUpdateInfo?: (next: UpdateCheckResponse) => void;
   }
 
-  let { onNavigate, subscribeSse }: Props = $props();
+  let { onNavigate, subscribeSse, updateInfo = null, onUpdateInfo }: Props = $props();
 
   type ViewState = 'loading' | 'error' | 'empty' | 'synced';
 
@@ -42,8 +48,86 @@
   let checking = $state(false);
   let checkMessage = $state<{ kind: 'ok' | 'err'; text: string; jobId?: string } | null>(null);
 
+  let localUpdateInfo = $state<UpdateCheckResponse | null>(null);
+  let effectiveUpdate = $derived(localUpdateInfo ?? updateInfo);
+  let checkingUpdates = $state(false);
+  let confirmUpdate = $state(false);
+  let applyingUpdate = $state(false);
+  let updateFeedback = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
   let activeController: AbortController | null = null;
   let loadSeq = 0;
+
+  async function handleCheckUpdates() {
+    if (checkingUpdates) return;
+    checkingUpdates = true;
+    updateFeedback = null;
+    confirmUpdate = false;
+    try {
+      const res = await checkForUpdates();
+      localUpdateInfo = res;
+      onUpdateInfo?.(res);
+      updateFeedback = {
+        kind: 'ok',
+        text: res.update_available
+          ? `New version ${res.latest_tag} is available (current: v${res.current_version}).`
+          : `RustOps v${res.current_version} is up to date.`,
+      };
+    } catch (err) {
+      updateFeedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to check for updates.',
+      };
+    } finally {
+      checkingUpdates = false;
+    }
+  }
+
+  async function waitForReconnectAndReload() {
+    await new Promise((r) => setTimeout(r, 2500));
+    for (let i = 0; i < 30; i += 1) {
+      try {
+        const res = await checkHealth();
+        if (res.status === 'ok') {
+          window.location.reload();
+          return;
+        }
+      } catch {
+        // Server still restarting; keep polling.
+      }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    updateFeedback = {
+      kind: 'ok',
+      text: 'Update installed. Refresh this page once the server finishes restarting.',
+    };
+  }
+
+  async function handleApplyUpdate() {
+    if (!effectiveUpdate || applyingUpdate) return;
+    applyingUpdate = true;
+    confirmUpdate = false;
+    updateFeedback = null;
+    try {
+      const res = await applySystemUpdate(effectiveUpdate.latest_tag);
+      updateFeedback = {
+        kind: 'ok',
+        text: res.restarted
+          ? `${res.message} Reconnecting automatically…`
+          : res.message,
+      };
+      if (res.restarted) {
+        void waitForReconnectAndReload();
+      }
+    } catch (err) {
+      updateFeedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Update failed.',
+      };
+    } finally {
+      applyingUpdate = false;
+    }
+  }
 
   async function loadSystemInfo(silent = false) {
     activeController?.abort();
@@ -476,5 +560,97 @@
         </div>
       </div>
     {/if}
+
+    <div class="panel-card p-5 space-y-3.5">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-sm font-semibold">Panel Updates</h2>
+            {#if effectiveUpdate}
+              <span
+                class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
+                style={effectiveUpdate.update_available
+                  ? 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);'
+                  : 'background-color: var(--surface-elevated); color: var(--muted);'}
+              >
+                {effectiveUpdate.update_available
+                  ? `Update available: ${effectiveUpdate.latest_tag}`
+                  : `Up to date (v${effectiveUpdate.current_version})`}
+              </span>
+            {/if}
+          </div>
+          <p class="text-xs" style="color: var(--muted);">
+            {#if effectiveUpdate}
+              Current <span class="mono-tabular">v{effectiveUpdate.current_version}</span>
+              · Latest <span class="mono-tabular">{effectiveUpdate.latest_tag}</span>
+              · Verified with SHA-256 before replacing binaries.
+              <a
+                href={effectiveUpdate.release_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="underline ml-1"
+              >
+                Release notes ↗
+              </a>
+            {:else}
+              Check GitHub Releases for newer RustOps versions and apply verified one-click updates.
+            {/if}
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+            onclick={handleCheckUpdates}
+            disabled={checkingUpdates || applyingUpdate}
+          >
+            {checkingUpdates ? 'Checking…' : 'Check for Updates'}
+          </button>
+
+          {#if effectiveUpdate?.update_available}
+            {#if !confirmUpdate}
+              <button
+                type="button"
+                class="btn-primary rounded-md px-3.5 py-1.5 text-xs font-medium disabled:opacity-60"
+                onclick={() => (confirmUpdate = true)}
+                disabled={applyingUpdate}
+              >
+                {applyingUpdate ? 'Updating…' : `Update to ${effectiveUpdate.latest_tag}`}
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="btn-primary rounded-md px-3.5 py-1.5 text-xs font-medium disabled:opacity-60"
+                onclick={handleApplyUpdate}
+                disabled={applyingUpdate}
+              >
+                {applyingUpdate ? 'Downloading & Installing…' : 'Confirm Update & Restart'}
+              </button>
+              <button
+                type="button"
+                class="btn-secondary rounded-md px-2.5 py-1.5 text-xs font-medium"
+                onclick={() => (confirmUpdate = false)}
+                disabled={applyingUpdate}
+              >
+                Cancel
+              </button>
+            {/if}
+          {/if}
+        </div>
+      </div>
+
+      {#if updateFeedback}
+        <div
+          role={updateFeedback.kind === 'err' ? 'alert' : 'status'}
+          class="rounded-md border px-3.5 py-2.5 text-xs"
+          style={updateFeedback.kind === 'ok'
+            ? 'background-color: var(--ok-bg); border-color: var(--ok-border);'
+            : 'background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);'}
+        >
+          {updateFeedback.text}
+        </div>
+      {/if}
+    </div>
   {/if}
 </section>

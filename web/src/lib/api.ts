@@ -50,6 +50,24 @@ export interface SystemCheckResponse {
   job_id: string;
 }
 
+export interface UpdateCheckResponse {
+  current_version: string;
+  latest_version: string;
+  latest_tag: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes: string | null;
+  published_at: string | null;
+  checked_at: string;
+}
+
+export interface ApplyUpdateResponse {
+  ok: boolean;
+  target_tag: string;
+  restarted: boolean;
+  message: string;
+}
+
 export type JobState =
   | 'queued'
   | 'leased'
@@ -298,6 +316,25 @@ export async function runSystemCheck(idempotencyKey?: string): Promise<SystemChe
     method: 'POST',
     body: JSON.stringify(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
   });
+}
+
+export async function checkForUpdates(signal?: AbortSignal): Promise<UpdateCheckResponse> {
+  return apiFetch<UpdateCheckResponse>('/api/v1/system/update/check', { signal });
+}
+
+export async function applySystemUpdate(targetTag?: string): Promise<ApplyUpdateResponse> {
+  return apiFetch<ApplyUpdateResponse>('/api/v1/system/update/apply', {
+    method: 'POST',
+    body: JSON.stringify(targetTag ? { target_tag: targetTag } : {}),
+  });
+}
+
+export async function checkHealth(): Promise<{ status: string; version?: string }> {
+  return apiFetch<{ status: string; version?: string }>(
+    '/api/v1/health',
+    {},
+    { skipUnauthorizedCallback: true },
+  );
 }
 
 export async function listJobs(

@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import {
     ApiClientError,
+    checkForUpdates,
     closeAllEventStreams,
     getMe,
     logout,
@@ -12,6 +13,7 @@
     type SseEventType,
     type SseStatus,
     type SseSubscribe,
+    type UpdateCheckResponse,
     type User,
   } from './lib/api';
   import Audit from './routes/Audit.svelte';
@@ -81,6 +83,15 @@
   let theme = $state<'dark' | 'light'>(initialTheme());
   let signingOut = $state(false);
   let sseStatus = $state<SseStatus>('disconnected');
+  let updateInfo = $state<UpdateCheckResponse | null>(null);
+
+  async function quietCheckUpdates() {
+    try {
+      updateInfo = await checkForUpdates();
+    } catch {
+      // Ignore offline/rate-limit errors during passive background check.
+    }
+  }
 
   const sseListeners: Record<SseEventType, Set<(data: string) => void>> = {
     'host.metrics': new Set(),
@@ -177,6 +188,7 @@
       user = me.user;
       authPhase = 'authenticated';
       startSharedEvents();
+      void quietCheckUpdates();
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 401) {
         stopSharedEvents();
@@ -195,6 +207,7 @@
     setCsrfToken(auth.csrf_token);
     authPhase = 'authenticated';
     startSharedEvents();
+    void quietCheckUpdates();
   }
 
   async function handleSignOut() {
@@ -286,9 +299,22 @@
             </span>
             <div class="min-w-0">
               <div class="text-sm font-semibold leading-tight truncate">RustOps</div>
-              <div class="text-[11px] tabular-nums" style="color: var(--muted);">v1.3.2 Git PaaS</div>
+              <div class="text-[11px] tabular-nums" style="color: var(--muted);">
+                v{updateInfo?.current_version ?? '1.4.0'}
+              </div>
             </div>
           </div>
+          {#if updateInfo?.update_available}
+            <button
+              type="button"
+              class="rounded-full border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0"
+              style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
+              onclick={() => navigate('overview')}
+              title={`Update available: ${updateInfo.latest_tag}`}
+            >
+              {updateInfo.latest_tag} ↑
+            </button>
+          {/if}
         </div>
 
         <nav aria-label="Primary" class="flex md:flex-col gap-1 overflow-x-auto md:overflow-visible p-1 -m-1">
@@ -439,7 +465,12 @@
 
     <main class="flex-1 min-w-0 p-5 md:p-8 max-w-6xl w-full mx-auto">
       {#if activeRoute === 'overview'}
-        <Overview onNavigate={navigate} {subscribeSse} />
+        <Overview
+          onNavigate={navigate}
+          {subscribeSse}
+          {updateInfo}
+          onUpdateInfo={(next) => (updateInfo = next)}
+        />
       {:else if activeRoute === 'projects'}
         <Projects {subscribeSse} onOpenCredentials={() => navigate('credentials')} />
       {:else if activeRoute === 'credentials'}
