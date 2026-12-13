@@ -15,7 +15,9 @@ pub use discovery::{
 pub use domain::{JobState, Ownership, ParseDomainEnumError, Runtime, ServiceStatus};
 pub use framing::{FramingError, read_frame, write_frame};
 pub use manifest::{
-    HealthcheckKind, ManifestError, ProjectManifest, validate_ssrf_safe_healthcheck,
+    HealthcheckKind, ManifestError, ManifestServices, PostgresServiceSpec, ProjectManifest,
+    SHARED_DOCKER_NETWORK, SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, validate_network_alias,
+    validate_ssrf_safe_healthcheck,
 };
 pub use policy::{
     AdoptBoundariesConfig, BuildPolicyConfig, DiscoveryPolicyConfig, PolicyConfig,

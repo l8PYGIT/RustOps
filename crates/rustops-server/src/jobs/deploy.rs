@@ -2,12 +2,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rand::RngCore;
+use rand::rngs::OsRng;
 use rustops_protocol::{
     AgentOperation, AgentResponse, HealthcheckKind, NginxSiteSpec, NginxSslMode, PROTOCOL_VERSION,
-    ProjectManifest, RpcError, RpcErrorCode, RpcRequestEnvelope,
+    ProjectManifest, RpcError, RpcErrorCode, RpcRequestEnvelope, SHARED_POSTGRES_HOST,
+    SHARED_POSTGRES_PORT, validate_network_alias,
 };
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_client::AgentClient;
@@ -86,7 +90,7 @@ pub async fn execute_deploy(
         })?;
 
     // Decrypt project env secrets ONLY in memory right before clone/stage RPC calls.
-    let env_vars = SecretRepo::decrypt_all_for_project(&db.reader, cipher, &project.id).await?;
+    let mut env_vars = SecretRepo::decrypt_all_for_project(&db.reader, cipher, &project.id).await?;
     let mut secret_values: Vec<String> = env_vars.iter().map(|(_, v)| v.clone()).collect();
 
     // Resolve Git auth: reusable saved Credential takes priority, fallback to per-project GIT_TOKEN.
@@ -233,6 +237,172 @@ pub async fn execute_deploy(
             };
             match ProjectManifest::from_toml_str(&raw) {
                 Ok(m) => {
+                    // 2c. Auto-provision isolated DB/user on the shared PostgreSQL container BEFORE
+                    // checking [env].required so DATABASE_URL is satisfied on first deploy.
+                    if let Some(env_key) = m.postgres_env_key() {
+                        let db_ident = derive_managed_pg_ident(&project.slug);
+                        let existing_val = env_vars
+                            .iter()
+                            .find(|(k, _)| k == env_key)
+                            .map(|(_, v)| v.clone());
+                        let maybe_pw = match existing_val.as_deref() {
+                            Some(existing_url) => match parse_managed_postgres_password(
+                                existing_url,
+                                &db_ident,
+                                &db_ident,
+                            ) {
+                                Some(pw) => Some(pw),
+                                None => {
+                                    combined_logs.push(format!(
+                                        "[services] keeping existing user-configured {env_key} (skipping managed postgres)"
+                                    ));
+                                    None
+                                }
+                            },
+                            None => Some(generate_pg_password()),
+                        };
+
+                        if let Some(db_password) = maybe_pw {
+                            let provisional_url = format!(
+                                "postgres://{db_ident}:{db_password}@{SHARED_POSTGRES_HOST}:{SHARED_POSTGRES_PORT}/{db_ident}"
+                            );
+                            secret_values.push(db_password.clone());
+                            secret_values.push(provisional_url);
+
+                            let prov_resp = agent
+                                .call(RpcRequestEnvelope {
+                                    version: PROTOCOL_VERSION,
+                                    request_id: job.id.clone(),
+                                    actor: job.created_by.clone(),
+                                    timeout_secs: Some(180),
+                                    operation: AgentOperation::ProvisionPostgres {
+                                        project_slug: project.slug.clone(),
+                                        db_name: db_ident.clone(),
+                                        db_user: db_ident.clone(),
+                                        db_password: db_password.clone(),
+                                    },
+                                })
+                                .await;
+
+                            match prov_resp {
+                                Ok(AgentResponse::PostgresProvisioned {
+                                    host,
+                                    port,
+                                    database,
+                                    username,
+                                    detail,
+                                    ..
+                                }) => {
+                                    let final_url = format!(
+                                        "postgres://{username}:{db_password}@{host}:{port}/{database}"
+                                    );
+                                    secret_values.push(final_url.clone());
+                                    if existing_val.as_deref() != Some(final_url.as_str()) {
+                                        SecretRepo::upsert(
+                                            &db.writer,
+                                            cipher,
+                                            &project.id,
+                                            env_key,
+                                            &final_url,
+                                        )
+                                        .await?;
+                                        if let Some(entry) =
+                                            env_vars.iter_mut().find(|(k, _)| k == env_key)
+                                        {
+                                            entry.1 = final_url;
+                                        } else {
+                                            env_vars.push((env_key.to_owned(), final_url));
+                                        }
+                                    }
+                                    combined_logs.push(format!(
+                                        "[services] {detail} -> {env_key} ready"
+                                    ));
+                                }
+                                Ok(other) => {
+                                    let msg = redact_log_line(
+                                        &format!(
+                                            "unexpected response to ProvisionPostgres: {other:?}"
+                                        ),
+                                        &secret_values,
+                                    );
+                                    combined_logs.push(format!("[services] ERROR: {msg}"));
+                                    let safe_log =
+                                        redact_log_line(&combined_logs.join("\n"), &secret_values);
+                                    return fail_deploy(
+                                        db,
+                                        events,
+                                        &payload.deployment_id,
+                                        msg,
+                                        Some(&safe_log),
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    let safe_err =
+                                        redact_log_line(&err.to_string(), &secret_values);
+                                    combined_logs.push(format!("[services] ERROR: {safe_err}"));
+                                    let safe_log =
+                                        redact_log_line(&combined_logs.join("\n"), &secret_values);
+                                    return fail_deploy(
+                                        db,
+                                        events,
+                                        &payload.deployment_id,
+                                        safe_err,
+                                        Some(&safe_log),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+
+                    // 2d. Block cross-project DNS alias hijacking on the shared Docker network.
+                    if let Some(raw_alias) = m
+                        .network
+                        .alias
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && let Ok(clean_alias) = validate_network_alias(raw_alias)
+                    {
+                        let mut conflict_slug = None;
+                        for probe in [clean_alias.clone(), clean_alias.replace('-', "_")] {
+                            if let Some(other) =
+                                ProjectRepo::get_by_id_or_slug(&db.reader, &probe).await?
+                                && other.id != project.id
+                            {
+                                conflict_slug = Some(other.slug);
+                                break;
+                            }
+                        }
+                        if let Some(other_slug) = conflict_slug {
+                            let msg = format!(
+                                "deployment blocked by rustops.toml: network.alias '{clean_alias}' conflicts with existing project '{other_slug}'"
+                            );
+                            combined_logs.push(format!("[manifest] BLOCKED: {msg}"));
+                            let log_snapshot =
+                                redact_log_line(&combined_logs.join("\n"), &secret_values);
+                            let _ = DeploymentRepo::update_progress(
+                                &db.writer,
+                                &payload.deployment_id,
+                                DeploymentProgress {
+                                    state: "failed",
+                                    commit_sha: resolved_commit.as_deref(),
+                                    error_message: Some(&msg),
+                                    build_log: Some(&log_snapshot),
+                                    finished: true,
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                            publish_deployment(db, events, &payload.deployment_id).await;
+                            return Err(JobRunnerError::Agent(RpcError {
+                                code: RpcErrorCode::PolicyDenied,
+                                message: msg,
+                            }));
+                        }
+                    }
+
                     if !m.env.required.is_empty() {
                         let missing: Vec<&str> = m
                             .env
@@ -274,10 +444,12 @@ pub async fn execute_deploy(
                         }
                     }
                     combined_logs.push(format!(
-                        "[manifest] loaded rustops.toml (name={}, runtime={}, port={:?}, required_env={})",
+                        "[manifest] loaded rustops.toml (name={}, runtime={}, port={:?}, shared_network={}, postgres={}, required_env={})",
                         m.project.name,
                         m.project.runtime,
                         m.network.port,
+                        m.uses_shared_network(),
+                        m.postgres_env_key().is_some(),
                         m.env.required.len()
                     ));
                     Some(m)
@@ -337,6 +509,41 @@ pub async fn execute_deploy(
             .map(|m| m.deployment.rollback_on_failure)
             .unwrap_or(true);
 
+    let effective_shared_network = loaded_manifest
+        .as_ref()
+        .is_some_and(ProjectManifest::uses_shared_network);
+    let effective_network_alias = if effective_shared_network {
+        let raw_alias = loaded_manifest
+            .as_ref()
+            .and_then(|m| m.network.alias.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| project.slug.to_ascii_lowercase().replace('_', "-"));
+        match validate_network_alias(&raw_alias) {
+            Ok(clean) => Some(clean),
+            Err(msg) => {
+                combined_logs.push(format!("[manifest] ERROR: {msg}"));
+                let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+                return fail_deploy(
+                    db,
+                    events,
+                    &payload.deployment_id,
+                    msg,
+                    Some(&safe_log),
+                )
+                .await;
+            }
+        }
+    } else {
+        None
+    };
+    let effective_compose_service = loaded_manifest
+        .as_ref()
+        .and_then(|m| m.compose.service.clone())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
     let stage_resp = agent
         .call(RpcRequestEnvelope {
             version: PROTOCOL_VERSION,
@@ -352,6 +559,9 @@ pub async fn execute_deploy(
                 compose_file: effective_compose.clone(),
                 runtime_mode: runtime_mode.clone(),
                 port: effective_port,
+                shared_network: effective_shared_network,
+                network_alias: effective_network_alias,
+                compose_service: effective_compose_service,
             },
         })
         .await;
@@ -935,5 +1145,120 @@ async fn record_deploy_audit(
         && let Ok(val) = serde_json::to_value(&audit)
     {
         events.publish(EVENT_AUDIT_CREATED, val);
+    }
+}
+
+/// Deterministically derives an isolated PostgreSQL identifier (`app_<slug>_<6hex>`) from
+/// a project slug so untrusted `rustops.toml` manifests can never select another project's DB
+/// and visually similar slugs (`my-app` vs `my_app`) never collide.
+pub fn derive_managed_pg_ident(project_slug: &str) -> String {
+    let digest = Sha256::digest(project_slug.as_bytes());
+    let suffix = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
+
+    let mut sanitized = String::with_capacity(project_slug.len().min(48));
+    let mut last_was_underscore = false;
+    for ch in project_slug.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() {
+            last_was_underscore = false;
+            Some(ch.to_ascii_lowercase())
+        } else if !last_was_underscore {
+            last_was_underscore = true;
+            Some('_')
+        } else {
+            None
+        };
+        if let Some(c) = mapped {
+            if sanitized.len() >= 48 {
+                break;
+            }
+            sanitized.push(c);
+        }
+    }
+    let clean = sanitized.trim_matches('_');
+    let prefix = if clean.is_empty() { "proj" } else { clean };
+    format!("app_{prefix}_{suffix}")
+}
+
+fn generate_pg_password() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut buf = [0u8; 32];
+    OsRng.fill_bytes(&mut buf);
+    buf.into_iter()
+        .map(|b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+        .collect()
+}
+
+fn parse_managed_postgres_password(
+    url: &str,
+    expected_user: &str,
+    expected_db: &str,
+) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("postgres://")
+        .or_else(|| trimmed.strip_prefix("postgresql://"))?;
+    let (creds, host_and_db) = rest.split_once('@')?;
+    let (user, pass) = creds.split_once(':')?;
+    if user != expected_user
+        || pass.len() < 16
+        || pass.len() > 128
+        || !pass.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let host_and_db = host_and_db.split('?').next()?;
+    let (host_port, db) = host_and_db.split_once('/')?;
+    if db != expected_db || host_port != format!("{SHARED_POSTGRES_HOST}:{SHARED_POSTGRES_PORT}") {
+        return None;
+    }
+    Some(pass.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_pg_ident_is_deterministic_and_collision_free() {
+        let a = derive_managed_pg_ident("self");
+        let b = derive_managed_pg_ident("drive");
+        assert!(a.starts_with("app_self_"));
+        assert!(b.starts_with("app_drive_"));
+        assert_eq!(a, derive_managed_pg_ident("self"));
+        assert_ne!(a, b);
+
+        let dash = derive_managed_pg_ident("my-app");
+        let under = derive_managed_pg_ident("my_app");
+        assert_ne!(dash, under, "hash suffix must prevent dash/underscore collisions");
+
+        let long = derive_managed_pg_ident(&"a".repeat(90));
+        assert!(long.len() <= 63);
+    }
+
+    #[test]
+    fn parses_only_matching_managed_postgres_urls() {
+        let ident = derive_managed_pg_ident("self");
+        let pw = "AbCdEfGh12345678901234567890abcd";
+        let managed = format!(
+            "postgres://{ident}:{pw}@{SHARED_POSTGRES_HOST}:{SHARED_POSTGRES_PORT}/{ident}"
+        );
+        assert_eq!(
+            parse_managed_postgres_password(&managed, &ident, &ident).as_deref(),
+            Some(pw)
+        );
+
+        let with_query = format!("{managed}?sslmode=disable");
+        assert_eq!(
+            parse_managed_postgres_password(&with_query, &ident, &ident).as_deref(),
+            Some(pw)
+        );
+
+        let external = format!("postgres://{ident}:{pw}@db.example.com:5432/{ident}");
+        assert!(parse_managed_postgres_password(&external, &ident, &ident).is_none());
+
+        let wrong_db = format!(
+            "postgres://{ident}:{pw}@{SHARED_POSTGRES_HOST}:{SHARED_POSTGRES_PORT}/other_db"
+        );
+        assert!(parse_managed_postgres_password(&wrong_db, &ident, &ident).is_none());
     }
 }

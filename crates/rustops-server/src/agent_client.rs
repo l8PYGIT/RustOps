@@ -11,10 +11,10 @@ use rustops_protocol::{
     AgentOperation, AgentResponse, DiscoverySnapshot, FramingError, HostInfoSnapshot, LogEntry,
     MAX_FRAME_BYTES, OperationState, OperationStatusView, PROTOCOL_VERSION, PolicySummaryView,
     ProjectDirSummary, RpcError, RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope, Runtime,
-    ServiceActionKind, ServiceLogsPage, ServiceMetrics, ServiceStatus, SupervisorActionKind,
-    SupervisorActionResult, SupervisorConfigFile, SupervisorConfigFileSummary,
-    SupervisorDaemonInfo, SupervisorLogChunk, SupervisorLogStream, SupervisorProcessInfo,
-    SupervisorSnapshot, read_frame, write_frame,
+    SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, ServiceActionKind, ServiceLogsPage,
+    ServiceMetrics, ServiceStatus, SupervisorActionKind, SupervisorActionResult,
+    SupervisorConfigFile, SupervisorConfigFileSummary, SupervisorDaemonInfo, SupervisorLogChunk,
+    SupervisorLogStream, SupervisorProcessInfo, SupervisorSnapshot, read_frame, write_frame,
 };
 use tokio::net::UnixStream;
 
@@ -153,6 +153,7 @@ struct FakeAgentState {
     service_logs: HashMap<(Runtime, String), Vec<LogEntry>>,
     healthcheck_healthy: bool,
     activated_releases: Vec<String>,
+    provisioned_postgres: Vec<(String, String, String)>,
     supervisor_processes: Vec<SupervisorProcessInfo>,
     supervisor_configs: BTreeMap<String, String>,
     scripted: VecDeque<Result<AgentResponse, RpcError>>,
@@ -199,6 +200,7 @@ impl FakeAgentClient {
                 service_logs: HashMap::new(),
                 healthcheck_healthy: true,
                 activated_releases: Vec::new(),
+                provisioned_postgres: Vec::new(),
                 supervisor_processes: default_fake_supervisor_processes(),
                 supervisor_configs: default_fake_supervisor_configs(),
                 scripted: VecDeque::new(),
@@ -257,6 +259,11 @@ impl FakeAgentClient {
     pub fn activated_releases(&self) -> Vec<String> {
         let guard = self.state.lock().expect("fake agent mutex poisoned");
         guard.activated_releases.clone()
+    }
+
+    pub fn provisioned_postgres(&self) -> Vec<(String, String, String)> {
+        let guard = self.state.lock().expect("fake agent mutex poisoned");
+        guard.provisioned_postgres.clone()
     }
 
     pub fn push_scripted_result(&self, result: Result<AgentResponse, RpcError>) {
@@ -457,6 +464,33 @@ impl AgentClient for FakeAgentClient {
                 build_log: Some(format!("[fake-stage] staged {project_slug}/{release_id}")),
                 detected_runtime: runtime_mode.or_else(|| Some("static".to_owned())),
             }),
+            AgentOperation::ProvisionPostgres {
+                project_slug,
+                db_name,
+                db_user,
+                ..
+            } => {
+                let already_exists = guard
+                    .provisioned_postgres
+                    .iter()
+                    .any(|(_, d, _)| d == &db_name);
+                guard.provisioned_postgres.push((
+                    project_slug.clone(),
+                    db_name.clone(),
+                    db_user.clone(),
+                ));
+                Ok(AgentResponse::PostgresProvisioned {
+                    host: SHARED_POSTGRES_HOST.to_owned(),
+                    port: SHARED_POSTGRES_PORT,
+                    database: db_name.clone(),
+                    username: db_user.clone(),
+                    created_server: guard.provisioned_postgres.len() == 1,
+                    created_database: !already_exists,
+                    detail: format!(
+                        "fake shared postgres ready (host={SHARED_POSTGRES_HOST}:{SHARED_POSTGRES_PORT}, db={db_name}, user={db_user})"
+                    ),
+                })
+            }
             AgentOperation::ActivateRelease {
                 project_slug,
                 release_id,

@@ -14,8 +14,9 @@ Prepare any repository so it passes every RustOps security gate, declares its po
 1. `rustops-server` shallow-clones the configured branch into `/var/lib/rustops/staging/<slug>/<release_id>` using the project's attached **Saved Credential** (GitHub/GitLab repos can be imported directly from the **Projects → + New Project** repo picker).
 2. `rustops-server` runs a **pre-deploy secret scan** on the cloned tree. Any leaked `.env`, private key, or API token **blocks the deploy**.
 3. If **`rustops.toml`** exists at the repo root (non-symlink), `rustops-server` parses and validates it:
+   - If `[services] postgres = true` (or `[services.postgres]`) is enabled and the project does not already have a custom external `DATABASE_URL`, `rustops-agent` ensures the single shared PostgreSQL container (`rustops-postgres` on `rustops-shared`) is running, creates an isolated database and role for this project (`app_<slug>_<hash>`), encrypts & stores `DATABASE_URL` in project secrets, and injects it automatically before checking `[env].required`.
    - Fails fast if any key in `[env].required` is missing from the project's encrypted **Environment** secrets.
-   - Auto-applies `project.runtime`, `network.port`, `network.subdomain`, `network.websocket`, `network.max_body_size`, `compose.file`, `healthcheck` (`type`, `path` or `target`, `timeout_secs`), and `deployment.rollback_on_failure` (while never allowing untrusted manifests to weaken host policy, hijack other projects' domains, or bypass SSRF checks).
+   - Auto-applies `project.runtime`, `network.port`, `network.subdomain`, `network.websocket`, `network.max_body_size`, `network.shared_network`, `network.alias`, `compose.file`, `compose.service`, `services.postgres`, `healthcheck` (`type`, `path` or `target`, `timeout_secs`), and `deployment.rollback_on_failure` (while never allowing untrusted manifests to weaken host policy, hijack other projects' domains/aliases/databases, or bypass SSRF checks).
 4. `rustops-agent` copies files (skipping `.git`, `.venv`, `target`, `node_modules`, and symlinks) into an immutable release directory `/srv/rustops/stacks/<slug>/releases/<release_id>/`, writes project Environment secrets to `.env` (`0600`), validates Compose security policy, swaps the `current` symlink atomically, and runs `docker compose -p rustops-<slug> up -d --build --remove-orphans` (with an isolated writable Docker home under `/run/rustops-agent/docker-home`).
 5. Optional SSRF-safe HTTP/TCP/Process healthcheck runs (from UI or `rustops.toml`). On failure, RustOps automatically rolls back to the previous release.
 6. **Auto-Subdomain Nginx Provisioning (`v1.5+`):** If the server has **Domains → Auto-Subdomain Defaults** enabled (e.g., `base_domain = "l8py.com"` with a Wildcard/Origin TLS cert or Certbot HTTP-01) and the project has a port (`[network].port` or project port), RustOps automatically writes `/etc/nginx/conf.d/rustops-<subdomain>.<base_domain>.conf`, runs `nginx -t` (with atomic rollback on error), reloads Nginx, and links the HTTPS domain to the project!
@@ -67,9 +68,19 @@ port = 3000              # loopback port on host (127.0.0.1:<port>)
 subdomain = "my-app"     # optional single DNS label (a-z, 0-9, '-') -> my-app.<base_domain>
 websocket = true         # optional (defaults to server Nginx Settings)
 max_body_size = "20m"    # optional upload limit, e.g. "20m", "100m" (defaults to server Nginx Settings)
+shared_network = true    # optional: attach to internal `rustops-shared` Docker network (auto-enabled when postgres = true)
+alias = "my-app"         # optional internal DNS name on `rustops-shared` (defaults to project slug)
 
 [compose]
 file = "compose.yml"     # optional relative path (no '..' or leading '/')
+service = "app"          # optional primary service name in compose.yml that receives `network.alias`
+
+[services]
+postgres = true          # optional: auto-provision isolated DB + user on shared `rustops-postgres` and inject DATABASE_URL
+# Or customize env key:
+# [services.postgres]
+# enabled = true
+# env = "PRIMARY_DB_URL"
 
 [env]
 # UPPER_SNAKE_CASE keys required at deploy time (fail fast if missing in RustOps Environment)
@@ -85,6 +96,7 @@ rollback_on_failure = true
 ```
 
 - **Subdomain rule:** `[network].subdomain` MUST be a single lowercase DNS label (`a-z`, `0-9`, `-`, no dots like `evil.other.com`). RustOps automatically combines it with the server's configured `base_domain` (e.g. `subdomain = "pay"` + `base_domain = "l8py.com"` → `https://pay.l8py.com`). If omitted, RustOps uses the project's slug.
+- **Inter-project communication & shared PostgreSQL:** Set `[network] shared_network = true` (and optional `alias = "drive"`) so projects reach each other directly via internal Docker DNS (`http://drive:<container_port>`). Set `[services] postgres = true` to auto-provision an isolated database & role on the shared `rustops-postgres` container without spinning up a separate Postgres per project (`DATABASE_URL` is auto-generated, encrypted, and injected; manually setting an external `DATABASE_URL` in project Environment overrides managed provisioning).
 - **For worker / Telegram bots without an HTTP server:** omit `[network]` and `[healthcheck]`, keep `[env].required = ["BOT_TOKEN"]`, and set `runtime = "compose"` with a persistent named volume for SQLite/state.
 - **For bots with an HTTP admin panel / webhook server:** set `[network].port`, `[network].subdomain`, and `[healthcheck] type = "http", path = "/health"`.
 - **For static SPAs:** set `runtime = "compose"` (with `Dockerfile` + `compose.yml`), `[network] port = 8080, subdomain = "..."`, `[healthcheck] type = "http", path = "/"`, and omit `[env]` if none are needed.

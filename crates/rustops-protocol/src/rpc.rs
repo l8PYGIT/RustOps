@@ -124,6 +124,18 @@ pub enum AgentOperation {
         runtime_mode: Option<String>,
         #[serde(default)]
         port: Option<u16>,
+        #[serde(default)]
+        shared_network: bool,
+        #[serde(default)]
+        network_alias: Option<String>,
+        #[serde(default)]
+        compose_service: Option<String>,
+    },
+    ProvisionPostgres {
+        project_slug: String,
+        db_name: String,
+        db_user: String,
+        db_password: String,
     },
     ActivateRelease {
         project_slug: String,
@@ -400,6 +412,15 @@ pub enum AgentResponse {
         build_log: Option<String>,
         #[serde(default)]
         detected_runtime: Option<String>,
+    },
+    PostgresProvisioned {
+        host: String,
+        port: u16,
+        database: String,
+        username: String,
+        created_server: bool,
+        created_database: bool,
+        detail: String,
     },
     ReleaseActivated {
         active_symlink: String,

@@ -1,6 +1,7 @@
 pub mod deploy;
 pub mod discovery;
 pub mod host;
+pub mod infra;
 pub mod nginx;
 pub mod ops;
 pub mod optimize;

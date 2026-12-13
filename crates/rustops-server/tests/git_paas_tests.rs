@@ -7,12 +7,13 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use hmac::{Hmac, Mac};
 use http_body_util::BodyExt;
+use rustops_protocol::AgentOperation;
 use rustops_server::agent_client::FakeAgentClient;
 use rustops_server::api::{AppState, build_router};
 use rustops_server::auth::{LoginRateLimiter, PeerInfo};
 use rustops_server::config::ServerConfig;
 use rustops_server::crypto::SecretsCipher;
-use rustops_server::db::DbPools;
+use rustops_server::db::{DbPools, ProjectRepo, SecretRepo};
 use rustops_server::events::EventBus;
 use rustops_server::jobs::JobRunner;
 use serde_json::{Value, json};
@@ -451,6 +452,374 @@ timeout_secs = 5
             .as_str()
             .unwrap_or("")
             .contains("[manifest] loaded rustops.toml")
+    );
+
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
+async fn create_git_repo_with_manifest(dir: &Path, manifest_toml: &str) -> String {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("index.html"), "<h1>Service</h1>\n").unwrap();
+    fs::write(dir.join("rustops.toml"), manifest_toml).unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "RustOps Test"],
+        vec!["config", "user.email", "test@rustops.local"],
+        vec!["add", "."],
+        vec!["commit", "-m", "init with rustops.toml"],
+    ] {
+        let out = Command::new("git")
+            .args(&args)
+            .current_dir(dir)
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+    }
+    format!("file://{}", dir.display())
+}
+
+async fn wait_for_deployment(app: &axum::Router, dep_id: &str) -> Value {
+    for _ in 0..60 {
+        let (_, d) = cli_json(
+            app,
+            Method::GET,
+            &format!("/api/v1/deployments/{dep_id}"),
+            None,
+        )
+        .await;
+        if matches!(
+            d["deployment"]["state"].as_str().unwrap_or(""),
+            "succeeded" | "failed" | "rolled_back"
+        ) {
+            return d["deployment"].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("deployment {dep_id} did not finish in time");
+}
+
+#[tokio::test]
+async fn shared_network_and_managed_postgres_isolate_projects_and_block_hijacking() {
+    let tmp = TempDir::new().unwrap();
+    let db = DbPools::connect(&tmp.path().join("shared_pg.db"))
+        .await
+        .unwrap();
+    let cipher = SecretsCipher::ephemeral();
+    let agent = Arc::new(FakeAgentClient::new());
+    let events = Arc::new(EventBus::new());
+    let jobs = JobRunner::new(db.clone(), agent.clone(), (*events).clone())
+        .with_cipher(cipher.clone())
+        .with_staging_root(tmp.path().join("staging"));
+    let shutdown = CancellationToken::new();
+    let handle = jobs.clone().spawn(shutdown.clone());
+
+    let state = Arc::new(AppState {
+        db: db.clone(),
+        agent: agent.clone(),
+        events,
+        jobs,
+        cipher: cipher.clone(),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        config: ServerConfig::default(),
+    });
+    let app = build_router(state);
+
+    // 1. Two projects ("self" and "drive") sharing one Postgres server and internal network
+    let self_repo = create_git_repo_with_manifest(
+        &tmp.path().join("self-repo"),
+        r#"
+schema_version = 1
+[project]
+name = "self"
+runtime = "static"
+[network]
+port = 4100
+shared_network = true
+alias = "self"
+[services]
+postgres = true
+[env]
+required = ["DATABASE_URL"]
+"#,
+    )
+    .await;
+
+    let drive_repo = create_git_repo_with_manifest(
+        &tmp.path().join("drive-repo"),
+        r#"
+schema_version = 1
+[project]
+name = "drive"
+runtime = "static"
+[network]
+port = 4200
+[services]
+postgres = true
+[env]
+required = ["DATABASE_URL"]
+"#,
+    )
+    .await;
+
+    for (slug, name, repo) in [
+        ("self", "Self App", &self_repo),
+        ("drive", "Drive App", &drive_repo),
+    ] {
+        let (st, _) = cli_json(
+            &app,
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({
+                "slug": slug,
+                "name": name,
+                "repository_url": repo,
+                "branch": "main",
+                "runtime": "auto"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // Deploy BOTH without pre-setting DATABASE_URL -> auto-provisioned and satisfies env.required!
+    let (st, dep_self_resp) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/self/deploy",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let dep_self = wait_for_deployment(&app, dep_self_resp["deployment_id"].as_str().unwrap()).await;
+    assert_eq!(dep_self["state"], "succeeded", "self deploy: {dep_self}");
+
+    let (st, dep_drive_resp) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/drive/deploy",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let dep_drive =
+        wait_for_deployment(&app, dep_drive_resp["deployment_id"].as_str().unwrap()).await;
+    assert_eq!(dep_drive["state"], "succeeded", "drive deploy: {dep_drive}");
+
+    // Verify distinct isolated DB/user names were provisioned on the shared Postgres server
+    let provisioned = agent.provisioned_postgres();
+    assert_eq!(provisioned.len(), 2);
+    assert_eq!(provisioned[0].0, "self");
+    assert_eq!(provisioned[1].0, "drive");
+    assert!(provisioned[0].1.starts_with("app_self_"));
+    assert!(provisioned[1].1.starts_with("app_drive_"));
+    assert_ne!(provisioned[0].1, provisioned[1].1);
+
+    // Verify encrypted DATABASE_URL was saved for both and NEVER leaked into build logs
+    let self_proj = ProjectRepo::get_by_id_or_slug(&db.reader, "self")
+        .await
+        .unwrap()
+        .unwrap();
+    let drive_proj = ProjectRepo::get_by_id_or_slug(&db.reader, "drive")
+        .await
+        .unwrap()
+        .unwrap();
+    let self_secrets = SecretRepo::decrypt_all_for_project(&db.reader, &cipher, &self_proj.id)
+        .await
+        .unwrap();
+    let drive_secrets = SecretRepo::decrypt_all_for_project(&db.reader, &cipher, &drive_proj.id)
+        .await
+        .unwrap();
+    let self_db_url = self_secrets
+        .iter()
+        .find(|(k, _)| k == "DATABASE_URL")
+        .map(|(_, v)| v.clone())
+        .expect("self DATABASE_URL saved");
+    let drive_db_url = drive_secrets
+        .iter()
+        .find(|(k, _)| k == "DATABASE_URL")
+        .map(|(_, v)| v.clone())
+        .expect("drive DATABASE_URL saved");
+    assert!(self_db_url.contains("@rustops-postgres:5432/app_self_"));
+    assert!(drive_db_url.contains("@rustops-postgres:5432/app_drive_"));
+    assert_ne!(self_db_url, drive_db_url);
+
+    let self_pw = self_db_url
+        .split('@')
+        .next()
+        .unwrap()
+        .rsplit(':')
+        .next()
+        .unwrap();
+    let self_log = dep_self["build_log"].as_str().unwrap_or("");
+    assert!(
+        !self_log.contains(self_pw),
+        "plaintext DB password must never leak in build_log"
+    );
+
+    // Verify StageRelease received shared_network = true and aliases for both projects
+    let stage_calls: Vec<(String, bool, Option<String>)> = agent
+        .calls()
+        .into_iter()
+        .filter_map(|env| match env.operation {
+            AgentOperation::StageRelease {
+                project_slug,
+                shared_network,
+                network_alias,
+                ..
+            } => Some((project_slug, shared_network, network_alias)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stage_calls,
+        vec![
+            ("self".to_owned(), true, Some("self".to_owned())),
+            ("drive".to_owned(), true, Some("drive".to_owned())),
+        ]
+    );
+
+    // 2. Re-deploying "self" must reuse the exact same DATABASE_URL password (idempotent)
+    let (st, dep_self2_resp) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/self/deploy",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let dep_self2 =
+        wait_for_deployment(&app, dep_self2_resp["deployment_id"].as_str().unwrap()).await;
+    assert_eq!(dep_self2["state"], "succeeded");
+    let self_secrets_after =
+        SecretRepo::decrypt_all_for_project(&db.reader, &cipher, &self_proj.id)
+            .await
+            .unwrap();
+    let self_db_url_after = self_secrets_after
+        .iter()
+        .find(|(k, _)| k == "DATABASE_URL")
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    assert_eq!(
+        self_db_url_after, self_db_url,
+        "redeploy must preserve existing managed DATABASE_URL password"
+    );
+
+    // 3. User-configured external DATABASE_URL must skip managed provisioning and be preserved
+    let ext_repo = create_git_repo_with_manifest(
+        &tmp.path().join("ext-repo"),
+        r#"
+schema_version = 1
+[project]
+name = "ext-app"
+runtime = "static"
+[services]
+postgres = true
+[env]
+required = ["DATABASE_URL"]
+"#,
+    )
+    .await;
+    let (st, _) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "ext-app",
+            "name": "External DB App",
+            "repository_url": ext_repo,
+            "branch": "main",
+            "runtime": "auto"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let custom_url = "postgres://extuser:extsecret12345678@db.external.io:5432/prod";
+    let (st, _) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/ext-app/secrets",
+        Some(json!({ "key": "DATABASE_URL", "value": custom_url })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let prov_count_before = agent.provisioned_postgres().len();
+    let (st, dep_ext_resp) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/ext-app/deploy",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let dep_ext = wait_for_deployment(&app, dep_ext_resp["deployment_id"].as_str().unwrap()).await;
+    assert_eq!(dep_ext["state"], "succeeded");
+    assert_eq!(
+        agent.provisioned_postgres().len(),
+        prov_count_before,
+        "manual external DATABASE_URL must skip managed ProvisionPostgres"
+    );
+    let ext_proj = ProjectRepo::get_by_id_or_slug(&db.reader, "ext-app")
+        .await
+        .unwrap()
+        .unwrap();
+    let ext_secrets = SecretRepo::decrypt_all_for_project(&db.reader, &cipher, &ext_proj.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        ext_secrets
+            .iter()
+            .find(|(k, _)| k == "DATABASE_URL")
+            .map(|(_, v)| v.as_str()),
+        Some(custom_url)
+    );
+
+    // 4. Another project trying to hijack "self"'s DNS alias must be blocked
+    let hijack_repo = create_git_repo_with_manifest(
+        &tmp.path().join("hijack-repo"),
+        r#"
+schema_version = 1
+[project]
+name = "rogue"
+runtime = "static"
+[network]
+shared_network = true
+alias = "self"
+"#,
+    )
+    .await;
+    let (st, _) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "rogue",
+            "name": "Rogue App",
+            "repository_url": hijack_repo,
+            "branch": "main",
+            "runtime": "auto"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, dep_hijack_resp) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/rogue/deploy",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let dep_hijack =
+        wait_for_deployment(&app, dep_hijack_resp["deployment_id"].as_str().unwrap()).await;
+    assert_eq!(dep_hijack["state"], "failed");
+    assert!(
+        dep_hijack["error_message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("conflicts with existing project")
     );
 
     shutdown.cancel();

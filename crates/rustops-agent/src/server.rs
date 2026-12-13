@@ -226,6 +226,7 @@ async fn process_request(
     };
     let max_timeout = match &req.operation {
         AgentOperation::StageRelease { .. }
+        | AgentOperation::ProvisionPostgres { .. }
         | AgentOperation::ActivateRelease { .. }
         | AgentOperation::SelfUpdate { .. }
         | AgentOperation::IssueCertbotCert { .. }
@@ -385,6 +386,9 @@ async fn dispatch_operation(
             compose_file,
             runtime_mode,
             port,
+            shared_network,
+            network_alias,
+            compose_service,
         } => {
             let engine = {
                 let guard = policy.read().expect("policy lock poisoned");
@@ -401,6 +405,9 @@ async fn dispatch_operation(
                     compose_file: compose_file.as_deref(),
                     runtime_mode: runtime_mode.as_deref(),
                     port,
+                    shared_network,
+                    network_alias: network_alias.as_deref(),
+                    compose_service: compose_service.as_deref(),
                 },
             )
             .await?;
@@ -409,6 +416,36 @@ async fn dispatch_operation(
                 artifact_digest: staged.artifact_digest,
                 build_log: staged.build_log,
                 detected_runtime: staged.detected_runtime,
+            })
+        }
+        AgentOperation::ProvisionPostgres {
+            project_slug,
+            db_name,
+            db_user,
+            db_password,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let out = crate::infra::provision_postgres(
+                &engine,
+                crate::infra::ProvisionPostgresRequest {
+                    project_slug: &project_slug,
+                    db_name: &db_name,
+                    db_user: &db_user,
+                    db_password: &db_password,
+                },
+            )
+            .await?;
+            Ok(AgentResponse::PostgresProvisioned {
+                host: out.host,
+                port: out.port,
+                database: out.database,
+                username: out.username,
+                created_server: out.created_server,
+                created_database: out.created_database,
+                detail: out.detail,
             })
         }
         AgentOperation::ActivateRelease {

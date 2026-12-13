@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustops_protocol::{
-    HealthcheckKind, RpcError, RpcErrorCode, Runtime, ServiceActionKind,
-    validate_ssrf_safe_healthcheck,
+    HealthcheckKind, RpcError, RpcErrorCode, Runtime, SHARED_DOCKER_NETWORK, ServiceActionKind,
+    validate_network_alias, validate_ssrf_safe_healthcheck,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -16,6 +16,7 @@ use crate::runtime;
 
 const DEFAULT_STAGING_ROOT: &str = "/var/lib/rustops/staging";
 const GENERATED_COMPOSE_FILE: &str = "docker-compose.rustops.yml";
+const GENERATED_NETWORK_OVERRIDE_FILE: &str = "docker-compose.rustops-network.yml";
 const GENERATED_DOCKERFILE: &str = "Dockerfile.rustops";
 const MAX_LOG_BYTES: usize = 32 * 1024;
 
@@ -29,6 +30,9 @@ pub struct StageReleaseRequest<'a> {
     pub compose_file: Option<&'a str>,
     pub runtime_mode: Option<&'a str>,
     pub port: Option<u16>,
+    pub shared_network: bool,
+    pub network_alias: Option<&'a str>,
+    pub compose_service: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +169,12 @@ pub async fn stage_release(
         fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).map_err(io_err)?;
     }
 
+    let effective_alias = if req.shared_network {
+        Some(resolve_effective_alias(req.project_slug, req.network_alias)?)
+    } else {
+        None
+    };
+
     let mut logs = Vec::new();
     let detected = detect_runtime(&release_dir, req.runtime_mode, req.compose_file)?;
     logs.push(format!(
@@ -186,6 +196,30 @@ pub async fn stage_release(
             })?;
             validate_compose_security(&content)?;
             logs.push(format!("[stage] validated compose policy for {cf}"));
+
+            if let Some(alias) = effective_alias.as_deref() {
+                let services = extract_compose_services(&content);
+                if services.is_empty() {
+                    return Err(RpcError {
+                        code: RpcErrorCode::InvalidRequest,
+                        message: format!(
+                            "shared_network enabled but no services were found in compose file '{cf}'"
+                        ),
+                    });
+                }
+                let primary = select_primary_service(&services, req.compose_service)?;
+                let override_yaml =
+                    generate_compose_network_override(&services, &primary, alias);
+                validate_compose_security(&override_yaml)?;
+                fs::write(
+                    release_dir.join(GENERATED_NETWORK_OVERRIDE_FILE),
+                    override_yaml,
+                )
+                .map_err(io_err)?;
+                logs.push(format!(
+                    "[stage] generated {GENERATED_NETWORK_OVERRIDE_FILE} (network={SHARED_DOCKER_NETWORK}, primary={primary}, alias={alias})"
+                ));
+            }
         }
         "docker" => {
             let dockerfile = if release_dir.join("Dockerfile").is_file() {
@@ -213,11 +247,16 @@ pub async fn stage_release(
                 host_port,
                 has_env_file,
                 true,
+                effective_alias.as_deref(),
             );
             validate_compose_security(&compose)?;
             fs::write(release_dir.join(GENERATED_COMPOSE_FILE), compose).map_err(io_err)?;
             logs.push(format!(
-                "[stage] generated {GENERATED_COMPOSE_FILE} (127.0.0.1:{host_port} -> {host_port})"
+                "[stage] generated {GENERATED_COMPOSE_FILE} (127.0.0.1:{host_port} -> {host_port}{})",
+                effective_alias
+                    .as_deref()
+                    .map(|a| format!(", network={SHARED_DOCKER_NETWORK}, alias={a}"))
+                    .unwrap_or_default()
             ));
         }
         "static" => {
@@ -231,11 +270,16 @@ pub async fn stage_release(
                 80,
                 false,
                 false,
+                effective_alias.as_deref(),
             );
             validate_compose_security(&compose)?;
             fs::write(release_dir.join(GENERATED_COMPOSE_FILE), compose).map_err(io_err)?;
             logs.push(format!(
-                "[stage] generated nginx:alpine static bundle (127.0.0.1:{host_port} -> 80)"
+                "[stage] generated nginx:alpine static bundle (127.0.0.1:{host_port} -> 80{})",
+                effective_alias
+                    .as_deref()
+                    .map(|a| format!(", network={SHARED_DOCKER_NETWORK}, alias={a}"))
+                    .unwrap_or_default()
             ));
         }
         "python" => {
@@ -354,9 +398,39 @@ pub async fn activate_release(
         validate_compose_security(&content)?;
 
         let compose_project = format!("rustops-{}", req.project_slug);
-        runtime_logs.push(format!(
-            "[activate] running docker compose -p {compose_project} -f {cf_rel} up -d --build"
-        ));
+        let network_override = release_dir.join(GENERATED_NETWORK_OVERRIDE_FILE);
+        let has_network_override = network_override.is_file() && cf_rel != GENERATED_COMPOSE_FILE;
+        if has_network_override || content.contains(SHARED_DOCKER_NETWORK) {
+            let created_net = crate::infra::ensure_shared_network().await?;
+            runtime_logs.push(format!(
+                "[activate] ensured shared Docker network {SHARED_DOCKER_NETWORK} (created={created_net})"
+            ));
+        }
+
+        let mut compose_args = vec![
+            "compose".to_owned(),
+            "-p".to_owned(),
+            compose_project.clone(),
+            "-f".to_owned(),
+            cf_path.display().to_string(),
+        ];
+        if has_network_override {
+            compose_args.push("-f".to_owned());
+            compose_args.push(network_override.display().to_string());
+            runtime_logs.push(format!(
+                "[activate] running docker compose -p {compose_project} -f {cf_rel} -f {GENERATED_NETWORK_OVERRIDE_FILE} up -d --build"
+            ));
+        } else {
+            runtime_logs.push(format!(
+                "[activate] running docker compose -p {compose_project} -f {cf_rel} up -d --build"
+            ));
+        }
+        compose_args.extend([
+            "up".to_owned(),
+            "-d".to_owned(),
+            "--build".to_owned(),
+            "--remove-orphans".to_owned(),
+        ]);
 
         // rustops-agent runs under systemd ProtectHome=yes + ProtectSystem=strict, so /root is
         // read-only. Give docker/buildx a private writable HOME & DOCKER_CONFIG under /run/rustops-agent
@@ -375,17 +449,7 @@ pub async fn activate_release(
             .env("DOCKER_CONFIG", &docker_config)
             .env("XDG_CONFIG_HOME", &xdg_config)
             .env("XDG_CACHE_HOME", &xdg_cache)
-            .args([
-                "compose",
-                "-p",
-                &compose_project,
-                "-f",
-                &cf_path.display().to_string(),
-                "up",
-                "-d",
-                "--build",
-                "--remove-orphans",
-            ])
+            .args(&compose_args)
             .current_dir(&current_link)
             .output()
             .await
@@ -588,6 +652,7 @@ fn generate_compose_for_dockerfile(
     container_port: u16,
     has_env_file: bool,
     pass_port_env: bool,
+    shared_network_alias: Option<&str>,
 ) -> String {
     let env_file_block = if has_env_file {
         "    env_file:\n      - .env\n"
@@ -599,12 +664,133 @@ fn generate_compose_for_dockerfile(
     } else {
         String::new()
     };
+    let (service_net_block, top_net_block) = match shared_network_alias {
+        Some(alias) => (
+            format!(
+                "    networks:\n      default: {{}}\n      {SHARED_DOCKER_NETWORK}:\n        aliases:\n          - {alias}\n"
+            ),
+            format!("\nnetworks:\n  {SHARED_DOCKER_NETWORK}:\n    external: true\n"),
+        ),
+        None => (String::new(), String::new()),
+    };
     format!(
-        "services:\n  app:\n    container_name: rustops-app-{slug}\n    build:\n      context: .\n      dockerfile: {dockerfile}\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:{host_port}:{container_port}\"\n{env_file_block}{port_env_block}"
+        "services:\n  app:\n    container_name: rustops-app-{slug}\n    build:\n      context: .\n      dockerfile: {dockerfile}\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:{host_port}:{container_port}\"\n{env_file_block}{port_env_block}{service_net_block}{top_net_block}"
     )
 }
 
-fn resolve_writable_docker_home() -> PathBuf {
+fn resolve_effective_alias(
+    project_slug: &str,
+    explicit: Option<&str>,
+) -> Result<String, RpcError> {
+    let candidate = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| project_slug.to_ascii_lowercase().replace('_', "-"));
+    validate_network_alias(&candidate).map_err(|msg| RpcError {
+        code: RpcErrorCode::InvalidRequest,
+        message: msg,
+    })
+}
+
+/// Extracts top-level service names under `services:` from a Docker Compose YAML file.
+pub fn extract_compose_services(yaml: &str) -> Vec<String> {
+    let mut services = Vec::new();
+    let mut in_services = false;
+    let mut service_indent: Option<usize> = None;
+
+    for raw_line in yaml.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('\t') {
+            continue;
+        }
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if indent == 0 {
+            let key_part = trimmed.split('#').next().unwrap_or("").trim();
+            in_services = key_part == "services:";
+            service_indent = None;
+            continue;
+        }
+        if !in_services {
+            continue;
+        }
+        let target_indent = *service_indent.get_or_insert(indent);
+        if indent != target_indent {
+            continue;
+        }
+        let content_part = &line[indent..];
+        let Some((raw_key, _)) = content_part.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim().trim_matches(|c| c == '"' || c == '\'');
+        if !key.is_empty()
+            && key.len() <= 64
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && !services.iter().any(|existing| existing == key)
+        {
+            services.push(key.to_owned());
+        }
+    }
+
+    services
+}
+
+fn select_primary_service(
+    services: &[String],
+    requested: Option<&str>,
+) -> Result<String, RpcError> {
+    if let Some(req_svc) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if services.iter().any(|s| s == req_svc) {
+            return Ok(req_svc.to_owned());
+        }
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: format!(
+                "compose.service '{req_svc}' was not found in compose file services ({})",
+                services.join(", ")
+            ),
+        });
+    }
+    for preferred in ["app", "web", "api"] {
+        if services.iter().any(|s| s == preferred) {
+            return Ok(preferred.to_owned());
+        }
+    }
+    Ok(services[0].clone())
+}
+
+/// Generates a non-invasive Compose override file that attaches all stack services to
+/// `rustops-shared` while keeping their `default` intra-stack network and assigning the
+/// project's DNS alias to the primary service.
+pub fn generate_compose_network_override(
+    services: &[String],
+    primary: &str,
+    alias: &str,
+) -> String {
+    let mut out = String::from("services:\n");
+    for svc in services {
+        out.push_str(&format!("  {svc}:\n    networks:\n      default: {{}}\n"));
+        if svc == primary {
+            out.push_str(&format!(
+                "      {SHARED_DOCKER_NETWORK}:\n        aliases:\n          - {alias}\n"
+            ));
+        } else {
+            out.push_str(&format!("      {SHARED_DOCKER_NETWORK}: {{}}\n"));
+        }
+    }
+    out.push_str(&format!(
+        "\nnetworks:\n  {SHARED_DOCKER_NETWORK}:\n    external: true\n"
+    ));
+    out
+}
+
+pub(crate) fn resolve_writable_docker_home() -> PathBuf {
     let run_dir = PathBuf::from("/run/rustops-agent");
     if run_dir.is_dir() {
         return run_dir.join("docker-home");
@@ -685,9 +871,68 @@ mod tests {
 
     #[test]
     fn generated_compose_passes_security_policy_and_binds_loopback() {
-        let yaml = generate_compose_for_dockerfile("demo", "Dockerfile", 3000, 3000, true, true);
+        let yaml =
+            generate_compose_for_dockerfile("demo", "Dockerfile", 3000, 3000, true, true, None);
         assert!(validate_compose_security(&yaml).is_ok());
         assert!(yaml.contains("127.0.0.1:3000:3000"));
         assert!(yaml.contains("env_file:"));
+        assert!(!yaml.contains(SHARED_DOCKER_NETWORK));
+
+        let shared_yaml = generate_compose_for_dockerfile(
+            "self",
+            "Dockerfile",
+            3000,
+            3000,
+            true,
+            true,
+            Some("self"),
+        );
+        assert!(validate_compose_security(&shared_yaml).is_ok());
+        assert!(shared_yaml.contains("default: {}"));
+        assert!(shared_yaml.contains("rustops-shared:"));
+        assert!(shared_yaml.contains("aliases:\n          - self"));
+        assert!(shared_yaml.contains("external: true"));
+    }
+
+    #[test]
+    fn extracts_compose_services_and_generates_safe_network_override() {
+        let compose = r#"
+# Multi-service stack
+services:
+  # Background queue
+  worker:
+    build: .
+    environment:
+      - FOO=bar
+  "api":
+    build: .
+    ports:
+      - "127.0.0.1:4000:4000"
+
+volumes:
+  app_data:
+
+networks:
+  internal:
+"#;
+        let services = extract_compose_services(compose);
+        assert_eq!(services, vec!["worker", "api"]);
+
+        let primary = select_primary_service(&services, None).expect("select api over worker");
+        assert_eq!(primary, "api");
+
+        let explicit = select_primary_service(&services, Some("worker")).expect("explicit worker");
+        assert_eq!(explicit, "worker");
+        assert!(select_primary_service(&services, Some("missing")).is_err());
+
+        let override_yaml = generate_compose_network_override(&services, &primary, "drive");
+        assert!(validate_compose_security(&override_yaml).is_ok());
+        assert!(override_yaml.contains("  api:\n    networks:\n      default: {}\n      rustops-shared:\n        aliases:\n          - drive\n"));
+        assert!(override_yaml.contains("  worker:\n    networks:\n      default: {}\n      rustops-shared: {}\n"));
+        assert!(override_yaml.contains("networks:\n  rustops-shared:\n    external: true\n"));
+
+        // 4-space indentation check
+        let four_space = "services:\n    web:\n        image: nginx:alpine\n";
+        assert_eq!(extract_compose_services(four_space), vec!["web"]);
     }
 }

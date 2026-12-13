@@ -3,6 +3,10 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub const SHARED_DOCKER_NETWORK: &str = "rustops-shared";
+pub const SHARED_POSTGRES_HOST: &str = "rustops-postgres";
+pub const SHARED_POSTGRES_PORT: u16 = 5432;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HealthcheckKind {
@@ -26,6 +30,8 @@ pub struct ProjectManifest {
     pub compose: ManifestCompose,
     #[serde(default)]
     pub env: ManifestEnv,
+    #[serde(default)]
+    pub services: ManifestServices,
     #[serde(default)]
     pub healthcheck: Option<ManifestHealthcheck>,
     #[serde(default)]
@@ -66,6 +72,10 @@ pub struct ManifestNetwork {
     pub subdomain: Option<String>,
     pub websocket: Option<bool>,
     pub max_body_size: Option<String>,
+    #[serde(default)]
+    pub shared_network: bool,
+    #[serde(default)]
+    pub alias: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,12 +88,52 @@ pub struct ManifestService {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestCompose {
     pub file: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestEnv {
     #[serde(default)]
     pub required: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestServices {
+    #[serde(default)]
+    pub postgres: Option<PostgresServiceSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PostgresServiceSpec {
+    Enabled(bool),
+    Config {
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default)]
+        env: Option<String>,
+    },
+}
+
+impl PostgresServiceSpec {
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Self::Enabled(v) => *v,
+            Self::Config { enabled, .. } => *enabled,
+        }
+    }
+
+    pub fn env_key(&self) -> &str {
+        match self {
+            Self::Enabled(_) => "DATABASE_URL",
+            Self::Config { env, .. } => env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("DATABASE_URL"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +232,26 @@ impl ProjectManifest {
         Ok(parsed)
     }
 
+    /// Returns true if this project should attach to the shared internal Docker network.
+    /// Enabling managed PostgreSQL automatically opts into `rustops-shared`.
+    pub fn uses_shared_network(&self) -> bool {
+        self.network.shared_network
+            || self
+                .services
+                .postgres
+                .as_ref()
+                .is_some_and(PostgresServiceSpec::is_enabled)
+    }
+
+    /// Returns the target environment variable name when managed PostgreSQL is enabled.
+    pub fn postgres_env_key(&self) -> Option<&str> {
+        self.services
+            .postgres
+            .as_ref()
+            .filter(|pg| pg.is_enabled())
+            .map(PostgresServiceSpec::env_key)
+    }
+
     pub fn validate(&self) -> Result<(), ManifestError> {
         if self.schema_version != 1 {
             return Err(ManifestError::Validation(format!(
@@ -259,12 +329,56 @@ impl ProjectManifest {
                 )));
             }
         }
+        if let Some(alias) = self
+            .network
+            .alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_network_alias(alias).map_err(ManifestError::Validation)?;
+        }
         if let Some(file) = &self.compose.file
             && (file.contains("..") || file.starts_with('/') || file.contains('\0'))
         {
             return Err(ManifestError::Validation(
                 "compose.file must be a safe relative path without '..'".to_owned(),
             ));
+        }
+        if let Some(svc) = self
+            .compose
+            .service
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && (svc.len() > 64
+                || !svc
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        {
+            return Err(ManifestError::Validation(format!(
+                "compose.service '{svc}' must be alphanumeric with '-', '_', or '.' (max 64 chars)"
+            )));
+        }
+        if let Some(PostgresServiceSpec::Config {
+            env: Some(raw_env), ..
+        }) = &self.services.postgres
+        {
+            let k = raw_env.trim();
+            if k.is_empty()
+                || !k
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            {
+                return Err(ManifestError::Validation(format!(
+                    "services.postgres.env '{raw_env}' must be UPPER_SNAKE_CASE"
+                )));
+            }
+            if k == "GIT_TOKEN" || k == "WEBHOOK_SECRET" {
+                return Err(ManifestError::Validation(format!(
+                    "services.postgres.env '{k}' cannot use reserved internal credential key"
+                )));
+            }
         }
         for key in &self.env.required {
             let k = key.trim();
@@ -314,6 +428,42 @@ impl ProjectManifest {
         }
         Ok(())
     }
+}
+
+/// Validates a single DNS label alias for the shared internal Docker network (`rustops-shared`),
+/// rejecting reserved infrastructure names so untrusted manifests cannot spoof shared services.
+pub fn validate_network_alias(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.len() > 63
+        || clean.starts_with('-')
+        || clean.ends_with('-')
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(format!(
+            "network.alias '{raw}' must be a single DNS label (a-z, 0-9, '-', max 63 chars)"
+        ));
+    }
+    if matches!(
+        clean.as_str(),
+        "localhost"
+            | "host"
+            | "postgres"
+            | "postgresql"
+            | "redis"
+            | "mysql"
+            | "mariadb"
+            | "mongo"
+            | "mongodb"
+    ) || clean.starts_with("rustops-")
+    {
+        return Err(format!(
+            "network.alias '{clean}' is reserved for host or shared infrastructure"
+        ));
+    }
+    Ok(clean)
 }
 
 /// Enforces SSRF protection for healthchecks: only loopback (`127.0.0.1`, `::1`, `localhost`)
@@ -509,5 +659,106 @@ name = "balepay"
 max_body_size = "20m; return 200"
 "#;
         assert!(ProjectManifest::from_toml_str(bad_size).is_err());
+    }
+
+    #[test]
+    fn parses_shared_network_and_managed_postgres_variants() {
+        let bool_form = r#"
+schema_version = 1
+[project]
+name = "self"
+runtime = "docker"
+[network]
+port = 3000
+shared_network = true
+alias = "self"
+[services]
+postgres = true
+"#;
+        let m = ProjectManifest::from_toml_str(bool_form).expect("valid bool postgres manifest");
+        assert!(m.uses_shared_network());
+        assert_eq!(m.network.alias.as_deref(), Some("self"));
+        assert_eq!(m.postgres_env_key(), Some("DATABASE_URL"));
+
+        let table_form = r#"
+schema_version = 1
+[project]
+name = "drive"
+runtime = "compose"
+[compose]
+file = "compose.yml"
+service = "api"
+[services.postgres]
+enabled = true
+env = "PRIMARY_DB_URL"
+"#;
+        let m2 =
+            ProjectManifest::from_toml_str(table_form).expect("valid table postgres manifest");
+        assert!(
+            m2.uses_shared_network(),
+            "enabling postgres must imply shared_network"
+        );
+        assert_eq!(m2.compose.service.as_deref(), Some("api"));
+        assert_eq!(m2.postgres_env_key(), Some("PRIMARY_DB_URL"));
+
+        let disabled_form = r#"
+schema_version = 1
+[project]
+name = "static-site"
+[services]
+postgres = false
+"#;
+        let m3 = ProjectManifest::from_toml_str(disabled_form).expect("valid disabled postgres");
+        assert!(!m3.uses_shared_network());
+        assert_eq!(m3.postgres_env_key(), None);
+    }
+
+    #[test]
+    fn rejects_reserved_aliases_and_invalid_service_config() {
+        for bad_alias in [
+            "rustops-postgres",
+            "postgres",
+            "localhost",
+            "redis",
+            "self.evil",
+            "-bad",
+        ] {
+            let toml = format!(
+                "schema_version = 1\n[project]\nname = \"app\"\n[network]\nalias = \"{bad_alias}\"\n"
+            );
+            assert!(
+                ProjectManifest::from_toml_str(&toml).is_err(),
+                "alias '{bad_alias}' must be rejected"
+            );
+        }
+
+        let bad_env = r#"
+schema_version = 1
+[project]
+name = "app"
+[services.postgres]
+enabled = true
+env = "GIT_TOKEN"
+"#;
+        assert!(ProjectManifest::from_toml_str(bad_env).is_err());
+
+        let lowercase_env = r#"
+schema_version = 1
+[project]
+name = "app"
+[services.postgres]
+enabled = true
+env = "database_url"
+"#;
+        assert!(ProjectManifest::from_toml_str(lowercase_env).is_err());
+
+        let bad_service = r#"
+schema_version = 1
+[project]
+name = "app"
+[compose]
+service = "api; rm -rf /"
+"#;
+        assert!(ProjectManifest::from_toml_str(bad_service).is_err());
     }
 }
