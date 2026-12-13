@@ -1,15 +1,15 @@
 ---
 name: rustops-ready
-description: Prepare, audit, and adapt any software project (Node.js, Vite/SPA, Next.js, Python/FastAPI/Bot, Go, Rust, Static, or Docker Compose) for clean, zero-friction Git deployment on RustOps, including generating a validated rustops.toml manifest with port, default subdomain, proxy limits, healthcheck, and required secrets. Use when the user asks to make a repo ready for RustOps, fix a failed RustOps deploy, add rustops.toml/Dockerfile/compose/healthcheck/env setup for RustOps, or prepare a project for self-hosted Git-to-Deploy on a Linux VPS.
+description: Prepare, audit, and adapt any software project (Node.js, Vite/SPA, Next.js, Python/FastAPI/Bot, Go, Rust, Static, or Docker Compose) for clean, zero-friction Git deployment on RustOps, including generating a validated rustops.toml manifest with port, default subdomain, proxy limits, shared internal Docker networking, auto-provisioned shared PostgreSQL, healthcheck, and required secrets. Use when the user asks to make a repo ready for RustOps, fix a failed RustOps deploy, add rustops.toml/Dockerfile/compose/healthcheck/env setup for RustOps, wire projects together on rustops-shared, or prepare a project for self-hosted Git-to-Deploy on a Linux VPS.
 ---
 
 # RustOps-Ready Project Adaptation
 
 ## Overview
 
-Prepare any repository so it passes every RustOps security gate, declares its port, default subdomain, proxy options, healthcheck, runtime, and required secrets in **`rustops.toml`**, builds predictably on constrained Linux VPS hosts (e.g. 2 vCPU / 3.7 GiB RAM), persists state safely across immutable releases, and automatically provisions HTTPS subdomains behind RustOps's loopback + Nginx Manager architecture (`v1.5+`).
+Prepare any repository so it passes every RustOps security gate, declares its port, default subdomain, proxy options, shared internal networking, managed PostgreSQL service, healthcheck, runtime, and required secrets in **`rustops.toml`**, builds predictably on constrained Linux VPS hosts (e.g. 2 vCPU / 3.7 GiB RAM), persists state safely across immutable releases, and automatically provisions HTTPS subdomains behind RustOps's loopback + Nginx Manager architecture (`v1.8+`).
 
-## How RustOps Deploys a Repository (`v1.5+`)
+## How RustOps Deploys a Repository (`v1.8+`)
 
 1. `rustops-server` shallow-clones the configured branch into `/var/lib/rustops/staging/<slug>/<release_id>` using the project's attached **Saved Credential** (GitHub/GitLab repos can be imported directly from the **Projects → + New Project** repo picker).
 2. `rustops-server` runs a **pre-deploy secret scan** on the cloned tree. Any leaked `.env`, private key, or API token **blocks the deploy**.
@@ -17,7 +17,7 @@ Prepare any repository so it passes every RustOps security gate, declares its po
    - If `[services] postgres = true` (or `[services.postgres]`) is enabled and the project does not already have a custom external `DATABASE_URL`, `rustops-agent` ensures the single shared PostgreSQL container (`rustops-postgres` on `rustops-shared`) is running, creates an isolated database and role for this project (`app_<slug>_<hash>`), encrypts & stores `DATABASE_URL` in project secrets, and injects it automatically before checking `[env].required`.
    - Fails fast if any key in `[env].required` is missing from the project's encrypted **Environment** secrets.
    - Auto-applies `project.runtime`, `network.port`, `network.subdomain`, `network.websocket`, `network.max_body_size`, `network.shared_network`, `network.alias`, `compose.file`, `compose.service`, `services.postgres`, `healthcheck` (`type`, `path` or `target`, `timeout_secs`), and `deployment.rollback_on_failure` (while never allowing untrusted manifests to weaken host policy, hijack other projects' domains/aliases/databases, or bypass SSRF checks).
-4. `rustops-agent` copies files (skipping `.git`, `.venv`, `target`, `node_modules`, and symlinks) into an immutable release directory `/srv/rustops/stacks/<slug>/releases/<release_id>/`, writes project Environment secrets to `.env` (`0600`), validates Compose security policy, swaps the `current` symlink atomically, and runs `docker compose -p rustops-<slug> up -d --build --remove-orphans` (with an isolated writable Docker home under `/run/rustops-agent/docker-home`).
+4. `rustops-agent` copies files (skipping `.git`, `.venv`, `target`, `node_modules`, and symlinks) into an immutable release directory `/srv/rustops/stacks/<slug>/releases/<release_id>/`, writes project Environment secrets to `.env` (`0600`), validates Compose security policy, generates `docker-compose.rustops-network.yml` when `shared_network = true` (or `services.postgres` is enabled) so both single-`Dockerfile` and custom `compose.yml` stacks join `rustops-shared` cleanly, swaps the `current` symlink atomically, and runs `docker compose -p rustops-<slug> up -d --build --remove-orphans` (with an isolated writable Docker home under `/run/rustops-agent/docker-home`).
 5. Optional SSRF-safe HTTP/TCP/Process healthcheck runs (from UI or `rustops.toml`). On failure, RustOps automatically rolls back to the previous release.
 6. **Auto-Subdomain Nginx Provisioning (`v1.5+`):** If the server has **Domains → Auto-Subdomain Defaults** enabled (e.g., `base_domain = "l8py.com"` with a Wildcard/Origin TLS cert or Certbot HTTP-01) and the project has a port (`[network].port` or project port), RustOps automatically writes `/etc/nginx/conf.d/rustops-<subdomain>.<base_domain>.conf`, runs `nginx -t` (with atomic rollback on error), reloads Nginx, and links the HTTPS domain to the project!
    - The subdomain label uses **`rustops.toml` `[network].subdomain`** if set, otherwise falls back to `<project-slug>`.
@@ -152,21 +152,32 @@ CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
 ```
 - For **stateful bots / SQLite apps**: add `compose.yml` with a named volume (`bot_data:/data`) and `env_file: [".env"]`, and set `DATABASE_PATH=/data/app.db`.
 
-#### D. Always Add `.dockerignore` and `.env.example`
+#### D. PostgreSQL & Inter-Project Communication (`v1.8+`)
+- **Do NOT spin up a separate `postgres` container per project** in `compose.yml` on constrained VPS hosts. Instead, set `[services] postgres = true` in `rustops.toml` (and make sure the app reads `DATABASE_URL` and includes `env_file: [".env"]` in `compose.yml` if using custom Compose):
+  - RustOps runs a single memory-tuned `rustops-postgres` (`postgres:16-alpine`) on `rustops-shared` (volume `rustops_shared_pgdata`, no host port conflict).
+  - Each project automatically gets its own isolated database and role (`app_<slug>_<6hex>`) with `REVOKE ALL FROM PUBLIC`, and `DATABASE_URL` is encrypted in project secrets and injected automatically before `[env].required` checks.
+  - To customize the injected variable name, use `[services.postgres]` with `enabled = true` and `env = "PRIMARY_DB_URL"`.
+  - To override with an external database (e.g. Supabase/Neon/RDS), manually set `DATABASE_URL` in **Project → Environment** — RustOps detects non-managed URLs and skips managed provisioning.
+- **For projects that call each other over internal API (e.g. `self` ↔ `drive`):**
+  - Set `[network] shared_network = true` and optional `alias = "drive"` (must be a single lowercase DNS label, not reserved like `postgres`/`localhost`/`rustops-*`, and cannot collide with another project's slug).
+  - For multi-service `compose.yml` stacks, set `[compose] service = "api"` to choose which container receives the project's DNS alias (defaults to `app`, `web`, `api`, or the first service; all services in the stack still join `rustops-shared` while keeping their `default` intra-stack network).
+  - Sibling projects call each other directly over private Docker DNS using the **container port**, e.g. `http://drive:4000` — zero Nginx/internet round-trip.
+
+#### E. Always Add `.dockerignore` and `.env.example`
 - `.dockerignore`: exclude `.git`, `.env*`, `node_modules`, `.venv`, `__pycache__`, `target`, `dist`, `*.db`, `*.log`.
 - `.env.example`: document every key listed in `rustops.toml` `[env].required` (placeholder values only!).
 
 ### 5. Local Pre-Flight Verification (Before Handing Off)
 Run before declaring the project RustOps-ready:
 1. Verify no tracked secrets (`git ls-files` has no `.env`, `*.pem`, `*.key`, or hardcoded tokens).
-2. Verify `rustops.toml` has `schema_version = 1`, valid alphanumeric `project.name`, single-label `network.subdomain` (if set), valid `network.max_body_size` (if set), safe relative `compose.file`, `UPPER_SNAKE_CASE` keys in `[env].required`, and loopback/path-based `[healthcheck]`.
-3. Verify Compose policy: zero `privileged`, `network_mode: host`, `pid: host`, or `docker.sock`.
+2. Verify `rustops.toml` has `schema_version = 1`, valid alphanumeric `project.name`, single-label `network.subdomain` / `network.alias` (if set; no reserved names like `postgres`, `localhost`, `rustops-*`), valid `network.max_body_size` (if set), safe relative `compose.file`, valid `compose.service` matching a service in `compose.yml` (if set), `UPPER_SNAKE_CASE` keys in `[env].required` and `[services.postgres].env`, and loopback/path-based `[healthcheck]`.
+3. Verify Compose policy: zero `privileged`, `network_mode: host`, `pid: host`, or `docker.sock` — and no redundant local `postgres` service when `[services] postgres = true` is used.
 4. Verify container build & config locally if Docker is available (`docker compose config`, `docker build .`).
 
 ### 6. RustOps Setup Handoff Block
 At the end of your work, always give the user the exact steps in RustOps:
 - **Projects → + New Project:** select their **Saved Git Credential** → click **Import** on the repository (or paste URL).
 - Leave Port/Healthcheck blank (auto-loaded from `rustops.toml`) or confirm the port shown.
-- Paste the `.env` variables in **Project → Environment → Bulk .env Editor** (or click **Load Current .env** to edit existing values) matching `[env].required`.
+- Paste the remaining `.env` variables in **Project → Environment → Bulk .env Editor** (or click **Load Current .env** to edit existing values) matching `[env].required` — note that when `[services] postgres = true` is set, `DATABASE_URL` is auto-provisioned on first deploy (only set it manually if using an external database).
 - Click **Deploy Now**: if **Domains → Auto-Subdomain Defaults** is enabled, RustOps will automatically provision `https://<subdomain-or-slug>.<base_domain>` with TLS!
 - Optional: enable **Git & Webhook** auto-deploy so every `git push` deploys automatically.

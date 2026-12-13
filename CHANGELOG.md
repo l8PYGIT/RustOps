@@ -2,6 +2,14 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [1.8.0] - 2026-12-14 — Shared Docker Networking & Managed PostgreSQL via `rustops.toml`
+
+### Added
+- **Shared Internal Docker Network (`rustops-shared`):** Projects can opt in via `[network] shared_network = true` and optional `alias = "<name>"` in `rustops.toml` (auto-enabled when managed PostgreSQL is requested). `rustops-agent` creates `rustops-shared` idempotently and attaches both single-`Dockerfile` stacks and custom `compose.yml` stacks (via non-invasive per-release `docker-compose.rustops-network.yml` overrides, with optional `[compose] service = "<name>"`) so projects talk over private internal DNS (`http://<alias>:<port>`).
+- **Auto-Provisioned Shared PostgreSQL (`rustops-postgres`):** Setting `[services] postgres = true` (or `[services.postgres]` with custom `env`) in `rustops.toml` automatically boots a single memory-tuned `postgres:16-alpine` container on `rustops-shared` (volume `rustops_shared_pgdata`, no host port conflict, protected by `PolicyEngine`), creates an isolated database and role (`app_<slug>_<6hex>`) with `REVOKE ALL FROM PUBLIC`, encrypts and stores `DATABASE_URL` in project secrets, and injects it before `[env].required` validation. Manual external `DATABASE_URL` values are preserved without overwriting.
+- **Cross-Project Guardrails:** Reserved infrastructure DNS aliases (`rustops-*`, `postgres`, `localhost`, etc.) and cross-project slug alias collisions are blocked at manifest/deploy time, and database credentials are redacted prior to agent RPC calls.
+- **Updated `rustops-ready` Skill (`skills/rustops-ready/SKILL.md`):** Documented `v1.8+` shared networking, `[compose].service`, and managed PostgreSQL provisioning.
+
 ## [1.4.0] - 2026-12-13 — In-Panel Update Checker & Verified 1-Click Self-Update
 
 ### Added
