@@ -493,6 +493,26 @@ export async function updateCredential(
   );
 }
 
+export interface RemoteRepoView {
+  full_name: string;
+  name: string;
+  clone_url: string;
+  default_branch: string;
+  private: boolean;
+  description: string | null;
+  updated_at: string | null;
+}
+
+export async function listCredentialRepos(
+  id: string,
+  signal?: AbortSignal,
+): Promise<{ provider: string; repos: RemoteRepoView[]; total: number }> {
+  return apiFetch<{ provider: string; repos: RemoteRepoView[]; total: number }>(
+    `/api/v1/credentials/${encodeURIComponent(id)}/repos`,
+    { signal },
+  );
+}
+
 export async function deleteCredential(id: string): Promise<{ deleted: boolean }> {
   return apiFetch<{ deleted: boolean }>(`/api/v1/credentials/${encodeURIComponent(id)}`, {
     method: 'DELETE',

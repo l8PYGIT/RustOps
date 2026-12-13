@@ -3,8 +3,6 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::domain::Runtime;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HealthcheckKind {
@@ -21,9 +19,13 @@ pub struct ProjectManifest {
     #[serde(default)]
     pub git: ManifestGit,
     #[serde(default)]
+    pub network: ManifestNetwork,
+    #[serde(default)]
     pub service: ManifestService,
     #[serde(default)]
     pub compose: ManifestCompose,
+    #[serde(default)]
+    pub env: ManifestEnv,
     #[serde(default)]
     pub healthcheck: Option<ManifestHealthcheck>,
     #[serde(default)]
@@ -37,7 +39,12 @@ fn default_manifest_schema() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestProject {
     pub name: String,
-    pub runtime: Runtime,
+    #[serde(default = "default_runtime")]
+    pub runtime: String,
+}
+
+fn default_runtime() -> String {
+    "auto".to_owned()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +60,12 @@ fn default_branch() -> String {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestNetwork {
+    pub port: Option<u16>,
+    pub domain: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestService {
     #[serde(default)]
     pub command: Vec<String>,
@@ -64,13 +77,59 @@ pub struct ManifestCompose {
     pub file: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestEnv {
+    #[serde(default)]
+    pub required: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestHealthcheck {
     #[serde(rename = "type")]
     pub kind: HealthcheckKind,
-    pub target: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
     #[serde(default = "default_hc_timeout")]
     pub timeout_secs: u32,
+}
+
+impl ManifestHealthcheck {
+    /// Resolves the concrete healthcheck target from explicit `target` or `path` + `port`.
+    pub fn resolve_target(&self, effective_port: Option<u16>) -> Result<String, String> {
+        if let Some(target) = self
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_ssrf_safe_healthcheck(self.kind, target)?;
+            return Ok(target.to_owned());
+        }
+        if let Some(path) = self
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if self.kind != HealthcheckKind::Http {
+                return Err("healthcheck.path is only valid when type = \"http\"".to_owned());
+            }
+            let port = effective_port.ok_or_else(|| {
+                "healthcheck.path requires [network].port (or a project port)".to_owned()
+            })?;
+            let clean_path = if path.starts_with('/') {
+                path.to_owned()
+            } else {
+                format!("/{path}")
+            };
+            let url = format!("http://127.0.0.1:{port}{clean_path}");
+            validate_ssrf_safe_healthcheck(HealthcheckKind::Http, &url)?;
+            return Ok(url);
+        }
+        Err("healthcheck requires either 'target' or 'path'".to_owned())
+    }
 }
 
 fn default_hc_timeout() -> u32 {
@@ -137,12 +196,47 @@ impl ProjectManifest {
                 "project.name must be alphanumeric with '-' or '_'".to_owned(),
             ));
         }
+        let rt = self.project.runtime.trim().to_ascii_lowercase();
+        if !matches!(
+            rt.as_str(),
+            "auto"
+                | "compose"
+                | "docker"
+                | "static"
+                | "python"
+                | "systemd"
+                | "supervisor"
+                | "native"
+                | "files"
+                | "local"
+        ) {
+            return Err(ManifestError::Validation(format!(
+                "unsupported project.runtime '{rt}'"
+            )));
+        }
+        if let Some(0) = self.network.port {
+            return Err(ManifestError::Validation(
+                "network.port must be between 1 and 65535".to_owned(),
+            ));
+        }
         if let Some(file) = &self.compose.file
             && (file.contains("..") || file.starts_with('/') || file.contains('\0'))
         {
             return Err(ManifestError::Validation(
                 "compose.file must be a safe relative path without '..'".to_owned(),
             ));
+        }
+        for key in &self.env.required {
+            let k = key.trim();
+            if k.is_empty()
+                || !k
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            {
+                return Err(ManifestError::Validation(format!(
+                    "env.required key '{key}' must be UPPER_SNAKE_CASE"
+                )));
+            }
         }
         for arg in &self.service.command {
             if arg.contains('\0') {
@@ -152,8 +246,31 @@ impl ProjectManifest {
             }
         }
         if let Some(hc) = &self.healthcheck {
-            validate_ssrf_safe_healthcheck(hc.kind, &hc.target)
-                .map_err(ManifestError::Validation)?;
+            if let Some(target) = hc
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                validate_ssrf_safe_healthcheck(hc.kind, target)
+                    .map_err(ManifestError::Validation)?;
+            } else if let Some(path) = hc.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if hc.kind != HealthcheckKind::Http {
+                    return Err(ManifestError::Validation(
+                        "healthcheck.path is only valid when type = \"http\"".to_owned(),
+                    ));
+                }
+                if path.contains('\0') || path.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err(ManifestError::Validation(
+                        "healthcheck.path contains invalid characters".to_owned(),
+                    ));
+                }
+            } else {
+                return Err(ManifestError::Validation(
+                    "healthcheck must set either 'path' or 'target'".to_owned(),
+                ));
+            }
         }
         Ok(())
     }
@@ -282,5 +399,38 @@ runtime = "compose"
 file = "../../etc/passwd"
 "#;
         assert!(ProjectManifest::from_toml_str(toml).is_err());
+    }
+
+    #[test]
+    fn parses_manifest_with_network_port_healthcheck_path_and_required_env() {
+        let toml = r#"
+schema_version = 1
+
+[project]
+name = "shop-api"
+runtime = "docker"
+
+[network]
+port = 3000
+
+[env]
+required = ["DATABASE_URL", "JWT_SECRET"]
+
+[healthcheck]
+type = "http"
+path = "/health"
+timeout_secs = 8
+
+[deployment]
+rollback_on_failure = true
+"#;
+        let m = ProjectManifest::from_toml_str(toml).expect("valid manifest");
+        assert_eq!(m.network.port, Some(3000));
+        assert_eq!(m.env.required, vec!["DATABASE_URL", "JWT_SECRET"]);
+        let hc = m.healthcheck.as_ref().unwrap();
+        assert_eq!(
+            hc.resolve_target(m.network.port).unwrap(),
+            "http://127.0.0.1:3000/health"
+        );
     }
 }

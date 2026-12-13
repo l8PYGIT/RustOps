@@ -2,6 +2,13 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [1.3.0] - 2026-12-13 — GitHub/GitLab Repo Auto-Import & `rustops.toml` Manifest Engine
+
+### Added
+- **Automatic Repository Listing (`GET /api/v1/credentials/{id}/repos`):** Selecting a saved GitHub or GitLab credential in **Projects → + New Project** automatically loads accessible repositories (auth header sent strictly over `curl --config -` stdin — never CLI args or logs) with instant search and 1-click **Import** that auto-fills Name, Slug, Repository URL, and default Branch.
+- **Live `rustops.toml` Manifest Auto-Apply (`crates/rustops-protocol/src/manifest.rs`, `crates/rustops-server/src/jobs/deploy.rs`):** Projects can now commit a `rustops.toml` (`schema_version = 1`) declaring `[project].runtime`, `[network].port`, `[compose].file`, `[healthcheck]` (`type`, `path` or `target`, `timeout_secs`), `[env].required` (fails fast before build if any required secret is missing), and `[deployment].rollback_on_failure`.
+- **Updated `rustops-ready` Skill (`skills/rustops-ready/SKILL.md`):** Now generates and validates `rustops.toml` manifests alongside Dockerfiles, loopback Compose files, `.dockerignore`, and `.env.example`.
+
 ## [1.2.0] - 2026-12-13 — Reusable Git Credentials & `rustops-ready` Skill
 
 ### Added

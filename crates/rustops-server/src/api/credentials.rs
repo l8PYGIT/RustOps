@@ -1,14 +1,30 @@
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 
 use crate::api::{ApiError, AppState, RequestId, publish_audit_event};
 use crate::auth::Actor;
 use crate::db::{AuditRepo, CredentialRepo, NewAuditEntry, NewCredential, UpdateCredential};
+use crate::redact::redact_log_line;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteRepoView {
+    pub full_name: String,
+    pub name: String,
+    pub clone_url: String,
+    pub default_branch: String,
+    pub private: bool,
+    pub description: Option<String>,
+    pub updated_at: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CreateCredentialRequest {
@@ -233,4 +249,217 @@ pub async fn delete_credential(
     }
 
     Ok(Json(json!({ "deleted": true })))
+}
+
+/// Fetches repositories accessible to a saved GitHub or GitLab credential using `curl --config -`
+/// (auth header passed strictly over stdin, never CLI args/logs).
+pub async fn list_credential_repos(
+    State(state): State<Arc<AppState>>,
+    _actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some((provider, _user, secret)) =
+        CredentialRepo::decrypt_provider_auth(&state.db.reader, &state.cipher, &id)
+            .await
+            .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+    else {
+        return Err(ApiError::not_found(
+            &request_id,
+            format!("credential '{id}' not found"),
+        ));
+    };
+
+    let (api_url, stdin_config) = match provider.as_str() {
+        "github" => {
+            let base = std::env::var("RUSTOPS_GITHUB_API_BASE")
+                .unwrap_or_else(|_| "https://api.github.com".to_owned());
+            let url = format!(
+                "{}/user/repos?sort=updated&per_page=100&affiliation=owner,collaborator,organization_member",
+                base.trim_end_matches('/')
+            );
+            let sanitized_secret = secret.replace(['\n', '\r', '"'], "");
+            let cfg = format!(
+                "header = \"Authorization: Bearer {sanitized_secret}\"\nheader = \"Accept: application/vnd.github+json\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\nheader = \"User-Agent: RustOps/1.3\"\n"
+            );
+            (url, cfg)
+        }
+        "gitlab" => {
+            let base = std::env::var("RUSTOPS_GITLAB_API_BASE")
+                .unwrap_or_else(|_| "https://gitlab.com".to_owned());
+            let url = format!(
+                "{}/api/v4/projects?membership=true&simple=true&per_page=100&order_by=updated_at",
+                base.trim_end_matches('/')
+            );
+            let sanitized_secret = secret.replace(['\n', '\r', '"'], "");
+            let cfg = format!(
+                "header = \"PRIVATE-TOKEN: {sanitized_secret}\"\nheader = \"User-Agent: RustOps/1.3\"\n"
+            );
+            (url, cfg)
+        }
+        other => {
+            return Err(ApiError::bad_request(
+                &request_id,
+                format!(
+                    "automatic repository listing is supported for github and gitlab credentials (got '{other}'); paste the repository URL manually"
+                ),
+            ));
+        }
+    };
+
+    let mut cmd = Command::new("curl");
+    let allow_http =
+        api_url.starts_with("http://127.0.0.1") || api_url.starts_with("http://localhost");
+    if allow_http {
+        cmd.args(["-fsSL", "--max-time", "15", "--config", "-", &api_url]);
+    } else {
+        cmd.args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "15",
+            "--config",
+            "-",
+            &api_url,
+        ]);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|err| {
+        ApiError::internal(
+            &request_id,
+            format!("failed executing curl to list repositories (is curl installed?): {err}"),
+        )
+    })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_config.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let out = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout",
+                "timed out fetching repositories from provider",
+                &request_id,
+            )
+        })?
+        .map_err(|err| ApiError::internal(&request_id, format!("curl error: {err}")))?;
+
+    if !out.status.success() {
+        let stderr = redact_log_line(&String::from_utf8_lossy(&out.stderr), &[secret]);
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "provider_error",
+            format!(
+                "failed fetching repositories from {provider} (check token permissions / expiration): {}",
+                stderr.trim()
+            ),
+            &request_id,
+        ));
+    }
+
+    let repos = parse_provider_repos(&provider, &out.stdout).map_err(|msg| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "provider_parse_error",
+            msg,
+            &request_id,
+        )
+    })?;
+
+    Ok(Json(json!({
+        "provider": provider,
+        "repos": repos,
+        "total": repos.len(),
+    })))
+}
+
+pub fn parse_provider_repos(provider: &str, body: &[u8]) -> Result<Vec<RemoteRepoView>, String> {
+    let items: Vec<serde_json::Value> =
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON from {provider}: {e}"))?;
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if provider == "github" {
+            let full_name = item["full_name"].as_str().unwrap_or("").trim();
+            let clone_url = item["clone_url"].as_str().unwrap_or("").trim();
+            if full_name.is_empty() || clone_url.is_empty() {
+                continue;
+            }
+            let name = item["name"]
+                .as_str()
+                .unwrap_or_else(|| full_name.rsplit('/').next().unwrap_or(full_name))
+                .to_owned();
+            let default_branch = item["default_branch"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main")
+                .to_owned();
+            out.push(RemoteRepoView {
+                full_name: full_name.to_owned(),
+                name,
+                clone_url: clone_url.to_owned(),
+                default_branch,
+                private: item["private"].as_bool().unwrap_or(false),
+                description: item["description"].as_str().map(str::to_owned),
+                updated_at: item["updated_at"].as_str().map(str::to_owned),
+            });
+        } else {
+            let full_name = item["path_with_namespace"].as_str().unwrap_or("").trim();
+            let clone_url = item["http_url_to_repo"].as_str().unwrap_or("").trim();
+            if full_name.is_empty() || clone_url.is_empty() {
+                continue;
+            }
+            let name = item["path"]
+                .as_str()
+                .or_else(|| item["name"].as_str())
+                .unwrap_or(full_name)
+                .to_owned();
+            let default_branch = item["default_branch"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main")
+                .to_owned();
+            let visibility = item["visibility"].as_str().unwrap_or("private");
+            out.push(RemoteRepoView {
+                full_name: full_name.to_owned(),
+                name,
+                clone_url: clone_url.to_owned(),
+                default_branch,
+                private: visibility != "public",
+                description: item["description"].as_str().map(str::to_owned),
+                updated_at: item["last_activity_at"].as_str().map(str::to_owned),
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_github_and_gitlab_repo_payloads() {
+        let gh = br#"[{"full_name":"l8PYGIT/RustOps","name":"RustOps","clone_url":"https://github.com/l8PYGIT/RustOps.git","default_branch":"main","private":false,"description":"Local PaaS","updated_at":"2026-12-13T12:00:00Z"}]"#;
+        let parsed = parse_provider_repos("github", gh).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].full_name, "l8PYGIT/RustOps");
+        assert_eq!(parsed[0].default_branch, "main");
+        assert!(!parsed[0].private);
+
+        let gl = br#"[{"path_with_namespace":"team/api","path":"api","http_url_to_repo":"https://gitlab.com/team/api.git","default_branch":"develop","visibility":"private","last_activity_at":"2026-12-13T12:00:00Z"}]"#;
+        let parsed_gl = parse_provider_repos("gitlab", gl).unwrap();
+        assert_eq!(parsed_gl.len(), 1);
+        assert_eq!(parsed_gl[0].clone_url, "https://gitlab.com/team/api.git");
+        assert!(parsed_gl[0].private);
+    }
 }

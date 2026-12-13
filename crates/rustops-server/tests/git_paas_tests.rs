@@ -281,3 +281,178 @@ async fn real_git_project_lifecycle_deploy_and_webhook_auto_deploy() {
     shutdown.cancel();
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn rustops_toml_manifest_enforces_required_env_and_applies_port_and_healthcheck() {
+    let tmp = TempDir::new().unwrap();
+    let db = DbPools::connect(&tmp.path().join("manifest.db"))
+        .await
+        .unwrap();
+    let cipher = SecretsCipher::ephemeral();
+    let agent = Arc::new(FakeAgentClient::new());
+    let events = Arc::new(EventBus::new());
+    let jobs = JobRunner::new(db.clone(), agent.clone(), (*events).clone())
+        .with_cipher(cipher.clone())
+        .with_staging_root(tmp.path().join("staging"));
+    let shutdown = CancellationToken::new();
+    let handle = jobs.clone().spawn(shutdown.clone());
+
+    let state = Arc::new(AppState {
+        db: db.clone(),
+        agent,
+        events,
+        jobs,
+        cipher,
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        config: ServerConfig::default(),
+    });
+    let app = build_router(state);
+
+    let repo_dir = tmp.path().join("manifest-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::write(repo_dir.join("index.html"), "<h1>Manifest App</h1>\n").unwrap();
+    fs::write(
+        repo_dir.join("rustops.toml"),
+        r#"
+schema_version = 1
+
+[project]
+name = "manifest-app"
+runtime = "static"
+
+[network]
+port = 4567
+
+[env]
+required = ["DATABASE_URL"]
+
+[healthcheck]
+type = "http"
+path = "/health"
+timeout_secs = 5
+"#,
+    )
+    .unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "RustOps Test"],
+        vec!["config", "user.email", "test@rustops.local"],
+        vec!["add", "."],
+        vec!["commit", "-m", "add rustops.toml"],
+    ] {
+        let out = Command::new("git")
+            .args(&args)
+            .current_dir(&repo_dir)
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    // Create project WITHOUT port or healthcheck_path — rustops.toml supplies both!
+    let (status, _) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "manifest-app",
+            "name": "Manifest App",
+            "repository_url": format!("file://{}", repo_dir.display()),
+            "branch": "main",
+            "runtime": "auto"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // 1. Deploy without DATABASE_URL -> MUST fail fast with missing env error
+    let (status, dep1) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/manifest-app/deploy",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let dep1_id = dep1["deployment_id"].as_str().unwrap().to_owned();
+    let mut final1 = Value::Null;
+    for _ in 0..40 {
+        let (_, d) = cli_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/deployments/{dep1_id}"),
+            None,
+        )
+        .await;
+        if matches!(
+            d["deployment"]["state"].as_str().unwrap_or(""),
+            "succeeded" | "failed"
+        ) {
+            final1 = d["deployment"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(final1["state"], "failed");
+    assert!(
+        final1["error_message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("DATABASE_URL")
+    );
+
+    // 2. Add DATABASE_URL secret -> re-deploy MUST succeed and run manifest healthcheck!
+    let (status, _) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/manifest-app/secrets",
+        Some(json!({ "key": "DATABASE_URL", "value": "postgres://localhost/app" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, dep2) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/manifest-app/deploy",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let dep2_id = dep2["deployment_id"].as_str().unwrap().to_owned();
+    let mut final2 = Value::Null;
+    for _ in 0..40 {
+        let (_, d) = cli_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/deployments/{dep2_id}"),
+            None,
+        )
+        .await;
+        if matches!(
+            d["deployment"]["state"].as_str().unwrap_or(""),
+            "succeeded" | "failed"
+        ) {
+            final2 = d["deployment"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(final2["state"], "succeeded", "dep2: {final2}");
+    assert!(
+        final2["health_result"]
+            .as_str()
+            .unwrap_or("")
+            .contains("http://127.0.0.1:4567/health"),
+        "expected manifest healthcheck target in health_result: {final2}"
+    );
+    assert!(
+        final2["build_log"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[manifest] loaded rustops.toml")
+    );
+
+    shutdown.cancel();
+    let _ = handle.await;
+}

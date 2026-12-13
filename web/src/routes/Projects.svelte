@@ -10,6 +10,7 @@
     generateWebhookSecret,
     getProject,
     isAbortError,
+    listCredentialRepos,
     listCredentials,
     listProjects,
     rollbackDeployment,
@@ -19,6 +20,7 @@
     type CredentialView,
     type ProjectDetailResponse,
     type ProjectView,
+    type RemoteRepoView,
     type SseSubscribe,
   } from '../lib/api';
 
@@ -53,6 +55,24 @@
   let formCredentialId = $state('');
   let formGitToken = $state('');
   let formAutoDeploy = $state(false);
+
+  // Remote repo picker state
+  let remoteRepos = $state<RemoteRepoView[]>([]);
+  let reposState = $state<'idle' | 'loading' | 'error' | 'loaded'>('idle');
+  let reposError = $state<string | null>(null);
+  let repoSearch = $state('');
+  let reposController: AbortController | null = null;
+  let reposSeq = 0;
+
+  let filteredRepos = $derived(
+    repoSearch.trim()
+      ? remoteRepos.filter((r) =>
+          `${r.full_name} ${r.description ?? ''}`
+            .toLowerCase()
+            .includes(repoSearch.trim().toLowerCase()),
+        )
+      : remoteRepos,
+  );
 
   // Project Detail state
   let selectedSlug = $state<string | null>(null);
@@ -108,6 +128,55 @@
     if (!slugTouched) {
       formSlug = slugify(value);
     }
+  }
+
+  async function loadReposForCredential(credId: string) {
+    reposController?.abort();
+    repoSearch = '';
+    if (!credId) {
+      remoteRepos = [];
+      reposState = 'idle';
+      reposError = null;
+      return;
+    }
+    const cred = credentials.find((c) => c.id === credId);
+    if (cred && cred.provider !== 'github' && cred.provider !== 'gitlab') {
+      remoteRepos = [];
+      reposState = 'idle';
+      reposError = null;
+      return;
+    }
+
+    const controller = new AbortController();
+    reposController = controller;
+    const seq = ++reposSeq;
+    reposState = 'loading';
+    reposError = null;
+
+    try {
+      const res = await listCredentialRepos(credId, controller.signal);
+      if (seq !== reposSeq) return;
+      remoteRepos = res.repos;
+      reposState = 'loaded';
+    } catch (err) {
+      if (isAbortError(err) || seq !== reposSeq) return;
+      if (err instanceof ApiClientError && err.status === 401) return;
+      reposError = err instanceof Error ? err.message : 'Unable to load repositories.';
+      reposState = 'error';
+    }
+  }
+
+  function handleCredentialSelect(credId: string) {
+    formCredentialId = credId;
+    void loadReposForCredential(credId);
+  }
+
+  function pickRemoteRepo(repo: RemoteRepoView) {
+    formName = repo.name;
+    formSlug = slugify(repo.name);
+    slugTouched = false;
+    formRepo = repo.clone_url;
+    formBranch = repo.default_branch || 'main';
   }
 
   async function loadProjects(silent = false) {
@@ -473,6 +542,7 @@
       if (sseTimer) clearTimeout(sseTimer);
       listController?.abort();
       detailController?.abort();
+      reposController?.abort();
       unsub();
     };
   });
@@ -1106,9 +1176,118 @@
 
     {#if showCreateForm}
       <form class="panel-card p-5 space-y-4" onsubmit={handleCreateProject}>
-        <div class="flex items-center justify-between">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <h2 class="text-sm font-semibold">Import Git Repository / Create Project</h2>
-          <span class="text-xs" style="color: var(--muted);">Public repos work directly; private repos use an encrypted PAT.</span>
+          <span class="text-xs" style="color: var(--muted);">
+            Select a saved GitHub/GitLab credential to browse &amp; import repos, or paste any Git URL.
+          </span>
+        </div>
+
+        <div class="rounded-md border p-3.5 space-y-3" style="background-color: var(--surface-elevated);">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label for="new-cred" class="block text-xs font-medium">
+              1. Saved Git Credential (auto-loads GitHub / GitLab repositories)
+            </label>
+            {#if onOpenCredentials}
+              <button
+                type="button"
+                class="text-xs font-medium hover:underline"
+                style="color: var(--muted);"
+                onclick={onOpenCredentials}
+              >
+                + Add / Manage Credentials →
+              </button>
+            {/if}
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <select
+              id="new-cred"
+              value={formCredentialId}
+              onchange={(e) => handleCredentialSelect((e.currentTarget as HTMLSelectElement).value)}
+              class="flex-1 min-w-56 rounded-md border px-3 py-2 text-base sm:text-xs"
+              style="background-color: var(--bg); color: var(--text);"
+            >
+              <option value="">None (Public repo / one-off token)</option>
+              {#each credentials as c (c.id)}
+                <option value={c.id}>{c.name} ({c.provider})</option>
+              {/each}
+            </select>
+            {#if formCredentialId}
+              <button
+                type="button"
+                class="btn-secondary rounded-md px-3 py-2 text-xs font-medium disabled:opacity-60"
+                onclick={() => loadReposForCredential(formCredentialId)}
+                disabled={reposState === 'loading'}
+              >
+                {reposState === 'loading' ? 'Loading…' : 'Reload Repos'}
+              </button>
+            {/if}
+          </div>
+
+          {#if reposState === 'loading'}
+            <div class="text-xs py-2 animate-pulse" style="color: var(--muted);">
+              Fetching repositories from provider…
+            </div>
+          {:else if reposState === 'error'}
+            <div class="rounded border px-3 py-2 text-xs flex items-center justify-between gap-2" style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);">
+              <span class="wrap-anywhere">{reposError}</span>
+              <button
+                type="button"
+                class="btn-secondary rounded px-2 py-1 text-[11px] shrink-0"
+                onclick={() => loadReposForCredential(formCredentialId)}
+              >
+                Retry
+              </button>
+            </div>
+          {:else if reposState === 'loaded'}
+            <div class="space-y-2">
+              <input
+                type="search"
+                aria-label="Filter repositories"
+                placeholder="Search {remoteRepos.length} repositories…"
+                bind:value={repoSearch}
+                class="w-full rounded-md border px-3 py-1.5 text-base sm:text-xs"
+                style="background-color: var(--bg); color: var(--text);"
+              />
+              {#if filteredRepos.length === 0}
+                <div class="text-xs py-2 text-center" style="color: var(--muted);">
+                  No repositories match "{repoSearch}".
+                </div>
+              {:else}
+                <div class="max-h-52 overflow-y-auto rounded-md border divide-y" style="background-color: var(--bg);">
+                  {#each filteredRepos as repo (repo.full_name)}
+                    <div class="px-3 py-2 flex items-center justify-between gap-3">
+                      <div class="min-w-0">
+                        <div class="flex items-center gap-2">
+                          <span class="text-xs font-medium truncate">{repo.full_name}</span>
+                          <span
+                            class="rounded-full border px-1.5 py-0.5 text-[10px] shrink-0"
+                            style="background-color: var(--surface-elevated); color: var(--muted);"
+                          >
+                            {repo.private ? 'Private' : 'Public'}
+                          </span>
+                          <span class="mono-tabular text-[11px] shrink-0" style="color: var(--muted);">
+                            {repo.default_branch}
+                          </span>
+                        </div>
+                        {#if repo.description}
+                          <p class="text-[11px] truncate mt-0.5" style="color: var(--muted);">{repo.description}</p>
+                        {/if}
+                      </div>
+                      <button
+                        type="button"
+                        class="btn-secondary rounded px-2.5 py-1 text-xs font-medium shrink-0"
+                        onclick={() => pickRemoteRepo(repo)}
+                      >
+                        {formRepo === repo.clone_url ? 'Selected' : 'Import'}
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
@@ -1168,7 +1347,7 @@
               class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
               style="background-color: var(--bg); color: var(--text);"
             >
-              <option value="auto">Auto-detect (Compose / Dockerfile / Node / Static)</option>
+              <option value="auto">Auto-detect (rustops.toml / Compose / Dockerfile / Node / Static)</option>
               <option value="compose">Docker Compose</option>
               <option value="docker">Dockerfile / Node.js</option>
               <option value="static">Static Site (Nginx)</option>
@@ -1177,7 +1356,7 @@
             </select>
           </div>
           <div>
-            <label for="new-port" class="block text-xs font-medium mb-1" style="color: var(--muted);">Loopback Port (127.0.0.1:PORT)</label>
+            <label for="new-port" class="block text-xs font-medium mb-1" style="color: var(--muted);">Loopback Port (optional if set in rustops.toml)</label>
             <input
               id="new-port"
               type="number"
@@ -1190,7 +1369,7 @@
             />
           </div>
           <div>
-            <label for="new-hc" class="block text-xs font-medium mb-1" style="color: var(--muted);">Healthcheck Path (optional)</label>
+            <label for="new-hc" class="block text-xs font-medium mb-1" style="color: var(--muted);">Healthcheck Path (optional if set in rustops.toml)</label>
             <input
               id="new-hc"
               type="text"
@@ -1200,34 +1379,6 @@
               style="background-color: var(--bg); color: var(--text);"
             />
           </div>
-          <div>
-            <div class="flex items-center justify-between mb-1">
-              <label for="new-cred" class="block text-xs font-medium" style="color: var(--muted);">
-                Saved Git Credential (optional)
-              </label>
-              {#if onOpenCredentials}
-                <button
-                  type="button"
-                  class="text-[11px] hover:underline"
-                  style="color: var(--muted);"
-                  onclick={onOpenCredentials}
-                >
-                  + Add Credential →
-                </button>
-              {/if}
-            </div>
-            <select
-              id="new-cred"
-              bind:value={formCredentialId}
-              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
-              style="background-color: var(--bg); color: var(--text);"
-            >
-              <option value="">None (Public repo / one-off token)</option>
-              {#each credentials as c (c.id)}
-                <option value={c.id}>{c.name} ({c.provider})</option>
-              {/each}
-            </select>
-          </div>
           {#if !formCredentialId}
             <div>
               <label for="new-token" class="block text-xs font-medium mb-1" style="color: var(--muted);">
@@ -1236,7 +1387,7 @@
               <input
                 id="new-token"
                 type="password"
-                placeholder="ghp_... (or select a Saved Credential)"
+                placeholder="ghp_... (or select a Saved Credential above)"
                 bind:value={formGitToken}
                 class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
                 style="background-color: var(--bg); color: var(--text);"

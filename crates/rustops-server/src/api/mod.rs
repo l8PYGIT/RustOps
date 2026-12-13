@@ -163,6 +163,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .delete(credentials::delete_credential),
         )
         .route(
+            "/api/v1/credentials/{id}/repos",
+            get(credentials::list_credential_repos),
+        )
+        .route(
             "/api/v1/projects",
             get(services::list_projects).post(services::create_project),
         )

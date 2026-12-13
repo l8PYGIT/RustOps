@@ -133,6 +133,17 @@ impl CredentialRepo {
         cipher: &SecretsCipher,
         id: &str,
     ) -> Result<Option<(String, String)>, DbError> {
+        Ok(Self::decrypt_provider_auth(pool, cipher, id)
+            .await?
+            .map(|(_, user, secret)| (user, secret)))
+    }
+
+    /// Decrypts a credential in memory and returns `(provider, effective_git_username, secret)`.
+    pub async fn decrypt_provider_auth(
+        pool: &SqlitePool,
+        cipher: &SecretsCipher,
+        id: &str,
+    ) -> Result<Option<(String, String, String)>, DbError> {
         let row = sqlx::query(
             "SELECT provider, username, ciphertext, nonce FROM credentials WHERE id = ?1 LIMIT 1",
         )
@@ -159,7 +170,7 @@ impl CredentialRepo {
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| default_git_username(&provider).to_owned());
 
-        Ok(Some((effective_user, secret)))
+        Ok(Some((provider, effective_user, secret)))
     }
 
     pub async fn update(

@@ -88,17 +88,18 @@ test('v1.2 end-to-end UI smoke: auth gate, all 10 views, reusable GitHub credent
   await expect(page.getByText('My GitHub', { exact: true })).toBeVisible();
   await expect(page.locator('body')).not.toContainText('ghp_e2e_reusable_secret_42');
 
-  // 3b. Real Git-to-Deploy PaaS user journey inside Projects UI using the saved credential!
+  // 3b. Real Git-to-Deploy PaaS user journey inside Projects UI:
+  // Select saved GitHub credential -> auto-load repos -> 1-click Import -> deploy with rustops.toml!
   await page.getByRole('link', { name: 'Projects' }).click();
   await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeVisible();
   if (SAMPLE_GIT_REPO) {
     await page.getByRole('button', { name: '+ New Project' }).first().click();
-    await page.getByLabel('Project Name').fill('Demo Web App');
-    await page.getByLabel('GitHub / Git Repository URL').fill(SAMPLE_GIT_REPO);
-    await page.getByLabel('Branch').fill('main');
-    await page.getByLabel('Runtime Mode').selectOption('files');
-    await page.getByLabel(/Loopback Port/).fill('8091');
     await page.getByLabel(/Saved Git Credential/).selectOption({ label: 'My GitHub (github)' });
+    await expect(page.getByText('l8PYGIT/demo-web-app')).toBeVisible({ timeout: 10_000 });
+    await page.getByRole('button', { name: 'Import', exact: true }).click();
+    await expect(page.getByLabel('Project Name')).toHaveValue('Demo Web App');
+    await expect(page.getByLabel('GitHub / Git Repository URL')).toHaveValue(SAMPLE_GIT_REPO);
+    await page.getByLabel(/Loopback Port/).fill('8091');
     await page.getByRole('button', { name: 'Create Project' }).click();
 
     await expect(page.getByRole('heading', { name: 'Demo Web App' })).toBeVisible();
@@ -107,6 +108,7 @@ test('v1.2 end-to-end UI smoke: auth gate, all 10 views, reusable GitHub credent
     await expect(page.getByText('succeeded')).toBeVisible({ timeout: 15_000 });
     await page.getByRole('button', { name: 'Build Logs' }).click();
     await expect(page.locator('pre')).toContainText('[git] cloned');
+    await expect(page.locator('pre')).toContainText('[manifest] loaded rustops.toml');
 
     // Encrypted Environment secret
     await page.getByRole('tab', { name: /Environment/ }).click();

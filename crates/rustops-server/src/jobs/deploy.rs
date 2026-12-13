@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustops_protocol::{
-    AgentOperation, AgentResponse, HealthcheckKind, PROTOCOL_VERSION, RpcError, RpcErrorCode,
-    RpcRequestEnvelope,
+    AgentOperation, AgentResponse, HealthcheckKind, PROTOCOL_VERSION, ProjectManifest, RpcError,
+    RpcErrorCode, RpcRequestEnvelope,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -211,6 +211,94 @@ pub async fn execute_deploy(
         return Err(JobRunnerError::Cancelled);
     }
 
+    // 2b. Load & validate optional repository `rustops.toml` manifest (untrusted repo input;
+    // never overrides host policy, enforces required env vars & safe healthcheck/port defaults).
+    let manifest_path = Path::new(&effective_source_dir).join("rustops.toml");
+    let loaded_manifest: Option<ProjectManifest> = match fs::symlink_metadata(&manifest_path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let raw = match fs::read_to_string(&manifest_path) {
+                Ok(text) => text,
+                Err(err) => {
+                    let msg = format!("failed reading rustops.toml: {err}");
+                    combined_logs.push(format!("[manifest] ERROR: {msg}"));
+                    return fail_deploy(
+                        db,
+                        events,
+                        &payload.deployment_id,
+                        msg,
+                        Some(&combined_logs.join("\n")),
+                    )
+                    .await;
+                }
+            };
+            match ProjectManifest::from_toml_str(&raw) {
+                Ok(m) => {
+                    if !m.env.required.is_empty() {
+                        let missing: Vec<&str> = m
+                            .env
+                            .required
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|req_key| {
+                                !env_vars.iter().any(|(k, _)| {
+                                    k == req_key && k != "GIT_TOKEN" && k != "WEBHOOK_SECRET"
+                                })
+                            })
+                            .collect();
+                        if !missing.is_empty() {
+                            let msg = format!(
+                                "deployment blocked by rustops.toml: missing required environment variable(s): {}",
+                                missing.join(", ")
+                            );
+                            combined_logs.push(format!("[manifest] BLOCKED: {msg}"));
+                            let log_snapshot =
+                                redact_log_line(&combined_logs.join("\n"), &secret_values);
+                            let _ = DeploymentRepo::update_progress(
+                                &db.writer,
+                                &payload.deployment_id,
+                                DeploymentProgress {
+                                    state: "failed",
+                                    commit_sha: resolved_commit.as_deref(),
+                                    error_message: Some(&msg),
+                                    build_log: Some(&log_snapshot),
+                                    finished: true,
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                            publish_deployment(db, events, &payload.deployment_id).await;
+                            return Err(JobRunnerError::Agent(RpcError {
+                                code: RpcErrorCode::PolicyDenied,
+                                message: msg,
+                            }));
+                        }
+                    }
+                    combined_logs.push(format!(
+                        "[manifest] loaded rustops.toml (name={}, runtime={}, port={:?}, required_env={})",
+                        m.project.name,
+                        m.project.runtime,
+                        m.network.port,
+                        m.env.required.len()
+                    ));
+                    Some(m)
+                }
+                Err(err) => {
+                    let msg = format!("invalid rustops.toml: {err}");
+                    combined_logs.push(format!("[manifest] ERROR: {msg}"));
+                    return fail_deploy(
+                        db,
+                        events,
+                        &payload.deployment_id,
+                        msg,
+                        Some(&combined_logs.join("\n")),
+                    )
+                    .await;
+                }
+            }
+        }
+        _ => None,
+    };
+
     let _ = DeploymentRepo::update_progress(
         &db.writer,
         &payload.deployment_id,
@@ -223,11 +311,31 @@ pub async fn execute_deploy(
     .await;
     publish_deployment(db, events, &payload.deployment_id).await;
 
+    let effective_port = project
+        .port
+        .or_else(|| loaded_manifest.as_ref().and_then(|m| m.network.port));
     let effective_compose = payload
         .compose_file
         .clone()
-        .or_else(|| project.compose_file.clone());
-    let runtime_mode = Some(project.runtime.clone());
+        .or_else(|| project.compose_file.clone())
+        .or_else(|| {
+            loaded_manifest
+                .as_ref()
+                .and_then(|m| m.compose.file.clone())
+        });
+    let runtime_mode = if project.runtime == "auto" {
+        loaded_manifest
+            .as_ref()
+            .map(|m| m.project.runtime.clone())
+            .or_else(|| Some("auto".to_owned()))
+    } else {
+        Some(project.runtime.clone())
+    };
+    let effective_rollback = payload.rollback_on_failure
+        && loaded_manifest
+            .as_ref()
+            .map(|m| m.deployment.rollback_on_failure)
+            .unwrap_or(true);
 
     let stage_resp = agent
         .call(RpcRequestEnvelope {
@@ -243,7 +351,7 @@ pub async fn execute_deploy(
                 run_on_host_build: payload.run_on_host_build,
                 compose_file: effective_compose.clone(),
                 runtime_mode: runtime_mode.clone(),
-                port: project.port,
+                port: effective_port,
             },
         })
         .await;
@@ -313,7 +421,7 @@ pub async fn execute_deploy(
                 release_id: payload.release_id.clone(),
                 systemd_unit: payload.systemd_unit.clone(),
                 runtime_mode: effective_runtime.clone(),
-                port: project.port,
+                port: effective_port,
                 compose_file: effective_compose.clone(),
             },
         })
@@ -348,28 +456,51 @@ pub async fn execute_deploy(
         }
     }
 
-    // 4. Optional SSRF-safe healthcheck (explicit override OR derived from project port + healthcheck_path)
+    // 4. Optional SSRF-safe healthcheck (explicit override -> project healthcheck_path -> rustops.toml)
     // with automatic rollback to previous_release_id on failure!
-    let derived_hc = match (
+    let derived_hc: Option<(HealthcheckKind, String, u32)> = match (
         payload.healthcheck_kind,
         payload.healthcheck_target.as_deref(),
     ) {
-        (Some(k), Some(t)) => Some((k, t.to_owned())),
-        _ => match (project.port, project.healthcheck_path.as_deref()) {
+        (Some(k), Some(t)) => Some((k, t.to_owned(), 5)),
+        _ => match (effective_port, project.healthcheck_path.as_deref()) {
             (Some(port), Some(path)) if !path.trim().is_empty() => {
                 let p = if path.starts_with('/') {
                     path.to_owned()
                 } else {
                     format!("/{path}")
                 };
-                Some((HealthcheckKind::Http, format!("http://127.0.0.1:{port}{p}")))
+                Some((
+                    HealthcheckKind::Http,
+                    format!("http://127.0.0.1:{port}{p}"),
+                    5,
+                ))
             }
-            _ => None,
+            _ => match loaded_manifest
+                .as_ref()
+                .and_then(|m| m.healthcheck.as_ref())
+            {
+                Some(mhc) => match mhc.resolve_target(effective_port) {
+                    Ok(target) => Some((mhc.kind, target, mhc.timeout_secs.clamp(1, 30))),
+                    Err(msg) => {
+                        combined_logs.push(format!("[manifest] ERROR: {msg}"));
+                        return fail_deploy(
+                            db,
+                            events,
+                            &payload.deployment_id,
+                            msg,
+                            Some(&combined_logs.join("\n")),
+                        )
+                        .await;
+                    }
+                },
+                None => None,
+            },
         },
     };
 
     let mut health_summary = "skipped".to_owned();
-    if let Some((kind, target)) = derived_hc {
+    if let Some((kind, target, hc_timeout_secs)) = derived_hc {
         let mut healthy = false;
         let mut detail = String::new();
         // Brief readiness retry for freshly started containers (max 3 attempts).
@@ -383,7 +514,7 @@ pub async fn execute_deploy(
                     operation: AgentOperation::RunHealthcheck {
                         kind,
                         target: target.clone(),
-                        timeout_secs: 5,
+                        timeout_secs: hc_timeout_secs,
                     },
                 })
                 .await;
@@ -414,9 +545,7 @@ pub async fn execute_deploy(
         combined_logs.push(format!("[healthcheck] {target} -> {detail}"));
 
         if !healthy {
-            if payload.rollback_on_failure
-                && let Some(prev_rel) = payload.previous_release_id.as_deref()
-            {
+            if effective_rollback && let Some(prev_rel) = payload.previous_release_id.as_deref() {
                 let _ = agent
                     .call(RpcRequestEnvelope {
                         version: PROTOCOL_VERSION,
@@ -428,7 +557,7 @@ pub async fn execute_deploy(
                             release_id: prev_rel.to_owned(),
                             systemd_unit: payload.systemd_unit.clone(),
                             runtime_mode: effective_runtime.clone(),
-                            port: project.port,
+                            port: effective_port,
                             compose_file: effective_compose.clone(),
                         },
                     })
