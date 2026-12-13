@@ -63,7 +63,8 @@ pub async fn execute(
     events.publish(
         EVENT_HOST_METRICS,
         json!({
-            "host": host_record,
+            "host": host_snapshot,
+            "last_seen_at": host_record.last_seen_at,
             "agent": {
                 "connected": true,
                 "version": agent_version,

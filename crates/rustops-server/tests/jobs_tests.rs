@@ -267,7 +267,21 @@ async fn system_check_job_executes_end_to_end_and_emits_sse_events() {
 
     let emitted = collect_events(&mut rx).await;
     assert!(emitted.windows(2).all(|w| w[1].id == w[0].id + 1));
-    assert!(emitted.iter().any(|e| e.kind == EVENT_HOST_METRICS));
+    let host_metrics_ev = emitted
+        .iter()
+        .find(|e| e.kind == EVENT_HOST_METRICS)
+        .expect("host.metrics SSE event emitted");
+    assert_eq!(host_metrics_ev.payload["host"]["hostname"], "node-alpha");
+    assert_eq!(host_metrics_ev.payload["host"]["cpu_count"], 4);
+    assert_eq!(
+        host_metrics_ev.payload["host"]["mem_total_bytes"],
+        8_000_000_000u64
+    );
+    assert!(
+        host_metrics_ev.payload["last_seen_at"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
     assert!(emitted.iter().any(|e| e.kind == EVENT_AUDIT_CREATED));
     let job_states: Vec<&str> = emitted
         .iter()

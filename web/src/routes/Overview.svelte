@@ -79,15 +79,24 @@
 
     es.addEventListener('host.metrics', (event) => {
       try {
-        const parsed = JSON.parse((event as MessageEvent<string>).data) as
-          | HostInfoSnapshot
-          | { host?: HostInfoSnapshot };
-        const host = 'hostname' in parsed ? parsed : parsed.host;
-        if (host && info) {
+        const parsed = JSON.parse((event as MessageEvent<string>).data) as {
+          host?: (Partial<HostInfoSnapshot> & { snapshot?: Partial<HostInfoSnapshot> }) | null;
+          last_seen_at?: string | null;
+        } & Partial<HostInfoSnapshot>;
+        const rawHost = parsed.host ?? (typeof parsed.cpu_count === 'number' ? parsed : undefined);
+        const candidate =
+          rawHost && 'snapshot' in rawHost && rawHost.snapshot ? rawHost.snapshot : rawHost;
+        if (
+          info &&
+          candidate &&
+          typeof candidate.hostname === 'string' &&
+          typeof candidate.cpu_count === 'number' &&
+          typeof candidate.mem_total_bytes === 'number'
+        ) {
           info = {
             ...info,
-            host,
-            last_seen_at: new Date().toISOString(),
+            host: candidate as HostInfoSnapshot,
+            last_seen_at: parsed.last_seen_at ?? new Date().toISOString(),
           };
           viewState = 'synced';
         } else {

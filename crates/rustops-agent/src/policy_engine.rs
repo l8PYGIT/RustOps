@@ -6,6 +6,10 @@ use rustops_protocol::{PolicyConfig, PolicySummaryView, RpcError, RpcErrorCode, 
 const IMMUTABLE_PROTECTED_SYSTEMD: &[&str] = &[
     "ssh.service",
     "sshd.service",
+    "ssh.socket",
+    "sshd.socket",
+    "ssh@*",
+    "sshd@*",
     "systemd-*",
     "dbus*",
     "ufw.service",
@@ -229,7 +233,13 @@ impl PolicyEngine {
                 continue;
             };
 
-            // Reject if the root itself is a symlink.
+            // Reject if the configured root itself is a symlink (even when target uses canonical path).
+            let clean_root_meta = fs::symlink_metadata(&clean_root)
+                .map_err(|_| policy_denied("target root is inaccessible"))?;
+            if clean_root_meta.file_type().is_symlink() {
+                return Err(policy_denied("symlinks are not allowed in policy roots"));
+            }
+
             let root_meta = fs::symlink_metadata(matched_root)
                 .map_err(|_| policy_denied("target root is inaccessible"))?;
             if root_meta.file_type().is_symlink() {
@@ -270,7 +280,8 @@ impl PolicyEngine {
     }
 
     fn is_protected_systemd(&self, target: &str) -> bool {
-        let candidates = systemd_unit_candidates(target);
+        let target_lower = target.to_ascii_lowercase();
+        let candidates = systemd_unit_candidates(&target_lower);
         IMMUTABLE_PROTECTED_SYSTEMD
             .iter()
             .copied()
@@ -283,7 +294,8 @@ impl PolicyEngine {
             )
             .filter(|pat| !pat.is_empty())
             .any(|pat| {
-                let pat_variants = systemd_pattern_variants(pat);
+                let pat_lower = pat.to_ascii_lowercase();
+                let pat_variants = systemd_pattern_variants(&pat_lower);
                 candidates
                     .iter()
                     .any(|cand| pat_variants.iter().any(|pat_var| glob_match(pat_var, cand)))
@@ -291,6 +303,7 @@ impl PolicyEngine {
     }
 
     fn is_protected_docker(&self, target: &str) -> bool {
+        let target_lower = target.to_ascii_lowercase();
         IMMUTABLE_PROTECTED_DOCKER_PREFIXES
             .iter()
             .copied()
@@ -302,7 +315,7 @@ impl PolicyEngine {
                     .map(String::as_str),
             )
             .filter(|prefix| !prefix.is_empty())
-            .any(|prefix| target.starts_with(prefix))
+            .any(|prefix| target_lower.starts_with(&prefix.to_ascii_lowercase()))
     }
 }
 

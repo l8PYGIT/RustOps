@@ -729,3 +729,76 @@ allow_systemd_patterns = ["demo.service"]
         .unwrap();
     assert!(status.success(), "daemon should exit cleanly on SIGTERM");
 }
+
+#[test]
+fn protected_denylist_handles_case_and_ssh_socket_template_units() {
+    let mut cfg = PolicyConfig::strict_deny_default();
+    cfg.protected.extra_deny_systemd = vec!["Critical-DB.service".into()];
+    cfg.protected.extra_deny_docker_prefixes = vec!["Infra-".into()];
+    cfg.adopt_boundaries.allow_systemd_patterns = vec!["*".into()];
+    cfg.adopt_boundaries.allow_docker_names = vec!["*".into()];
+    let engine = PolicyEngine::new(cfg, false);
+
+    for protected_unit in [
+        "SSHD.service",
+        "SSH.service",
+        "networkmanager.service",
+        "sshd.socket",
+        "ssh.socket",
+        "sshd@.service",
+        "sshd@10.service",
+        "ssh@.service",
+        "critical-db.service",
+        "CRITICAL-DB",
+    ] {
+        let err = engine
+            .evaluate_target(Runtime::Systemd, protected_unit)
+            .expect_err("case/socket/template protected unit must be denied");
+        assert_eq!(
+            err.code,
+            RpcErrorCode::ProtectedService,
+            "expected ProtectedService for {protected_unit}"
+        );
+    }
+
+    for protected_docker in ["RUSTOPS-web", "RustOps-agent", "INFRA-cache", "infra-db"] {
+        let err = engine
+            .evaluate_target(Runtime::Docker, protected_docker)
+            .expect_err("case-insensitive protected docker prefix must be denied");
+        assert_eq!(
+            err.code,
+            RpcErrorCode::ProtectedService,
+            "expected ProtectedService for {protected_docker}"
+        );
+    }
+}
+
+#[test]
+fn symlinked_compose_root_is_rejected_even_when_target_uses_canonical_path() {
+    let tmp = TempDir::new().unwrap();
+    let real_stacks = tmp.path().join("real_stacks");
+    let app_dir = real_stacks.join("myapp");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(app_dir.join("docker-compose.yml"), "services: {}\n").unwrap();
+
+    let stacks_link = tmp.path().join("stacks_link");
+    symlink(&real_stacks, &stacks_link).unwrap();
+
+    let mut cfg = PolicyConfig::strict_deny_default();
+    cfg.adopt_boundaries.allow_compose_roots = vec![stacks_link.clone()];
+    let engine = PolicyEngine::new(cfg, false);
+
+    // Target via symlinked root -> denied
+    let via_symlink = stacks_link.join("myapp/docker-compose.yml");
+    let err = engine
+        .evaluate_target(Runtime::Compose, &via_symlink.to_string_lossy())
+        .unwrap_err();
+    assert_eq!(err.code, RpcErrorCode::PolicyDenied);
+
+    // Target via canonical path -> MUST ALSO be denied because configured root is a symlink
+    let via_canonical = app_dir.join("docker-compose.yml");
+    let err = engine
+        .evaluate_target(Runtime::Compose, &via_canonical.to_string_lossy())
+        .unwrap_err();
+    assert_eq!(err.code, RpcErrorCode::PolicyDenied);
+}
