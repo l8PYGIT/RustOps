@@ -1,0 +1,354 @@
+export interface User {
+  id: string;
+  username: string;
+  role: string;
+}
+
+export interface AuthResponse {
+  user: User;
+  csrf_token: string;
+}
+
+export interface HostInfoSnapshot {
+  hostname: string;
+  os_pretty: string;
+  kernel: string;
+  arch: string;
+  cpu_count: number;
+  mem_total_bytes: number;
+  mem_available_bytes: number;
+  swap_total_bytes: number;
+  swap_used_bytes: number;
+  disk_root_total_bytes: number;
+  disk_root_used_bytes: number;
+}
+
+export interface PolicySummaryView {
+  schema_version: number;
+  loaded_from: string;
+  strict_deny_mode: boolean;
+  allow_systemd_count: number;
+  allow_compose_roots: string[];
+  build_enabled_on_host: boolean;
+}
+
+export interface AgentInfo {
+  connected: boolean;
+  version?: string | null;
+  uptime_secs?: number | null;
+  error?: string | null;
+}
+
+export interface SystemInfoResponse {
+  agent: AgentInfo;
+  host: HostInfoSnapshot | null;
+  policy: PolicySummaryView | null;
+  last_seen_at: string | null;
+}
+
+export interface SystemCheckResponse {
+  job_id: string;
+}
+
+export type JobState =
+  | 'queued'
+  | 'leased'
+  | 'running'
+  | 'reconciling'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled';
+
+export interface JobRecord {
+  id: string;
+  kind: string;
+  target_type: string | null;
+  target_id: string | null;
+  state: JobState;
+  idempotency_key: string | null;
+  payload_json: unknown;
+  result_json: unknown | null;
+  error_message: string | null;
+  lease_owner: string | null;
+  lease_expires_at: string | null;
+  heartbeat_at: string | null;
+  attempts: number;
+  max_attempts: number;
+  created_by: string;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface JobsListResponse {
+  jobs: JobRecord[];
+  total: number;
+}
+
+export interface JobResponse {
+  job: JobRecord;
+}
+
+export interface AuditEntry {
+  id: string;
+  actor: string;
+  actor_type: string;
+  action: string;
+  target_type: string | null;
+  target_id: string | null;
+  result: string;
+  request_id: string;
+  details_json: unknown;
+  created_at: string;
+}
+
+export interface AuditListResponse {
+  entries: AuditEntry[];
+  total: number;
+}
+
+export interface ApiErrorEnvelope {
+  error?: {
+    code?: string;
+    message?: string;
+    request_id?: string;
+  };
+}
+
+export class ApiClientError extends Error {
+  status: number;
+  code: string;
+  requestId?: string;
+  retryAfter?: string | null;
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    requestId?: string,
+    retryAfter?: string | null,
+  ) {
+    super(message);
+    this.name = 'ApiClientError';
+    this.status = status;
+    this.code = code;
+    this.requestId = requestId;
+    this.retryAfter = retryAfter;
+  }
+}
+
+let csrfToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+const activeEventStreams = new Set<EventSource>();
+
+export function closeAllEventStreams(): void {
+  for (const es of activeEventStreams) {
+    es.close();
+  }
+  activeEventStreams.clear();
+}
+
+export function setUnauthorizedHandler(handler: () => void): void {
+  unauthorizedHandler = handler;
+}
+
+export function setCsrfToken(token: string | null): void {
+  csrfToken = token;
+}
+
+export function readCsrfCookie(): string | null {
+  if (typeof document === 'undefined') return null;
+  const cookies = document.cookie ? document.cookie.split(';') : [];
+  for (const part of cookies) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const name = part.slice(0, idx).trim();
+    if (name === 'rustops_csrf') {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return null;
+}
+
+function getEffectiveCsrfToken(): string | null {
+  return csrfToken ?? readCsrfCookie();
+}
+
+const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+export async function apiFetch<T>(
+  path: string,
+  init: RequestInit = {},
+  options: { skipUnauthorizedCallback?: boolean } = {},
+): Promise<T> {
+  const method = (init.method ?? 'GET').toUpperCase();
+  const headers = new Headers(init.headers);
+
+  if (init.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  if (UNSAFE_METHODS.has(method)) {
+    const token = getEffectiveCsrfToken();
+    if (token) {
+      headers.set('X-RustOps-CSRF', token);
+    }
+  }
+
+  const response = await fetch(path, {
+    ...init,
+    method,
+    headers,
+    credentials: 'same-origin',
+  });
+
+  const requestId = response.headers.get('X-Request-Id') ?? undefined;
+  const retryAfter = response.headers.get('Retry-After');
+
+  if (!response.ok) {
+    let code = `http_${response.status}`;
+    let message = response.statusText || `Request failed with status ${response.status}`;
+    let bodyRequestId = requestId;
+
+    try {
+      const text = await response.text();
+      if (text) {
+        const parsed = JSON.parse(text) as ApiErrorEnvelope;
+        if (parsed?.error) {
+          code = parsed.error.code ?? code;
+          message = parsed.error.message ?? message;
+          bodyRequestId = parsed.error.request_id ?? bodyRequestId;
+        }
+      }
+    } catch {
+      // Keep status fallback when response is non-JSON.
+    }
+
+    if (response.status === 401) {
+      csrfToken = null;
+      closeAllEventStreams();
+      if (!options.skipUnauthorizedCallback && unauthorizedHandler) {
+        unauthorizedHandler();
+      }
+    }
+
+    throw new ApiClientError(response.status, code, message, bodyRequestId, retryAfter);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
+  return (await response.json()) as T;
+}
+
+export async function getMe(): Promise<AuthResponse> {
+  const data = await apiFetch<AuthResponse>('/api/v1/auth/me', {}, { skipUnauthorizedCallback: true });
+  csrfToken = data.csrf_token;
+  return data;
+}
+
+export async function login(username: string, password: string): Promise<AuthResponse> {
+  const data = await apiFetch<AuthResponse>(
+    '/api/v1/auth/login',
+    {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    },
+    { skipUnauthorizedCallback: true },
+  );
+  csrfToken = data.csrf_token;
+  return data;
+}
+
+export async function logout(): Promise<void> {
+  closeAllEventStreams();
+  try {
+    await apiFetch<{ ok: boolean }>('/api/v1/auth/logout', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  } finally {
+    csrfToken = null;
+  }
+}
+
+export async function getSystemInfo(): Promise<SystemInfoResponse> {
+  return apiFetch<SystemInfoResponse>('/api/v1/system/info');
+}
+
+export async function runSystemCheck(idempotencyKey?: string): Promise<SystemCheckResponse> {
+  return apiFetch<SystemCheckResponse>('/api/v1/system/check', {
+    method: 'POST',
+    body: JSON.stringify(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+  });
+}
+
+export async function listJobs(limit = 50, offset = 0): Promise<JobsListResponse> {
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+  return apiFetch<JobsListResponse>(`/api/v1/jobs?${params.toString()}`);
+}
+
+export async function cancelJob(jobId: string): Promise<JobResponse> {
+  return apiFetch<JobResponse>(`/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function listAudit(limit = 50, offset = 0): Promise<AuditListResponse> {
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+  return apiFetch<AuditListResponse>(`/api/v1/audit?${params.toString()}`);
+}
+
+export function openEventsStream(): EventSource {
+  const es = new EventSource('/api/v1/events', { withCredentials: true });
+  activeEventStreams.add(es);
+  const origClose = es.close.bind(es);
+  es.close = () => {
+    activeEventStreams.delete(es);
+    origClose();
+  };
+  return es;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes === 0) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  const exponent = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const value = bytes / Math.pow(1024, exponent);
+  return `${value >= 100 || exponent === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[exponent]}`;
+}
+
+export function formatUptime(secs: number | null | undefined): string {
+  if (secs === null || secs === undefined || !Number.isFinite(secs) || secs < 0) {
+    return '—';
+  }
+  const days = Math.floor(secs / 86400);
+  const hours = Math.floor((secs % 86400) / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  const remSecs = Math.floor(secs % 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  if (mins > 0) return `${mins}m ${remSecs}s`;
+  return `${remSecs}s`;
+}
+
+export function formatTimestamp(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, 'Z');
+}
+
+export function formatPercent(used: number, total: number): number {
+  if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((used / total) * 100)));
+}

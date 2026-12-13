@@ -1,0 +1,447 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import {
+    ApiClientError,
+    formatBytes,
+    formatPercent,
+    formatTimestamp,
+    formatUptime,
+    getSystemInfo,
+    openEventsStream,
+    runSystemCheck,
+    type HostInfoSnapshot,
+    type SystemInfoResponse,
+  } from '../lib/api';
+
+  interface Props {
+    onNavigate: (route: 'overview' | 'jobs' | 'audit') => void;
+  }
+
+  let { onNavigate }: Props = $props();
+
+  type ViewState = 'loading' | 'error' | 'empty' | 'synced';
+
+  let viewState = $state<ViewState>('loading');
+  let info = $state<SystemInfoResponse | null>(null);
+  let errorMessage = $state<string | null>(null);
+
+  let checking = $state(false);
+  let checkMessage = $state<{ kind: 'ok' | 'err'; text: string; jobId?: string } | null>(null);
+
+  async function loadSystemInfo(silent = false) {
+    if (!silent) {
+      viewState = 'loading';
+      errorMessage = null;
+    }
+
+    try {
+      const data = await getSystemInfo();
+      info = data;
+      viewState = data.host === null && !data.agent.connected ? 'empty' : 'synced';
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        return;
+      }
+      errorMessage = err instanceof Error ? err.message : 'Failed to load system status.';
+      viewState = 'error';
+    }
+  }
+
+  async function handleRunSystemCheck() {
+    if (checking) return;
+    checking = true;
+    checkMessage = null;
+
+    try {
+      const res = await runSystemCheck();
+      checkMessage = {
+        kind: 'ok',
+        text: `System check queued (job ${res.job_id}).`,
+        jobId: res.job_id,
+      };
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        return;
+      }
+      checkMessage = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to enqueue system check.',
+      };
+    } finally {
+      checking = false;
+    }
+  }
+
+  onMount(() => {
+    void loadSystemInfo();
+
+    const es = openEventsStream();
+
+    es.addEventListener('host.metrics', (event) => {
+      try {
+        const parsed = JSON.parse((event as MessageEvent<string>).data) as
+          | HostInfoSnapshot
+          | { host?: HostInfoSnapshot };
+        const host = 'hostname' in parsed ? parsed : parsed.host;
+        if (host && info) {
+          info = {
+            ...info,
+            host,
+            last_seen_at: new Date().toISOString(),
+          };
+          viewState = 'synced';
+        } else {
+          void loadSystemInfo(true);
+        }
+      } catch {
+        void loadSystemInfo(true);
+      }
+    });
+
+    es.addEventListener('job.updated', (event) => {
+      try {
+        const parsed = JSON.parse((event as MessageEvent<string>).data) as {
+          kind?: string;
+          state?: string;
+          job?: { kind?: string; state?: string };
+        };
+        const kind = parsed.job?.kind ?? parsed.kind;
+        const state = parsed.job?.state ?? parsed.state;
+        if (kind === 'system.check' && state === 'succeeded') {
+          void loadSystemInfo(true);
+        }
+      } catch {
+        // Ignore malformed event payloads.
+      }
+    });
+
+    return () => {
+      es.close();
+    };
+  });
+
+  function memUsedBytes(host: HostInfoSnapshot): number {
+    return Math.max(0, host.mem_total_bytes - host.mem_available_bytes);
+  }
+</script>
+
+<section class="space-y-6" aria-labelledby="overview-heading">
+  <header class="flex flex-wrap items-center justify-between gap-4">
+    <div>
+      <h1 id="overview-heading" class="text-xl font-semibold tracking-tight">System Overview</h1>
+      <p class="text-sm mt-0.5" style="color: var(--muted);">
+        Host telemetry, agent connectivity, and root policy posture.
+      </p>
+    </div>
+
+    <div class="flex items-center gap-2.5">
+      <button
+        type="button"
+        class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
+        onclick={() => loadSystemInfo()}
+        disabled={viewState === 'loading'}
+      >
+        Refresh
+      </button>
+      <button
+        type="button"
+        class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium disabled:opacity-60"
+        onclick={handleRunSystemCheck}
+        disabled={checking}
+      >
+        {checking ? 'Starting check…' : 'Run System Check'}
+      </button>
+    </div>
+  </header>
+
+  {#if checkMessage}
+    <div
+      role={checkMessage.kind === 'err' ? 'alert' : 'status'}
+      class="rounded-md border px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-3"
+      style={checkMessage.kind === 'ok'
+        ? 'background-color: var(--ok-bg); border-color: var(--ok-border);'
+        : 'background-color: var(--err-bg); border-color: var(--err-border);'}
+    >
+      <span class="tabular-nums">{checkMessage.text}</span>
+      {#if checkMessage.jobId}
+        <button
+          type="button"
+          class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
+          onclick={() => onNavigate('jobs')}
+        >
+          View Jobs →
+        </button>
+      {/if}
+    </div>
+  {/if}
+
+  {#if viewState === 'loading'}
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4" aria-busy="true" aria-label="Loading overview">
+      {#each [1, 2, 3, 4] as item (item)}
+        <div class="panel-card p-5 animate-pulse space-y-3">
+          <div class="h-4 w-28 rounded" style="background-color: var(--surface-elevated);"></div>
+          <div class="h-7 w-40 rounded" style="background-color: var(--surface-elevated);"></div>
+          <div class="h-2 w-full rounded" style="background-color: var(--surface-elevated);"></div>
+        </div>
+      {/each}
+    </div>
+  {:else if viewState === 'error'}
+    <div
+      role="alert"
+      class="panel-card p-6 border"
+      style="border-color: var(--err-border); background-color: var(--err-bg);"
+    >
+      <h2 class="text-sm font-semibold" style="color: var(--err);">Unable to load system overview</h2>
+      <p class="mt-1 text-sm" style="color: var(--text);">{errorMessage}</p>
+      <button
+        type="button"
+        class="btn-secondary mt-4 rounded-md px-3.5 py-1.5 text-xs font-medium"
+        onclick={() => loadSystemInfo()}
+      >
+        Retry
+      </button>
+    </div>
+  {:else if info}
+    <!-- Agent & Policy Status Row -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div class="panel-card p-5 space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <h2 class="text-xs font-semibold uppercase tracking-wider" style="color: var(--muted);">
+            Privileged Agent
+          </h2>
+          {#if info.agent.connected}
+            <span
+              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium"
+              style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
+            >
+              <span class="h-1.5 w-1.5 rounded-full" style="background-color: var(--ok);"></span>
+              Agent Online
+            </span>
+          {:else}
+            <span
+              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium"
+              style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
+            >
+              <span class="h-1.5 w-1.5 rounded-full" style="background-color: var(--err);"></span>
+              Agent Offline
+            </span>
+          {/if}
+        </div>
+
+        <dl class="grid grid-cols-2 gap-3 text-sm pt-1">
+          <div>
+            <dt class="text-xs" style="color: var(--muted);">Version</dt>
+            <dd class="mono-tabular mt-0.5 font-medium">{info.agent.version ?? '—'}</dd>
+          </div>
+          <div>
+            <dt class="text-xs" style="color: var(--muted);">Uptime</dt>
+            <dd class="mono-tabular mt-0.5 font-medium">{formatUptime(info.agent.uptime_secs)}</dd>
+          </div>
+          <div class="col-span-2">
+            <dt class="text-xs" style="color: var(--muted);">Last Snapshot</dt>
+            <dd class="mono-tabular mt-0.5 text-xs">{formatTimestamp(info.last_seen_at)}</dd>
+          </div>
+        </dl>
+
+        {#if !info.agent.connected && info.agent.error}
+          <p
+            class="rounded border px-3 py-2 text-xs"
+            style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
+          >
+            {info.agent.error}
+          </p>
+        {/if}
+      </div>
+
+      <div class="panel-card p-5 space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <h2 class="text-xs font-semibold uppercase tracking-wider" style="color: var(--muted);">
+            Security Policy
+          </h2>
+          {#if info.policy}
+            {#if info.policy.strict_deny_mode}
+              <span
+                class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium"
+                style="background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);"
+              >
+                Strict Deny
+              </span>
+            {:else}
+              <span
+                class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium"
+                style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
+              >
+                Policy-Bounded
+              </span>
+            {/if}
+          {:else}
+            <span
+              class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium"
+              style="background-color: var(--surface-elevated); color: var(--muted);"
+            >
+              Unavailable
+            </span>
+          {/if}
+        </div>
+
+        {#if info.policy}
+          <dl class="grid grid-cols-2 gap-3 text-sm pt-1">
+            <div>
+              <dt class="text-xs" style="color: var(--muted);">Allowed Systemd Patterns</dt>
+              <dd class="tabular-nums mt-0.5 font-medium">{info.policy.allow_systemd_count}</dd>
+            </div>
+            <div>
+              <dt class="text-xs" style="color: var(--muted);">On-Host Build</dt>
+              <dd class="mt-0.5 font-medium">
+                {info.policy.build_enabled_on_host ? 'Enabled' : 'Disabled'}
+              </dd>
+            </div>
+            <div class="col-span-2">
+              <dt class="text-xs" style="color: var(--muted);">Loaded From</dt>
+              <dd class="mono-tabular mt-0.5 text-xs break-all">{info.policy.loaded_from}</dd>
+            </div>
+          </dl>
+        {:else}
+          <p class="text-sm" style="color: var(--muted);">
+            Connect <code class="mono-tabular text-xs">rustops-agent</code> to inspect active host policy boundaries.
+          </p>
+        {/if}
+      </div>
+    </div>
+
+    {#if viewState === 'empty' || !info.host}
+      <div class="panel-card p-8 text-center space-y-3">
+        <h2 class="text-base font-medium">No host metrics recorded yet</h2>
+        <p class="text-sm max-w-md mx-auto" style="color: var(--muted);">
+          Start <code class="mono-tabular text-xs">rustops-agent</code> and run a system check to capture the initial host snapshot.
+        </p>
+        <div class="pt-1 flex justify-center gap-2">
+          <button
+            type="button"
+            class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium"
+            onclick={handleRunSystemCheck}
+            disabled={checking}
+          >
+            {checking ? 'Starting check…' : 'Run System Check'}
+          </button>
+          <button
+            type="button"
+            class="btn-secondary rounded-md px-3.5 py-2 text-xs font-medium"
+            onclick={() => loadSystemInfo()}
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    {:else}
+      {@const host = info.host}
+      {@const memUsed = memUsedBytes(host)}
+      {@const memPct = formatPercent(memUsed, host.mem_total_bytes)}
+      {@const swapPct = formatPercent(host.swap_used_bytes, host.swap_total_bytes)}
+      {@const diskPct = formatPercent(host.disk_root_used_bytes, host.disk_root_total_bytes)}
+
+      <!-- Host Identity Banner -->
+      <div class="panel-card px-5 py-3.5 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
+        <div>
+          <span style="color: var(--muted);">Host:</span>
+          <span class="mono-tabular font-medium ml-1">{host.hostname}</span>
+        </div>
+        <div>
+          <span style="color: var(--muted);">OS:</span>
+          <span class="font-medium ml-1">{host.os_pretty}</span>
+        </div>
+        <div>
+          <span style="color: var(--muted);">Kernel:</span>
+          <span class="mono-tabular font-medium ml-1">{host.kernel}</span>
+        </div>
+        <div>
+          <span style="color: var(--muted);">Arch:</span>
+          <span class="mono-tabular font-medium ml-1">{host.arch}</span>
+        </div>
+      </div>
+
+      <!-- CPU / RAM / Swap / Disk Metric Cards -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div class="panel-card p-5 space-y-2">
+          <div class="text-xs font-medium" style="color: var(--muted);">Host CPU</div>
+          <div class="text-2xl font-semibold tabular-nums">
+            {host.cpu_count} {host.cpu_count === 1 ? 'vCPU' : 'vCPUs'}
+          </div>
+          <div class="text-xs mono-tabular" style="color: var(--muted);">
+            Architecture: {host.arch}
+          </div>
+        </div>
+
+        <div class="panel-card p-5 space-y-2.5">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-medium" style="color: var(--muted);">Memory (RAM)</span>
+            <span class="tabular-nums font-semibold">{memPct}%</span>
+          </div>
+          <div class="text-xl font-semibold tabular-nums">
+            {formatBytes(memUsed)}
+            <span class="text-xs font-normal" style="color: var(--muted);">
+              / {formatBytes(host.mem_total_bytes)}
+            </span>
+          </div>
+          <div class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--surface-elevated);">
+            <div
+              class="h-full rounded-full transition-all"
+              style={`width: ${memPct}%; background-color: ${memPct >= 90 ? 'var(--err)' : memPct >= 75 ? 'var(--warn)' : 'var(--accent)'};`}
+            ></div>
+          </div>
+          <div class="text-xs tabular-nums" style="color: var(--muted);">
+            {formatBytes(host.mem_available_bytes)} available
+          </div>
+        </div>
+
+        <div class="panel-card p-5 space-y-2.5">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-medium" style="color: var(--muted);">Swap</span>
+            <span class="tabular-nums font-semibold">
+              {host.swap_total_bytes > 0 ? `${swapPct}%` : '—'}
+            </span>
+          </div>
+          {#if host.swap_total_bytes > 0}
+            <div class="text-xl font-semibold tabular-nums">
+              {formatBytes(host.swap_used_bytes)}
+              <span class="text-xs font-normal" style="color: var(--muted);">
+                / {formatBytes(host.swap_total_bytes)}
+              </span>
+            </div>
+            <div class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--surface-elevated);">
+              <div
+                class="h-full rounded-full transition-all"
+                style={`width: ${swapPct}%; background-color: ${swapPct >= 80 ? 'var(--warn)' : 'var(--accent)'};`}
+              ></div>
+            </div>
+          {:else}
+            <div class="text-xl font-semibold tabular-nums">0 B</div>
+            <div class="text-xs" style="color: var(--muted);">No swap configured</div>
+          {/if}
+        </div>
+
+        <div class="panel-card p-5 space-y-2.5">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-medium" style="color: var(--muted);">Root Disk (/)</span>
+            <span class="tabular-nums font-semibold">{diskPct}%</span>
+          </div>
+          <div class="text-xl font-semibold tabular-nums">
+            {formatBytes(host.disk_root_used_bytes)}
+            <span class="text-xs font-normal" style="color: var(--muted);">
+              / {formatBytes(host.disk_root_total_bytes)}
+            </span>
+          </div>
+          <div class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--surface-elevated);">
+            <div
+              class="h-full rounded-full transition-all"
+              style={`width: ${diskPct}%; background-color: ${diskPct >= 90 ? 'var(--err)' : diskPct >= 80 ? 'var(--warn)' : 'var(--accent)'};`}
+            ></div>
+          </div>
+          <div class="text-xs tabular-nums" style="color: var(--muted);">
+            {formatBytes(Math.max(0, host.disk_root_total_bytes - host.disk_root_used_bytes))} free
+          </div>
+        </div>
+      </div>
+    {/if}
+  {/if}
+</section>
