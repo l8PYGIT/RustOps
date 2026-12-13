@@ -23,6 +23,7 @@ use crate::ops::OperationRegistry;
 use crate::optimize;
 use crate::policy_engine::PolicyEngine;
 use crate::runtime;
+use crate::supervisor;
 use crate::update;
 
 pub struct AgentServer {
@@ -229,7 +230,8 @@ async fn process_request(
         | AgentOperation::SelfUpdate { .. }
         | AgentOperation::IssueCertbotCert { .. }
         | AgentOperation::MigrateLegacyNginxFile { .. }
-        | AgentOperation::OptimizeSystem(_) => policy_build_timeout.max(policy_default_timeout),
+        | AgentOperation::OptimizeSystem(_)
+        | AgentOperation::SupervisorAction { .. } => policy_build_timeout.max(policy_default_timeout),
         _ => policy_default_timeout,
     };
     let timeout_secs = req
@@ -561,6 +563,98 @@ async fn dispatch_operation(
                 restarted,
                 message,
             })
+        }
+        AgentOperation::SupervisorSnapshot { socket_path } => {
+            let snap = supervisor::fetch_snapshot(socket_path.as_deref()).await;
+            Ok(AgentResponse::SupervisorSnapshot(snap))
+        }
+        AgentOperation::SupervisorAction {
+            socket_path,
+            action,
+            target,
+            signal,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let res = supervisor::execute_action(
+                &engine,
+                socket_path.as_deref(),
+                action,
+                target.as_deref(),
+                signal.as_deref(),
+            )
+            .await?;
+            Ok(AgentResponse::SupervisorActionResult(res))
+        }
+        AgentOperation::SupervisorTailLog {
+            socket_path,
+            target,
+            stream,
+            offset,
+            length,
+        } => {
+            let chunk =
+                supervisor::tail_log(socket_path.as_deref(), &target, stream, offset, length)
+                    .await?;
+            Ok(AgentResponse::SupervisorLogChunk(chunk))
+        }
+        AgentOperation::SupervisorListConfigs => {
+            let (conf_dir, available, files) = tokio::task::spawn_blocking(supervisor::list_configs)
+                .await
+                .map_err(|err| RpcError {
+                    code: RpcErrorCode::RuntimeError,
+                    message: format!("supervisor config list task failed: {err}"),
+                })?;
+            Ok(AgentResponse::SupervisorConfigList {
+                conf_dir,
+                available,
+                files,
+            })
+        }
+        AgentOperation::SupervisorReadConfig { filename } => {
+            let file = tokio::task::spawn_blocking(move || supervisor::read_config(&filename))
+                .await
+                .map_err(|err| RpcError {
+                    code: RpcErrorCode::RuntimeError,
+                    message: format!("supervisor config read task failed: {err}"),
+                })??;
+            Ok(AgentResponse::SupervisorConfigRead(file))
+        }
+        AgentOperation::SupervisorWriteConfig { filename, content } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (filename, path, backup_path) = tokio::task::spawn_blocking(move || {
+                supervisor::write_config(&engine, &filename, &content)
+            })
+            .await
+            .map_err(|err| RpcError {
+                code: RpcErrorCode::RuntimeError,
+                message: format!("supervisor config write task failed: {err}"),
+            })??;
+            Ok(AgentResponse::SupervisorConfigWritten {
+                filename,
+                path,
+                backup_path,
+            })
+        }
+        AgentOperation::SupervisorDeleteConfig { filename } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (filename, path) = tokio::task::spawn_blocking(move || {
+                supervisor::delete_config(&engine, &filename)
+            })
+            .await
+            .map_err(|err| RpcError {
+                code: RpcErrorCode::RuntimeError,
+                message: format!("supervisor config delete task failed: {err}"),
+            })??;
+            Ok(AgentResponse::SupervisorConfigDeleted { filename, path })
         }
     }
 }

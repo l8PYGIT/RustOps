@@ -6,6 +6,10 @@ use thiserror::Error;
 use crate::discovery::{DiscoverySnapshot, ProjectDirSummary};
 use crate::domain::{Runtime, ServiceStatus};
 use crate::manifest::HealthcheckKind;
+use crate::supervisor::{
+    SupervisorActionKind, SupervisorActionResult, SupervisorConfigFile,
+    SupervisorConfigFileSummary, SupervisorLogChunk, SupervisorLogStream, SupervisorSnapshot,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcRequestEnvelope {
@@ -165,6 +169,38 @@ pub enum AgentOperation {
     OptimizeSystem(SystemOptimizeRequest),
     SelfUpdate {
         target_tag: String,
+    },
+    SupervisorSnapshot {
+        #[serde(default)]
+        socket_path: Option<String>,
+    },
+    SupervisorAction {
+        #[serde(default)]
+        socket_path: Option<String>,
+        action: SupervisorActionKind,
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        signal: Option<String>,
+    },
+    SupervisorTailLog {
+        #[serde(default)]
+        socket_path: Option<String>,
+        target: String,
+        stream: SupervisorLogStream,
+        offset: i64,
+        length: usize,
+    },
+    SupervisorListConfigs,
+    SupervisorReadConfig {
+        filename: String,
+    },
+    SupervisorWriteConfig {
+        filename: String,
+        content: String,
+    },
+    SupervisorDeleteConfig {
+        filename: String,
     },
 }
 
@@ -414,6 +450,24 @@ pub enum AgentResponse {
         target_tag: String,
         restarted: bool,
         message: String,
+    },
+    SupervisorSnapshot(SupervisorSnapshot),
+    SupervisorActionResult(SupervisorActionResult),
+    SupervisorLogChunk(SupervisorLogChunk),
+    SupervisorConfigList {
+        conf_dir: String,
+        available: bool,
+        files: Vec<SupervisorConfigFileSummary>,
+    },
+    SupervisorConfigRead(SupervisorConfigFile),
+    SupervisorConfigWritten {
+        filename: String,
+        path: String,
+        backup_path: Option<String>,
+    },
+    SupervisorConfigDeleted {
+        filename: String,
+        path: String,
     },
 }
 

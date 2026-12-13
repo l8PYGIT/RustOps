@@ -1885,6 +1885,7 @@ dependencies = [
 name = "rustops-agent"
 version = "1.6.1"
 dependencies = [
+ "base64 0.22.1",
  "bollard",
  "clap",
  "futures-util",

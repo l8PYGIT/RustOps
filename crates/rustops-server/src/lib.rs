@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod events;
 pub mod jobs;
 pub mod redact;
+pub mod supervisor_rpc;
 pub mod ui;
 
 use std::fs;

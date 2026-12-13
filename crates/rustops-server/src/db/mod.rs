@@ -7,6 +7,7 @@ pub mod hosts;
 pub mod jobs;
 pub mod paas;
 pub mod services;
+pub mod supervisor;
 pub mod users;
 
 use std::path::Path;
@@ -37,6 +38,10 @@ pub use paas::{
 };
 pub use services::{
     NewProject, ProjectRecord, ProjectRepo, ServiceRecord, ServiceRepo, UpdateProject,
+};
+pub use supervisor::{
+    NewSupervisorInstance, SupervisorInstanceMetadata, SupervisorInstanceRepo,
+    UpdateSupervisorInstance,
 };
 pub use users::{NewSession, SessionRecord, UserRecord, UserRepo};
 

@@ -7,6 +7,7 @@ pub mod optimize;
 pub mod policy_engine;
 pub mod runtime;
 pub mod server;
+pub mod supervisor;
 pub mod update;
 
 pub use ops::OperationRegistry;

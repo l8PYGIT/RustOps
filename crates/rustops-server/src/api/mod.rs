@@ -8,6 +8,7 @@ pub mod events;
 pub mod jobs;
 pub mod paas;
 pub mod services;
+pub mod supervisor;
 pub mod system;
 
 use std::convert::Infallible;
@@ -258,6 +259,39 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/nginx/migrate", post(paas::migrate_legacy_nginx))
         .route("/api/v1/ssl/status", get(paas::ssl_status))
         .route("/api/v1/webhooks/git/{project}", post(paas::git_webhook))
+        .route("/api/v1/supervisor/overview", get(supervisor::get_overview))
+        .route(
+            "/api/v1/supervisor/instances",
+            get(supervisor::list_instances).post(supervisor::create_instance),
+        )
+        .route(
+            "/api/v1/supervisor/instances/test-draft",
+            post(supervisor::test_draft_instance),
+        )
+        .route(
+            "/api/v1/supervisor/instances/{id}",
+            axum::routing::patch(supervisor::update_instance).delete(supervisor::delete_instance),
+        )
+        .route(
+            "/api/v1/supervisor/instances/{id}/test",
+            post(supervisor::test_instance),
+        )
+        .route(
+            "/api/v1/supervisor/instances/{id}/action",
+            post(supervisor::instance_action),
+        )
+        .route("/api/v1/supervisor/bulk-action", post(supervisor::bulk_action))
+        .route(
+            "/api/v1/supervisor/instances/{id}/processes/{name}/logs",
+            get(supervisor::get_process_logs),
+        )
+        .route("/api/v1/supervisor/configs", get(supervisor::list_configs))
+        .route(
+            "/api/v1/supervisor/configs/{filename}",
+            get(supervisor::read_config)
+                .put(supervisor::write_config)
+                .delete(supervisor::delete_config),
+        )
         .route("/api/v1/jobs", get(jobs::list_jobs))
         .route("/api/v1/jobs/{id}", get(jobs::get_job))
         .route("/api/v1/jobs/{id}/cancel", post(jobs::cancel_job))

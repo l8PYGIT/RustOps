@@ -320,7 +320,8 @@ export type SseEventType =
   | 'audit.created'
   | 'discovery.updated'
   | 'service.updated'
-  | 'deployment.updated';
+  | 'deployment.updated'
+  | 'supervisor.updated';
 export type SseSubscribe = (eventType: SseEventType, listener: (data: string) => void) => () => void;
 
 export function isAbortError(err: unknown): boolean {
@@ -1055,6 +1056,328 @@ export async function getSslStatus(
   return apiFetch<{ certbot_available: boolean; detail: string }>('/api/v1/ssl/status', {
     signal,
   });
+}
+
+// ============================================================================
+// Supervisor (Multivisor-style fleet manager, logs & local conf.d)
+// ============================================================================
+
+export type SupervisorActionKind =
+  | 'start'
+  | 'stop'
+  | 'restart'
+  | 'start_group'
+  | 'stop_group'
+  | 'restart_group'
+  | 'start_all'
+  | 'stop_all'
+  | 'restart_all'
+  | 'clear_log'
+  | 'clear_all_logs'
+  | 'signal'
+  | 'reread'
+  | 'update'
+  | 'restart_daemon';
+
+export type SupervisorLogStream = 'stdout' | 'stderr';
+
+export interface SupervisorProcessInfo {
+  name: string;
+  group: string;
+  full_name: string;
+  state: number;
+  statename: string;
+  pid: number;
+  start: number;
+  stop: number;
+  now: number;
+  uptime_secs: number | null;
+  exitstatus: number;
+  spawnerr: string;
+  description: string;
+  stdout_logfile: string;
+  stderr_logfile: string;
+  memory_bytes: number | null;
+  threads: number | null;
+}
+
+export interface SupervisorDaemonInfo {
+  available: boolean;
+  endpoint: string;
+  supervisor_version: string | null;
+  api_version: string | null;
+  identification: string | null;
+  state_code: number | null;
+  state_name: string | null;
+  pid: number | null;
+  error: string | null;
+}
+
+export interface SupervisorSnapshot {
+  daemon: SupervisorDaemonInfo;
+  processes: SupervisorProcessInfo[];
+}
+
+export interface SupervisorInstanceOverview {
+  id: string;
+  name: string;
+  url: string;
+  is_local: boolean;
+  enabled: boolean;
+  tags: string;
+  username: string | null;
+  has_password: boolean;
+  daemon: SupervisorDaemonInfo;
+  processes: SupervisorProcessInfo[];
+}
+
+export interface SupervisorSummary {
+  total_instances: number;
+  online_instances: number;
+  total_processes: number;
+  running: number;
+  stopped: number;
+  failed: number;
+  transitional: number;
+  total_memory_bytes: number;
+}
+
+export interface SupervisorOverviewResponse {
+  instances: SupervisorInstanceOverview[];
+  summary: SupervisorSummary;
+  fetched_at: string;
+}
+
+export interface SupervisorInstanceMetadata {
+  id: string;
+  name: string;
+  url: string;
+  username: string | null;
+  has_password: boolean;
+  tags: string;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateSupervisorInstancePayload {
+  name: string;
+  url: string;
+  username?: string;
+  password?: string;
+  tags?: string;
+  enabled?: boolean;
+}
+
+export interface UpdateSupervisorInstancePayload {
+  name?: string;
+  url?: string;
+  username?: string;
+  clear_username?: boolean;
+  password?: string;
+  clear_password?: boolean;
+  tags?: string;
+  enabled?: boolean;
+}
+
+export interface SupervisorTestResponse {
+  ok: boolean;
+  daemon: SupervisorDaemonInfo;
+  process_count: number;
+}
+
+export interface SupervisorActionResult {
+  ok: boolean;
+  message: string;
+  added: string[];
+  changed: string[];
+  removed: string[];
+}
+
+export interface SupervisorActionResponse {
+  result: SupervisorActionResult;
+  snapshot: SupervisorSnapshot;
+}
+
+export interface SupervisorBulkActionResponse {
+  succeeded: number;
+  failed: number;
+  results: Array<{
+    instance_id: string;
+    target: string;
+    ok: boolean;
+    message: string;
+  }>;
+}
+
+export interface SupervisorLogChunk {
+  stream: SupervisorLogStream;
+  data: string;
+  offset: number;
+  overflow: boolean;
+}
+
+export interface SupervisorConfigFileSummary {
+  filename: string;
+  path: string;
+  size_bytes: number;
+  modified_at: string | null;
+  programs: string[];
+}
+
+export interface SupervisorConfigListResponse {
+  conf_dir: string;
+  available: boolean;
+  files: SupervisorConfigFileSummary[];
+}
+
+export interface SupervisorConfigFile {
+  filename: string;
+  path: string;
+  content: string;
+  programs: string[];
+}
+
+export interface SupervisorConfigWriteResponse {
+  filename: string;
+  path: string;
+  backup_path: string | null;
+  update_result: SupervisorActionResult | null;
+  update_error: string | null;
+}
+
+export async function getSupervisorOverview(
+  signal?: AbortSignal,
+): Promise<SupervisorOverviewResponse> {
+  return apiFetch<SupervisorOverviewResponse>('/api/v1/supervisor/overview', { signal });
+}
+
+export async function createSupervisorInstance(
+  payload: CreateSupervisorInstancePayload,
+): Promise<{ instance: SupervisorInstanceMetadata }> {
+  return apiFetch<{ instance: SupervisorInstanceMetadata }>('/api/v1/supervisor/instances', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateSupervisorInstance(
+  id: string,
+  payload: UpdateSupervisorInstancePayload,
+): Promise<{ instance: SupervisorInstanceMetadata }> {
+  return apiFetch<{ instance: SupervisorInstanceMetadata }>(
+    `/api/v1/supervisor/instances/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function deleteSupervisorInstance(id: string): Promise<{ deleted: boolean }> {
+  return apiFetch<{ deleted: boolean }>(
+    `/api/v1/supervisor/instances/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function testSupervisorInstance(id: string): Promise<SupervisorTestResponse> {
+  return apiFetch<SupervisorTestResponse>(
+    `/api/v1/supervisor/instances/${encodeURIComponent(id)}/test`,
+    { method: 'POST' },
+  );
+}
+
+export async function testSupervisorDraft(payload: {
+  url: string;
+  username?: string;
+  password?: string;
+}): Promise<SupervisorTestResponse> {
+  return apiFetch<SupervisorTestResponse>('/api/v1/supervisor/instances/test-draft', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function supervisorAction(
+  instanceId: string,
+  payload: { action: SupervisorActionKind; target?: string; signal?: string },
+): Promise<SupervisorActionResponse> {
+  return apiFetch<SupervisorActionResponse>(
+    `/api/v1/supervisor/instances/${encodeURIComponent(instanceId)}/action`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function supervisorBulkAction(payload: {
+  action: 'start' | 'stop' | 'restart' | 'clear_log';
+  items: Array<{ instance_id: string; target: string }>;
+}): Promise<SupervisorBulkActionResponse> {
+  return apiFetch<SupervisorBulkActionResponse>('/api/v1/supervisor/bulk-action', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getSupervisorProcessLogs(
+  instanceId: string,
+  processName: string,
+  stream: SupervisorLogStream = 'stdout',
+  offset = 0,
+  length = 32768,
+  signal?: AbortSignal,
+): Promise<SupervisorLogChunk> {
+  const params = new URLSearchParams({
+    stream,
+    offset: String(offset),
+    length: String(length),
+  });
+  return apiFetch<SupervisorLogChunk>(
+    `/api/v1/supervisor/instances/${encodeURIComponent(instanceId)}/processes/${encodeURIComponent(processName)}/logs?${params.toString()}`,
+    { signal },
+  );
+}
+
+export async function listSupervisorConfigs(
+  signal?: AbortSignal,
+): Promise<SupervisorConfigListResponse> {
+  return apiFetch<SupervisorConfigListResponse>('/api/v1/supervisor/configs', { signal });
+}
+
+export async function readSupervisorConfig(
+  filename: string,
+  signal?: AbortSignal,
+): Promise<{ config: SupervisorConfigFile }> {
+  return apiFetch<{ config: SupervisorConfigFile }>(
+    `/api/v1/supervisor/configs/${encodeURIComponent(filename)}`,
+    { signal },
+  );
+}
+
+export async function writeSupervisorConfig(
+  filename: string,
+  content: string,
+  applyUpdate = false,
+): Promise<SupervisorConfigWriteResponse> {
+  return apiFetch<SupervisorConfigWriteResponse>(
+    `/api/v1/supervisor/configs/${encodeURIComponent(filename)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ content, apply_update: applyUpdate }),
+    },
+  );
+}
+
+export async function deleteSupervisorConfig(
+  filename: string,
+): Promise<{ deleted: boolean; filename: string; path: string }> {
+  return apiFetch<{ deleted: boolean; filename: string; path: string }>(
+    `/api/v1/supervisor/configs/${encodeURIComponent(filename)}`,
+    { method: 'DELETE' },
+  );
 }
 
 export async function listAudit(

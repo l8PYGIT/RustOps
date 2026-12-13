@@ -61,9 +61,9 @@ test('v1.2 end-to-end UI smoke: auth gate, all 10 views, reusable GitHub credent
   await expect(page.getByRole('heading', { name: 'System Overview' })).toBeVisible();
   allowInitialAuthMe401 = false;
 
-  // 3. Verify all 10 v1.2 sidebar views exist with zero dead routes.
+  // 3. Verify all 11 sidebar views exist with zero dead routes.
   const navLinks = page.locator('nav[aria-label="Primary"] a');
-  await expect(navLinks).toHaveCount(10);
+  await expect(navLinks).toHaveCount(11);
   await expect(navLinks).toHaveText([
     /Overview/,
     /Projects/,
@@ -71,6 +71,7 @@ test('v1.2 end-to-end UI smoke: auth gate, all 10 views, reusable GitHub credent
     /Domains/,
     /Credentials/,
     /Services/,
+    /Supervisor/,
     /Discovery/,
     /Backups/,
     /Jobs/,
@@ -170,6 +171,9 @@ test('v1.2 end-to-end UI smoke: auth gate, all 10 views, reusable GitHub credent
 
   await page.getByRole('link', { name: 'Services' }).click();
   await expect(page.getByRole('heading', { name: 'Services', exact: true })).toBeVisible();
+
+  await page.getByRole('link', { name: 'Supervisor' }).click();
+  await expect(page.getByRole('heading', { name: 'Supervisor', exact: true })).toBeVisible();
 
   await page.getByRole('link', { name: 'Deployments' }).click();
   await expect(page.getByRole('heading', { name: 'Deployments', exact: true })).toBeVisible();

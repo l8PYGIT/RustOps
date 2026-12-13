@@ -7,14 +7,13 @@ use bollard::container::{
 use futures_util::StreamExt;
 use rustops_protocol::{
     LogEntry, RpcError, RpcErrorCode, Runtime, ServiceActionKind, ServiceLogsPage, ServiceMetrics,
-    ServiceStatus,
+    ServiceStatus, SupervisorActionKind, SupervisorLogStream,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::process::Command;
 use zbus::{Connection, proxy};
 
 use crate::policy_engine::PolicyEngine;
+use crate::supervisor;
 
 pub const MAX_LOG_LINES: usize = 500;
 
@@ -141,23 +140,19 @@ pub async fn execute_service_action(
             Ok((status, format!("compose {} succeeded", action.as_str())))
         }
         Runtime::Supervisor => {
-            let method = match action {
-                ServiceActionKind::Start => "supervisor.startProcess",
-                ServiceActionKind::Stop => "supervisor.stopProcess",
-                ServiceActionKind::Restart => {
-                    let _ = supervisor_rpc_call("supervisor.stopProcess", target).await;
-                    "supervisor.startProcess"
-                }
+            let sup_action = match action {
+                ServiceActionKind::Start => SupervisorActionKind::Start,
+                ServiceActionKind::Stop => SupervisorActionKind::Stop,
+                ServiceActionKind::Restart => SupervisorActionKind::Restart,
             };
-            supervisor_rpc_call(method, target).await?;
-            let status = match action {
-                ServiceActionKind::Stop => ServiceStatus::Stopped,
-                ServiceActionKind::Start | ServiceActionKind::Restart => ServiceStatus::Running,
-            };
-            Ok((
-                status,
-                format!("supervisor {} succeeded for {target}", action.as_str()),
-            ))
+            let res = supervisor::execute_action(policy, None, sup_action, Some(target), None).await?;
+            let status = query_service_status(policy, runtime, target)
+                .await
+                .unwrap_or(match action {
+                    ServiceActionKind::Stop => ServiceStatus::Stopped,
+                    ServiceActionKind::Start | ServiceActionKind::Restart => ServiceStatus::Running,
+                });
+            Ok((status, res.message))
         }
         Runtime::Python | Runtime::Native => Err(RpcError {
             code: RpcErrorCode::UnsupportedRuntime,
@@ -225,6 +220,10 @@ pub async fn query_service_status(
                 &policy.config().adopt_boundaries.allow_compose_roots,
             )?;
             Ok(ServiceStatus::Unknown)
+        }
+        Runtime::Supervisor => {
+            let info = supervisor::get_process_info(None, target).await?;
+            Ok(info.to_service_status())
         }
         _ => Ok(ServiceStatus::Unknown),
     }
@@ -354,6 +353,41 @@ pub async fn fetch_service_logs(
                 truncated,
             })
         }
+        Runtime::Supervisor => {
+            let mut entries = Vec::new();
+            let (out_res, err_res) = tokio::join!(
+                supervisor::tail_log(None, target, SupervisorLogStream::Stdout, 0, 32_768),
+                supervisor::tail_log(None, target, SupervisorLogStream::Stderr, 0, 16_384),
+            );
+            if let Ok(chunk) = out_res {
+                for line in chunk.data.lines() {
+                    entries.push(LogEntry {
+                        timestamp: None,
+                        stream: "stdout".to_owned(),
+                        line: line.to_owned(),
+                    });
+                }
+            }
+            if let Ok(chunk) = err_res {
+                for line in chunk.data.lines() {
+                    entries.push(LogEntry {
+                        timestamp: None,
+                        stream: "stderr".to_owned(),
+                        line: line.to_owned(),
+                    });
+                }
+            }
+            let truncated = entries.len() > clamped;
+            if entries.len() > clamped {
+                let keep_from = entries.len() - clamped;
+                entries = entries.split_off(keep_from);
+            }
+            Ok(ServiceLogsPage {
+                entries,
+                next_cursor: None,
+                truncated,
+            })
+        }
         _ => Ok(ServiceLogsPage::default()),
     }
 }
@@ -417,51 +451,20 @@ pub async fn fetch_service_metrics(
                 Ok(ServiceMetrics::default())
             }
         }
+        Runtime::Supervisor => {
+            if let Ok(info) = supervisor::get_process_info(None, target).await {
+                Ok(ServiceMetrics {
+                    cpu_percent: None,
+                    memory_bytes: info.memory_bytes,
+                    pids: info.threads.map(u64::from),
+                    uptime_secs: info.uptime_secs,
+                })
+            } else {
+                Ok(ServiceMetrics::default())
+            }
+        }
         _ => Ok(ServiceMetrics::default()),
     }
-}
-
-async fn supervisor_rpc_call(method: &str, program: &str) -> Result<(), RpcError> {
-    let sock = ["/run/supervisor.sock", "/var/run/supervisor.sock"]
-        .into_iter()
-        .map(Path::new)
-        .find(|p| p.exists())
-        .ok_or_else(|| RpcError {
-            code: RpcErrorCode::NotFound,
-            message: "supervisor socket not found".to_owned(),
-        })?;
-
-    let escaped = program
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    let body = format!(
-        r#"<?xml version="1.0"?><methodCall><methodName>{method}</methodName><params><param><value><string>{escaped}</string></value></param></params></methodCall>"#
-    );
-    let req = format!(
-        "POST /RPC2 HTTP/1.0\r\nHost: localhost\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    let mut stream = UnixStream::connect(sock).await.map_err(runtime_err)?;
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(runtime_err)?;
-    let mut resp = Vec::new();
-    stream
-        .take(64 * 1024)
-        .read_to_end(&mut resp)
-        .await
-        .map_err(runtime_err)?;
-    let resp_str = String::from_utf8_lossy(&resp);
-    if resp_str.contains("<fault>") {
-        return Err(RpcError {
-            code: RpcErrorCode::RuntimeError,
-            message: format!("supervisor {method} returned XML-RPC fault"),
-        });
-    }
-    Ok(())
 }
 
 fn runtime_err(err: impl std::fmt::Display) -> RpcError {

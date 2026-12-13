@@ -27,6 +27,7 @@
   import Overview from './routes/Overview.svelte';
   import Projects from './routes/Projects.svelte';
   import Services from './routes/Services.svelte';
+  import Supervisor from './routes/Supervisor.svelte';
 
   type Route =
     | 'overview'
@@ -34,6 +35,7 @@
     | 'credentials'
     | 'discovery'
     | 'services'
+    | 'supervisor'
     | 'deployments'
     | 'backups'
     | 'domains'
@@ -59,6 +61,7 @@
     credentials: '/credentials',
     discovery: '/discovery',
     services: '/services',
+    supervisor: '/supervisor',
     deployments: '/deployments',
     backups: '/backups',
     domains: '/domains',
@@ -72,6 +75,7 @@
     credentials: 'Credentials',
     discovery: 'Discovery',
     services: 'Services',
+    supervisor: 'Supervisor',
     deployments: 'Deployments',
     backups: 'Backups',
     domains: 'Domains',
@@ -125,6 +129,12 @@
           icon: 'M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2',
         },
         {
+          route: 'supervisor',
+          label: 'Supervisor',
+          href: '/supervisor',
+          icon: 'M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h-2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9V9z',
+        },
+        {
           route: 'discovery',
           label: 'Discovery',
           href: '/discovery',
@@ -162,6 +172,7 @@
     if (pathname.startsWith('/credentials')) return 'credentials';
     if (pathname.startsWith('/discovery')) return 'discovery';
     if (pathname.startsWith('/services')) return 'services';
+    if (pathname.startsWith('/supervisor')) return 'supervisor';
     if (pathname.startsWith('/deployments')) return 'deployments';
     if (pathname.startsWith('/backups')) return 'backups';
     if (pathname.startsWith('/domains')) return 'domains';
@@ -204,6 +215,7 @@
     'discovery.updated': new Set(),
     'service.updated': new Set(),
     'deployment.updated': new Set(),
+    'supervisor.updated': new Set(),
   };
 
   let sharedEventSource: EventSource | null = null;
@@ -244,6 +256,7 @@
       'discovery.updated',
       'service.updated',
       'deployment.updated',
+      'supervisor.updated',
     ];
     for (const eventType of eventTypes) {
       es.addEventListener(eventType, (event) => {
@@ -637,6 +650,8 @@
         <Discovery {subscribeSse} />
       {:else if activeRoute === 'services'}
         <Services {subscribeSse} />
+      {:else if activeRoute === 'supervisor'}
+        <Supervisor {subscribeSse} />
       {:else if activeRoute === 'deployments'}
         <Deployments {subscribeSse} />
       {:else if activeRoute === 'backups'}

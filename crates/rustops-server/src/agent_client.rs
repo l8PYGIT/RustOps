@@ -1,14 +1,20 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use rustops_protocol::supervisor::{
+    extract_conf_programs, validate_supervisor_config_filename, validate_supervisor_signal,
+};
 use rustops_protocol::{
     AgentOperation, AgentResponse, DiscoverySnapshot, FramingError, HostInfoSnapshot, LogEntry,
     MAX_FRAME_BYTES, OperationState, OperationStatusView, PROTOCOL_VERSION, PolicySummaryView,
     ProjectDirSummary, RpcError, RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope, Runtime,
-    ServiceActionKind, ServiceLogsPage, ServiceMetrics, ServiceStatus, read_frame, write_frame,
+    ServiceActionKind, ServiceLogsPage, ServiceMetrics, ServiceStatus, SupervisorActionKind,
+    SupervisorActionResult, SupervisorConfigFile, SupervisorConfigFileSummary,
+    SupervisorDaemonInfo, SupervisorLogChunk, SupervisorLogStream, SupervisorProcessInfo,
+    SupervisorSnapshot, read_frame, write_frame,
 };
 use tokio::net::UnixStream;
 
@@ -147,6 +153,8 @@ struct FakeAgentState {
     service_logs: HashMap<(Runtime, String), Vec<LogEntry>>,
     healthcheck_healthy: bool,
     activated_releases: Vec<String>,
+    supervisor_processes: Vec<SupervisorProcessInfo>,
+    supervisor_configs: BTreeMap<String, String>,
     scripted: VecDeque<Result<AgentResponse, RpcError>>,
     calls: Vec<RpcRequestEnvelope>,
 }
@@ -191,6 +199,8 @@ impl FakeAgentClient {
                 service_logs: HashMap::new(),
                 healthcheck_healthy: true,
                 activated_releases: Vec::new(),
+                supervisor_processes: default_fake_supervisor_processes(),
+                supervisor_configs: default_fake_supervisor_configs(),
                 scripted: VecDeque::new(),
                 calls: Vec::new(),
             })),
@@ -553,6 +563,343 @@ impl AgentClient for FakeAgentClient {
                 restarted: false,
                 message: format!("fake self-update to {target_tag} ok"),
             }),
+            AgentOperation::SupervisorSnapshot { socket_path } => {
+                Ok(AgentResponse::SupervisorSnapshot(SupervisorSnapshot {
+                    daemon: SupervisorDaemonInfo {
+                        available: true,
+                        endpoint: socket_path
+                            .unwrap_or_else(|| "unix:///run/supervisor.sock".to_owned()),
+                        supervisor_version: Some("4.2.5".to_owned()),
+                        api_version: Some("3.0".to_owned()),
+                        identification: Some("supervisor".to_owned()),
+                        state_code: Some(1),
+                        state_name: Some("RUNNING".to_owned()),
+                        pid: Some(410),
+                        error: None,
+                    },
+                    processes: guard.supervisor_processes.clone(),
+                }))
+            }
+            AgentOperation::SupervisorAction {
+                action,
+                target,
+                signal,
+                ..
+            } => {
+                let target_str = target.as_deref().unwrap_or("");
+                match action {
+                    SupervisorActionKind::Start | SupervisorActionKind::Restart => {
+                        for p in &mut guard.supervisor_processes {
+                            if p.full_name == target_str || p.name == target_str {
+                                p.state = 20;
+                                p.statename = "RUNNING".to_owned();
+                                p.pid = if p.pid == 0 { 4201 } else { p.pid };
+                                p.uptime_secs = Some(10);
+                                p.spawnerr.clear();
+                                p.description = format!("pid {}, uptime 0:00:10", p.pid);
+                            }
+                        }
+                        Ok(AgentResponse::SupervisorActionResult(
+                            SupervisorActionResult {
+                                ok: true,
+                                message: format!(
+                                    "{} {target_str} succeeded",
+                                    action.as_str()
+                                ),
+                                ..Default::default()
+                            },
+                        ))
+                    }
+                    SupervisorActionKind::Stop => {
+                        for p in &mut guard.supervisor_processes {
+                            if p.full_name == target_str || p.name == target_str {
+                                p.state = 0;
+                                p.statename = "STOPPED".to_owned();
+                                p.pid = 0;
+                                p.uptime_secs = None;
+                                p.description = "Stopped by user".to_owned();
+                            }
+                        }
+                        Ok(AgentResponse::SupervisorActionResult(
+                            SupervisorActionResult {
+                                ok: true,
+                                message: format!("Stopped {target_str}"),
+                                ..Default::default()
+                            },
+                        ))
+                    }
+                    SupervisorActionKind::StartGroup | SupervisorActionKind::RestartGroup => {
+                        for p in &mut guard.supervisor_processes {
+                            if p.group == target_str {
+                                p.state = 20;
+                                p.statename = "RUNNING".to_owned();
+                                p.pid = 4210;
+                                p.uptime_secs = Some(5);
+                            }
+                        }
+                        Ok(AgentResponse::SupervisorActionResult(
+                            SupervisorActionResult {
+                                ok: true,
+                                message: format!("{} group {target_str}", action.as_str()),
+                                ..Default::default()
+                            },
+                        ))
+                    }
+                    SupervisorActionKind::StopGroup => {
+                        for p in &mut guard.supervisor_processes {
+                            if p.group == target_str {
+                                p.state = 0;
+                                p.statename = "STOPPED".to_owned();
+                                p.pid = 0;
+                                p.uptime_secs = None;
+                            }
+                        }
+                        Ok(AgentResponse::SupervisorActionResult(
+                            SupervisorActionResult {
+                                ok: true,
+                                message: format!("Stopped group {target_str}"),
+                                ..Default::default()
+                            },
+                        ))
+                    }
+                    SupervisorActionKind::StartAll | SupervisorActionKind::RestartAll => {
+                        for p in &mut guard.supervisor_processes {
+                            p.state = 20;
+                            p.statename = "RUNNING".to_owned();
+                            p.pid = 4220;
+                            p.uptime_secs = Some(5);
+                        }
+                        Ok(AgentResponse::SupervisorActionResult(
+                            SupervisorActionResult {
+                                ok: true,
+                                message: format!("{} succeeded", action.as_str()),
+                                ..Default::default()
+                            },
+                        ))
+                    }
+                    SupervisorActionKind::StopAll => {
+                        for p in &mut guard.supervisor_processes {
+                            p.state = 0;
+                            p.statename = "STOPPED".to_owned();
+                            p.pid = 0;
+                            p.uptime_secs = None;
+                        }
+                        Ok(AgentResponse::SupervisorActionResult(
+                            SupervisorActionResult {
+                                ok: true,
+                                message: "Stopped all processes".to_owned(),
+                                ..Default::default()
+                            },
+                        ))
+                    }
+                    SupervisorActionKind::ClearLog | SupervisorActionKind::ClearAllLogs => {
+                        Ok(AgentResponse::SupervisorActionResult(
+                            SupervisorActionResult {
+                                ok: true,
+                                message: "Cleared supervisor logs".to_owned(),
+                                ..Default::default()
+                            },
+                        ))
+                    }
+                    SupervisorActionKind::Signal => {
+                        let sig = validate_supervisor_signal(signal.as_deref().unwrap_or(""))
+                            .map_err(|msg| RpcError {
+                                code: RpcErrorCode::InvalidRequest,
+                                message: msg,
+                            })?;
+                        Ok(AgentResponse::SupervisorActionResult(
+                            SupervisorActionResult {
+                                ok: true,
+                                message: format!("Sent SIG{sig} to {target_str}"),
+                                ..Default::default()
+                            },
+                        ))
+                    }
+                    SupervisorActionKind::Reread => Ok(AgentResponse::SupervisorActionResult(
+                        SupervisorActionResult {
+                            ok: true,
+                            message: "Reread complete: 1 changed".to_owned(),
+                            added: vec![],
+                            changed: vec!["workers".to_owned()],
+                            removed: vec![],
+                        },
+                    )),
+                    SupervisorActionKind::Update => Ok(AgentResponse::SupervisorActionResult(
+                        SupervisorActionResult {
+                            ok: true,
+                            message: "Updated groups: 1 changed".to_owned(),
+                            added: vec![],
+                            changed: vec!["workers".to_owned()],
+                            removed: vec![],
+                        },
+                    )),
+                    SupervisorActionKind::RestartDaemon => {
+                        Ok(AgentResponse::SupervisorActionResult(
+                            SupervisorActionResult {
+                                ok: true,
+                                message: "Requested supervisord daemon restart".to_owned(),
+                                ..Default::default()
+                            },
+                        ))
+                    }
+                }
+            }
+            AgentOperation::SupervisorTailLog {
+                target,
+                stream,
+                offset,
+                ..
+            } => {
+                let sample = match stream {
+                    SupervisorLogStream::Stdout => format!(
+                        "[stdout] {target} ready\n[stdout] BOT_TOKEN=123456:fake-secret-value loaded\n"
+                    ),
+                    SupervisorLogStream::Stderr => {
+                        format!("[stderr] {target} warning: minor retry\n")
+                    }
+                };
+                let next_offset = sample.len() as i64;
+                let data = if offset >= next_offset {
+                    String::new()
+                } else {
+                    sample[offset.max(0) as usize..].to_owned()
+                };
+                Ok(AgentResponse::SupervisorLogChunk(SupervisorLogChunk {
+                    stream,
+                    data,
+                    offset: next_offset,
+                    overflow: false,
+                }))
+            }
+            AgentOperation::SupervisorListConfigs => {
+                let files = guard
+                    .supervisor_configs
+                    .iter()
+                    .map(|(name, content)| SupervisorConfigFileSummary {
+                        filename: name.clone(),
+                        path: format!("/etc/supervisor/conf.d/{name}"),
+                        size_bytes: content.len() as u64,
+                        modified_at: None,
+                        programs: extract_conf_programs(content),
+                    })
+                    .collect();
+                Ok(AgentResponse::SupervisorConfigList {
+                    conf_dir: "/etc/supervisor/conf.d".to_owned(),
+                    available: true,
+                    files,
+                })
+            }
+            AgentOperation::SupervisorReadConfig { filename } => {
+                let clean = validate_supervisor_config_filename(&filename).map_err(|msg| {
+                    RpcError {
+                        code: RpcErrorCode::InvalidRequest,
+                        message: msg,
+                    }
+                })?;
+                let content = guard
+                    .supervisor_configs
+                    .get(clean)
+                    .cloned()
+                    .ok_or_else(|| RpcError {
+                        code: RpcErrorCode::NotFound,
+                        message: format!("supervisor config '{clean}' not found"),
+                    })?;
+                Ok(AgentResponse::SupervisorConfigRead(SupervisorConfigFile {
+                    filename: clean.to_owned(),
+                    path: format!("/etc/supervisor/conf.d/{clean}"),
+                    programs: extract_conf_programs(&content),
+                    content,
+                }))
+            }
+            AgentOperation::SupervisorWriteConfig { filename, content } => {
+                let clean = validate_supervisor_config_filename(&filename).map_err(|msg| {
+                    RpcError {
+                        code: RpcErrorCode::InvalidRequest,
+                        message: msg,
+                    }
+                })?;
+                let existed = guard
+                    .supervisor_configs
+                    .insert(clean.to_owned(), content)
+                    .is_some();
+                Ok(AgentResponse::SupervisorConfigWritten {
+                    filename: clean.to_owned(),
+                    path: format!("/etc/supervisor/conf.d/{clean}"),
+                    backup_path: existed
+                        .then(|| format!("/etc/supervisor/conf.d/.rustops-backups/{clean}.bak")),
+                })
+            }
+            AgentOperation::SupervisorDeleteConfig { filename } => {
+                let clean = validate_supervisor_config_filename(&filename).map_err(|msg| {
+                    RpcError {
+                        code: RpcErrorCode::InvalidRequest,
+                        message: msg,
+                    }
+                })?;
+                if guard.supervisor_configs.remove(clean).is_none() {
+                    return Err(RpcError {
+                        code: RpcErrorCode::NotFound,
+                        message: format!("supervisor config '{clean}' not found"),
+                    });
+                }
+                Ok(AgentResponse::SupervisorConfigDeleted {
+                    filename: clean.to_owned(),
+                    path: format!("/etc/supervisor/conf.d/{clean}"),
+                })
+            }
         }
     }
+}
+
+fn default_fake_supervisor_processes() -> Vec<SupervisorProcessInfo> {
+    vec![
+        SupervisorProcessInfo {
+            name: "worker-01".to_owned(),
+            group: "workers".to_owned(),
+            full_name: "workers:worker-01".to_owned(),
+            state: 20,
+            statename: "RUNNING".to_owned(),
+            pid: 4201,
+            start: 1_700_000_000,
+            stop: 0,
+            now: 1_700_007_200,
+            uptime_secs: Some(7200),
+            exitstatus: 0,
+            spawnerr: String::new(),
+            description: "pid 4201, uptime 2:00:00".to_owned(),
+            stdout_logfile: "/var/log/supervisor/worker-01.log".to_owned(),
+            stderr_logfile: "/var/log/supervisor/worker-01.err.log".to_owned(),
+            memory_bytes: Some(48 * 1024 * 1024),
+            threads: Some(4),
+        },
+        SupervisorProcessInfo {
+            name: "worker-02".to_owned(),
+            group: "workers".to_owned(),
+            full_name: "workers:worker-02".to_owned(),
+            state: 0,
+            statename: "STOPPED".to_owned(),
+            pid: 0,
+            start: 1_700_000_000,
+            stop: 1_700_003_600,
+            now: 1_700_007_200,
+            uptime_secs: None,
+            exitstatus: 0,
+            spawnerr: String::new(),
+            description: "Dec 13 12:00 PM".to_owned(),
+            stdout_logfile: "/var/log/supervisor/worker-02.log".to_owned(),
+            stderr_logfile: "/var/log/supervisor/worker-02.err.log".to_owned(),
+            memory_bytes: None,
+            threads: None,
+        },
+    ]
+}
+
+fn default_fake_supervisor_configs() -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "workers.conf".to_owned(),
+        "[program:worker-01]\ncommand=/usr/bin/python3 /srv/workers/run.py\nautostart=true\nautorestart=true\n"
+            .to_owned(),
+    );
+    map
 }

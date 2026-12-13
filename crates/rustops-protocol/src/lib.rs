@@ -4,6 +4,7 @@ pub mod framing;
 pub mod manifest;
 pub mod policy;
 pub mod rpc;
+pub mod supervisor;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
@@ -26,4 +27,9 @@ pub use rpc::{
     PolicySummaryView, RpcError, RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope,
     ServiceActionKind, ServiceLogsPage, ServiceMetrics, SystemOptimizeReport,
     SystemOptimizeRequest,
+};
+pub use supervisor::{
+    SupervisorActionKind, SupervisorActionResult, SupervisorConfigFile,
+    SupervisorConfigFileSummary, SupervisorDaemonInfo, SupervisorLogChunk, SupervisorLogStream,
+    SupervisorProcessInfo, SupervisorSnapshot, XmlRpcFault, XmlRpcValue,
 };
