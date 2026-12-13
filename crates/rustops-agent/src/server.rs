@@ -1,0 +1,336 @@
+use std::ffi::CString;
+use std::fs;
+use std::io;
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use rustops_protocol::{
+    AgentOperation, AgentResponse, FramingError, PROTOCOL_VERSION, RpcError, RpcErrorCode,
+    RpcRequestEnvelope, RpcResponseEnvelope, read_frame, write_frame,
+};
+use tokio::net::{UnixListener, UnixStream};
+use tokio_util::sync::CancellationToken;
+
+use crate::host::collect_host_info;
+use crate::ops::OperationRegistry;
+use crate::policy_engine::PolicyEngine;
+
+pub struct AgentServer {
+    listener: UnixListener,
+    socket_path: PathBuf,
+    policy: Arc<RwLock<PolicyEngine>>,
+    ops: Arc<OperationRegistry>,
+    allowed_uids: Vec<u32>,
+    started_at: Instant,
+}
+
+impl AgentServer {
+    pub fn bind(
+        socket_path: &Path,
+        policy: Arc<RwLock<PolicyEngine>>,
+        allowed_uids: Vec<u32>,
+    ) -> io::Result<Self> {
+        if let Some(parent) = socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        if fs::symlink_metadata(socket_path).is_ok() {
+            fs::remove_file(socket_path)?;
+        }
+
+        let listener = UnixListener::bind(socket_path)?;
+        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o660))?;
+
+        if unsafe { libc::geteuid() } == 0 {
+            let peer_user = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.config().rpc.allowed_peer_user.clone()
+            };
+            if let Ok((_uid, gid)) = resolve_user_ids(&peer_user) {
+                chown_socket(socket_path, 0, gid)?;
+            }
+        }
+
+        Ok(Self {
+            listener,
+            socket_path: socket_path.to_path_buf(),
+            policy,
+            ops: Arc::new(OperationRegistry::new()),
+            allowed_uids,
+            started_at: Instant::now(),
+        })
+    }
+
+    pub fn ops(&self) -> Arc<OperationRegistry> {
+        Arc::clone(&self.ops)
+    }
+
+    pub async fn serve(self, shutdown: CancellationToken) -> io::Result<()> {
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    tracing::info!("agent server shutting down");
+                    break;
+                }
+                accept_res = self.listener.accept() => {
+                    match accept_res {
+                        Ok((stream, _addr)) => {
+                            let cred = match stream.peer_cred() {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "failed to read SO_PEERCRED; dropping connection");
+                                    continue;
+                                }
+                            };
+                            let uid = cred.uid();
+                            if !self.allowed_uids.contains(&uid) {
+                                tracing::warn!(
+                                    uid,
+                                    pid = ?cred.pid(),
+                                    "rejected unauthorized peer on agent socket"
+                                );
+                                drop(stream);
+                                continue;
+                            }
+
+                            let policy = Arc::clone(&self.policy);
+                            let ops = Arc::clone(&self.ops);
+                            let started_at = self.started_at;
+                            let conn_shutdown = shutdown.clone();
+                            tokio::spawn(async move {
+                                handle_connection(stream, policy, ops, started_at, conn_shutdown).await;
+                            });
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "error accepting unix socket connection");
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = fs::remove_file(&self.socket_path);
+        Ok(())
+    }
+}
+
+async fn handle_connection(
+    mut stream: UnixStream,
+    policy: Arc<RwLock<PolicyEngine>>,
+    ops: Arc<OperationRegistry>,
+    started_at: Instant,
+    shutdown: CancellationToken,
+) {
+    loop {
+        let max_frame_bytes = {
+            let guard = policy.read().expect("policy lock poisoned");
+            guard.config().rpc.max_frame_bytes
+        };
+
+        let frame_res = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            res = read_frame::<_, RpcRequestEnvelope>(&mut stream, max_frame_bytes) => res,
+        };
+
+        let req = match frame_res {
+            Ok(req) => req,
+            Err(FramingError::Eof) => break,
+            Err(FramingError::EmptyFrame) => {
+                let err_env = RpcResponseEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: String::new(),
+                    result: Err(RpcError {
+                        code: RpcErrorCode::InvalidRequest,
+                        message: "empty frame (length 0)".to_owned(),
+                    }),
+                };
+                let _ = write_frame(&mut stream, &err_env, max_frame_bytes).await;
+                break;
+            }
+            Err(FramingError::TooLarge { len, max_bytes }) => {
+                let err_env = RpcResponseEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: String::new(),
+                    result: Err(RpcError {
+                        code: RpcErrorCode::FrameTooLarge,
+                        message: format!("frame length {len} exceeds maximum {max_bytes} bytes"),
+                    }),
+                };
+                let _ = write_frame(&mut stream, &err_env, max_frame_bytes).await;
+                break;
+            }
+            Err(FramingError::Json(err)) => {
+                let err_env = RpcResponseEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: String::new(),
+                    result: Err(RpcError {
+                        code: RpcErrorCode::InvalidRequest,
+                        message: format!("invalid JSON request: {err}"),
+                    }),
+                };
+                let _ = write_frame(&mut stream, &err_env, max_frame_bytes).await;
+                break;
+            }
+            Err(FramingError::UnexpectedEof | FramingError::Io(_)) => break,
+        };
+
+        let response = process_request(req, &policy, &ops, started_at).await;
+        if write_frame(&mut stream, &response, max_frame_bytes)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+async fn process_request(
+    req: RpcRequestEnvelope,
+    policy: &Arc<RwLock<PolicyEngine>>,
+    ops: &Arc<OperationRegistry>,
+    started_at: Instant,
+) -> RpcResponseEnvelope {
+    if req.version != PROTOCOL_VERSION {
+        return RpcResponseEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: req.request_id,
+            result: Err(RpcError {
+                code: RpcErrorCode::UnsupportedVersion,
+                message: format!(
+                    "unsupported protocol version {}, expected {PROTOCOL_VERSION}",
+                    req.version
+                ),
+            }),
+        };
+    }
+
+    let policy_default_timeout = {
+        let guard = policy.read().expect("policy lock poisoned");
+        guard.config().rpc.default_timeout_secs
+    };
+    let timeout_secs = req
+        .timeout_secs
+        .unwrap_or(policy_default_timeout)
+        .min(policy_default_timeout)
+        .max(1);
+
+    let result = match tokio::time::timeout(
+        Duration::from_secs(u64::from(timeout_secs)),
+        dispatch_operation(req.operation, policy, ops, started_at),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(RpcError {
+            code: RpcErrorCode::Timeout,
+            message: format!("operation timed out after {timeout_secs}s"),
+        }),
+    };
+
+    RpcResponseEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: req.request_id,
+        result,
+    }
+}
+
+async fn dispatch_operation(
+    op: AgentOperation,
+    policy: &Arc<RwLock<PolicyEngine>>,
+    ops: &Arc<OperationRegistry>,
+    started_at: Instant,
+) -> Result<AgentResponse, RpcError> {
+    match op {
+        AgentOperation::Ping => Ok(AgentResponse::Pong {
+            agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            uptime_secs: started_at.elapsed().as_secs(),
+        }),
+        AgentOperation::HostInfo => {
+            let snapshot = tokio::task::spawn_blocking(collect_host_info)
+                .await
+                .map_err(|err| RpcError {
+                    code: RpcErrorCode::RuntimeError,
+                    message: format!("host info collector task failed: {err}"),
+                })?;
+            Ok(AgentResponse::HostInfo(snapshot))
+        }
+        AgentOperation::PolicySummary => {
+            let guard = policy.read().expect("policy lock poisoned");
+            Ok(AgentResponse::PolicySummary(guard.summary()))
+        }
+        AgentOperation::CheckTargetPolicy { runtime, target } => {
+            let guard = policy.read().expect("policy lock poisoned");
+            match guard.evaluate_target(runtime, &target) {
+                Ok(()) => Ok(AgentResponse::PolicyDecision {
+                    allowed: true,
+                    reason: "allowed by policy".to_owned(),
+                }),
+                Err(err) if err.code == RpcErrorCode::PolicyDenied => {
+                    Ok(AgentResponse::PolicyDecision {
+                        allowed: false,
+                        reason: err.message,
+                    })
+                }
+                Err(err) => Err(err),
+            }
+        }
+        AgentOperation::OperationStatus { op_id } => {
+            ops.get_status(&op_id).map(AgentResponse::OperationStatus)
+        }
+        AgentOperation::CancelOperation { op_id } => Ok(ops.cancel(&op_id)),
+    }
+}
+
+pub fn resolve_user_ids(username: &str) -> io::Result<(u32, u32)> {
+    let c_user = CString::new(username)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "username contains NUL byte"))?;
+    let mut pwd = MaybeUninit::<libc::passwd>::uninit();
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0u8; 4096];
+
+    loop {
+        let rc = unsafe {
+            libc::getpwnam_r(
+                c_user.as_ptr(),
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("system user '{username}' not found"),
+                ));
+            }
+            let pwd = unsafe { pwd.assume_init() };
+            return Ok((pwd.pw_uid, pwd.pw_gid));
+        }
+        if rc == libc::ERANGE && buf.len() < 65_536 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+}
+
+pub fn chown_socket(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "socket path contains NUL byte")
+    })?;
+    let rc = unsafe { libc::chown(c_path.as_ptr(), uid, gid) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
