@@ -567,6 +567,41 @@ export async function executeCleanupPlan(
   );
 }
 
+export interface DomainView {
+  id: string;
+  project_id: string | null;
+  domain: string;
+  upstream: string;
+  ssl_enabled: boolean;
+  config_path: string;
+  owner: string;
+  state: string;
+  created_at: string;
+}
+
+export async function listDomains(signal?: AbortSignal): Promise<{ domains: DomainView[] }> {
+  return apiFetch<{ domains: DomainView[] }>('/api/v1/domains', { signal });
+}
+
+export async function createDomain(payload: {
+  domain: string;
+  upstream: string;
+  ssl_enabled: boolean;
+}): Promise<{ domain: DomainView; reloaded: boolean }> {
+  return apiFetch<{ domain: DomainView; reloaded: boolean }>('/api/v1/domains', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getSslStatus(
+  signal?: AbortSignal,
+): Promise<{ certbot_available: boolean; detail: string }> {
+  return apiFetch<{ certbot_available: boolean; detail: string }>('/api/v1/ssl/status', {
+    signal,
+  });
+}
+
 export async function listAudit(
   limit = 50,
   offset = 0,

@@ -16,7 +16,15 @@
 
   interface Props {
     onNavigate: (
-      route: 'overview' | 'discovery' | 'services' | 'deployments' | 'backups' | 'jobs' | 'audit',
+      route:
+        | 'overview'
+        | 'discovery'
+        | 'services'
+        | 'deployments'
+        | 'backups'
+        | 'domains'
+        | 'jobs'
+        | 'audit',
     ) => void;
     subscribeSse: SseSubscribe;
   }

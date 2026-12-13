@@ -16,6 +16,8 @@ chacha20poly1305 = "0.10"
 chrono = { workspace = true }
 clap = { workspace = true }
 futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
 libc = { workspace = true }
 mime_guess = { workspace = true }
 rand = { workspace = true }

@@ -4,6 +4,7 @@ pub mod deploy;
 pub mod discovery;
 pub mod hosts;
 pub mod jobs;
+pub mod paas;
 pub mod services;
 pub mod users;
 
@@ -28,6 +29,7 @@ pub use discovery::{
 };
 pub use hosts::{HostRecord, HostRepo};
 pub use jobs::{JobRecord, JobRepo, NewJob, ReconcileOutcome};
+pub use paas::{DomainRecord, DomainRepo, UpsertDomain, WebhookDeliveryRepo};
 pub use services::{NewProject, ProjectRecord, ProjectRepo, ServiceRecord, ServiceRepo};
 pub use users::{NewSession, SessionRecord, UserRecord, UserRepo};
 

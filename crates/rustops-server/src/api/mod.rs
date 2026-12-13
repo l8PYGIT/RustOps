@@ -5,6 +5,7 @@ pub mod deploy;
 pub mod discovery;
 pub mod events;
 pub mod jobs;
+pub mod paas;
 pub mod services;
 pub mod system;
 
@@ -205,6 +206,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/cleanup/execute",
             post(backup::execute_cleanup_plan),
         )
+        .route(
+            "/api/v1/domains",
+            get(paas::list_domains).post(paas::create_domain),
+        )
+        .route("/api/v1/ssl/status", get(paas::ssl_status))
+        .route("/api/v1/webhooks/git/{project}", post(paas::git_webhook))
         .route("/api/v1/jobs", get(jobs::list_jobs))
         .route("/api/v1/jobs/{id}", get(jobs::get_job))
         .route("/api/v1/jobs/{id}/cancel", post(jobs::cancel_job))

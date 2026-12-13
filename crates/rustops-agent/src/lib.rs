@@ -1,6 +1,7 @@
 pub mod deploy;
 pub mod discovery;
 pub mod host;
+pub mod nginx;
 pub mod ops;
 pub mod policy_engine;
 pub mod runtime;

@@ -127,6 +127,12 @@ pub enum AgentOperation {
         target: String,
         timeout_secs: u32,
     },
+    ApplyNginxSite {
+        domain: String,
+        upstream: String,
+        ssl_enabled: bool,
+    },
+    CheckSslRenewal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -210,6 +216,14 @@ pub enum AgentResponse {
     },
     HealthcheckResult {
         healthy: bool,
+        detail: String,
+    },
+    NginxApplied {
+        config_path: String,
+        reloaded: bool,
+    },
+    SslRenewalStatus {
+        certbot_available: bool,
         detail: String,
     },
 }

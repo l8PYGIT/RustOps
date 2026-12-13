@@ -465,6 +465,14 @@ impl AgentClient for FakeAgentClient {
                     },
                 })
             }
+            AgentOperation::ApplyNginxSite { domain, .. } => Ok(AgentResponse::NginxApplied {
+                config_path: format!("/etc/nginx/rustops-sites/{domain}.conf"),
+                reloaded: true,
+            }),
+            AgentOperation::CheckSslRenewal => Ok(AgentResponse::SslRenewalStatus {
+                certbot_available: true,
+                detail: "fake certbot ok".to_owned(),
+            }),
         }
     }
 }

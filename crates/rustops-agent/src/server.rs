@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::deploy;
 use crate::discovery;
 use crate::host::collect_host_info;
+use crate::nginx;
 use crate::ops::OperationRegistry;
 use crate::policy_engine::PolicyEngine;
 use crate::runtime;
@@ -419,6 +420,29 @@ async fn dispatch_operation(
             let (healthy, detail) =
                 deploy::run_healthcheck(&engine, kind, &target, timeout_secs).await?;
             Ok(AgentResponse::HealthcheckResult { healthy, detail })
+        }
+        AgentOperation::ApplyNginxSite {
+            domain,
+            upstream,
+            ssl_enabled,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (config_path, reloaded) =
+                nginx::apply_nginx_site(&engine, &domain, &upstream, ssl_enabled).await?;
+            Ok(AgentResponse::NginxApplied {
+                config_path,
+                reloaded,
+            })
+        }
+        AgentOperation::CheckSslRenewal => {
+            let (certbot_available, detail) = nginx::check_ssl_renewal().await;
+            Ok(AgentResponse::SslRenewalStatus {
+                certbot_available,
+                detail,
+            })
         }
     }
 }
