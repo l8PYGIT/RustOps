@@ -126,6 +126,7 @@ pub async fn serve_with_listeners(
     shutdown: CancellationToken,
 ) -> io::Result<()> {
     let unix_socket_path = unix_listener.socket_path().to_path_buf();
+    let events_for_shutdown = Arc::clone(&state.events);
     let base_router = api::build_router(state);
 
     let tcp_router = base_router
@@ -141,6 +142,7 @@ pub async fn serve_with_listeners(
 
     let tcp_fut = axum::serve(tcp_listener, tcp_svc).with_graceful_shutdown(async move {
         tcp_shutdown.cancelled().await;
+        events_for_shutdown.close();
     });
     let unix_fut = axum::serve(unix_listener, unix_svc).with_graceful_shutdown(async move {
         unix_shutdown.cancelled().await;

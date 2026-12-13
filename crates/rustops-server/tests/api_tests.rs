@@ -822,6 +822,13 @@ async fn sse_events_stream_delivers_job_updated() {
     assert!(collected.contains("event: job.updated"));
     assert!(collected.contains("id: "));
 
+    // Closing the EventBus on SIGTERM must terminate active SSE streams immediately (no 90s hang).
+    state.events.close();
+    let eof = tokio::time::timeout(Duration::from_millis(500), body.frame())
+        .await
+        .expect("SSE stream must close promptly on EventBus::close()");
+    assert!(eof.is_none(), "expected EOF after EventBus::close()");
+
     shutdown.cancel();
     runner_handle.await.unwrap();
 }

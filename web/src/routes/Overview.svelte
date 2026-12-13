@@ -5,6 +5,7 @@
     applySystemUpdate,
     checkForUpdates,
     checkHealth,
+    closeAllEventStreams,
     formatBytes,
     formatPercent,
     formatTimestamp,
@@ -121,6 +122,7 @@
           : res.message,
       };
       if (res.restarted) {
+        closeAllEventStreams();
         void waitForReconnectAndReload(res.target_tag);
       }
     } catch (err) {

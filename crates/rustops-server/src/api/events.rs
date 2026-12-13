@@ -27,29 +27,33 @@ pub async fn events_stream(
     }
 
     let rx = state.events.subscribe();
-    let stream = stream::unfold(rx, |mut rx| async move {
+    let shutdown = state.events.shutdown_token();
+    let stream = stream::unfold((rx, shutdown), |(mut rx, shutdown)| async move {
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let event = match Event::default()
-                        .id(ev.id.to_string())
-                        .event(ev.kind)
-                        .retry(Duration::from_secs(3))
-                        .json_data(ev.payload)
-                    {
-                        Ok(ev) => ev,
-                        Err(err) => {
-                            tracing::error!(error = %err, "failed to serialize SSE payload");
-                            continue;
-                        }
-                    };
-                    return Some((Ok::<Event, Infallible>(event), rx));
+            tokio::select! {
+                _ = shutdown.cancelled() => return None,
+                res = rx.recv() => match res {
+                    Ok(ev) => {
+                        let event = match Event::default()
+                            .id(ev.id.to_string())
+                            .event(ev.kind)
+                            .retry(Duration::from_secs(3))
+                            .json_data(ev.payload)
+                        {
+                            Ok(ev) => ev,
+                            Err(err) => {
+                                tracing::error!(error = %err, "failed to serialize SSE payload");
+                                continue;
+                            }
+                        };
+                        return Some((Ok::<Event, Infallible>(event), (rx, shutdown)));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "SSE subscriber lagged behind event bus");
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "SSE subscriber lagged behind event bus");
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
     });

@@ -13,6 +13,7 @@ RuntimeDirectoryMode=0750
 UMask=0077
 Restart=on-failure
 RestartSec=3s
+TimeoutStopSec=10s
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

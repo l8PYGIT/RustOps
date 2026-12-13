@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 pub const EVENT_BUS_CAPACITY: usize = 256;
 
@@ -24,6 +25,7 @@ pub struct ServerEvent {
 pub struct EventBus {
     tx: broadcast::Sender<ServerEvent>,
     next_id: Arc<AtomicU64>,
+    shutdown: CancellationToken,
 }
 
 impl Default for EventBus {
@@ -38,6 +40,7 @@ impl EventBus {
         Self {
             tx,
             next_id: Arc::new(AtomicU64::new(1)),
+            shutdown: CancellationToken::new(),
         }
     }
 
@@ -54,5 +57,13 @@ impl EventBus {
 
     pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
         self.tx.subscribe()
+    }
+
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    pub fn close(&self) {
+        self.shutdown.cancel();
     }
 }
