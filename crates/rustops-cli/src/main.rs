@@ -39,6 +39,12 @@ enum Commands {
         #[arg(long = "async")]
         run_async: bool,
     },
+    /// Run read-only host discovery scan and print inventory summary
+    Scan {
+        /// Output raw JSON from /api/v1/discovery/results after scan completes
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect background jobs
     Jobs {
         #[command(subcommand)]
@@ -127,6 +133,7 @@ async fn main() -> ExitCode {
     match cli.command {
         Commands::Status { json } => run_status(&client, json).await,
         Commands::Doctor { run_async } => run_doctor(&client, run_async).await,
+        Commands::Scan { json } => run_scan(&client, json).await,
         Commands::Jobs { command } => match command {
             JobsCommands::List { limit } => run_jobs_list(&client, limit).await,
         },
@@ -359,6 +366,105 @@ async fn run_doctor(client: &CliClient, run_async: bool) -> ExitCode {
                 }
                 tokio::time::sleep(DOCTOR_POLL_INTERVAL).await;
             }
+        }
+    }
+}
+
+async fn run_scan(client: &CliClient, raw_json: bool) -> ExitCode {
+    let sock = client.socket_path();
+    let accepted = match client
+        .post_json::<SystemCheckAccepted>("/api/v1/discovery/scan", None)
+        .await
+    {
+        Ok(a) => a,
+        Err(err) => {
+            print_client_error("scan", sock, &err);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let deadline = Instant::now() + DOCTOR_ASYNC_TIMEOUT;
+    loop {
+        let path = format!("/api/v1/jobs/{}", accepted.job_id);
+        let env = match client.get_json::<JobEnvelope>(&path).await {
+            Ok(e) => e,
+            Err(err) => {
+                print_client_error("scan", sock, &err);
+                return ExitCode::FAILURE;
+            }
+        };
+        match env.job.state {
+            JobState::Succeeded => break,
+            JobState::Failed => {
+                eprintln!(
+                    "error (scan): discovery job {} failed: {}",
+                    env.job.id,
+                    env.job.error_message.as_deref().unwrap_or("unknown error")
+                );
+                return ExitCode::FAILURE;
+            }
+            JobState::Cancelled => {
+                eprintln!("error (scan): discovery job {} cancelled", env.job.id);
+                return ExitCode::FAILURE;
+            }
+            JobState::Queued | JobState::Leased | JobState::Running | JobState::Reconciling => {
+                if Instant::now() >= deadline {
+                    eprintln!(
+                        "error (scan): timed out waiting for discovery job {}",
+                        env.job.id
+                    );
+                    return ExitCode::FAILURE;
+                }
+                tokio::time::sleep(DOCTOR_POLL_INTERVAL).await;
+            }
+        }
+    }
+
+    match client
+        .get_json::<serde_json::Value>("/api/v1/discovery/results")
+        .await
+    {
+        Ok(val) => {
+            if raw_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+            } else {
+                let items = val
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let deps = val
+                    .get("dependencies")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                println!(
+                    "Discovered {} service(s), {} dependency edge(s).",
+                    items.len(),
+                    deps
+                );
+                for item in items {
+                    println!(
+                        "  [{:<10}] {:<10} {:<10} {}",
+                        item.get("runtime").and_then(|v| v.as_str()).unwrap_or("-"),
+                        item.get("status").and_then(|v| v.as_str()).unwrap_or("-"),
+                        item.get("ownership")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-"),
+                        item.get("external_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-")
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_client_error("scan", sock, &err);
+            ExitCode::FAILURE
         }
     }
 }

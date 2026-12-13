@@ -9,6 +9,7 @@ pub const EVENT_BUS_CAPACITY: usize = 256;
 pub const EVENT_JOB_UPDATED: &str = "job.updated";
 pub const EVENT_HOST_METRICS: &str = "host.metrics";
 pub const EVENT_AUDIT_CREATED: &str = "audit.created";
+pub const EVENT_DISCOVERY_UPDATED: &str = "discovery.updated";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServerEvent {

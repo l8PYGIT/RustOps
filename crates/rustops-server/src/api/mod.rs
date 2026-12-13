@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod auth;
+pub mod discovery;
 pub mod events;
 pub mod jobs;
 pub mod system;
@@ -143,6 +144,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/auth/me", get(auth::me))
         .route("/api/v1/system/info", get(system::system_info))
         .route("/api/v1/system/check", post(system::system_check))
+        .route("/api/v1/discovery/scan", post(discovery::trigger_scan))
+        .route("/api/v1/discovery/results", get(discovery::get_results))
         .route("/api/v1/jobs", get(jobs::list_jobs))
         .route("/api/v1/jobs/{id}", get(jobs::get_job))
         .route("/api/v1/jobs/{id}/cancel", post(jobs::cancel_job))

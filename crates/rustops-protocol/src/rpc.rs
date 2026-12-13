@@ -3,6 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::discovery::{DiscoverySnapshot, ProjectDirSummary};
 use crate::domain::Runtime;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +78,8 @@ pub enum AgentOperation {
     CheckTargetPolicy { runtime: Runtime, target: String },
     OperationStatus { op_id: String },
     CancelOperation { op_id: String },
+    DiscoverAll,
+    InspectProjectDir { path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,6 +104,8 @@ pub enum AgentResponse {
         op_id: String,
         cancelled: bool,
     },
+    DiscoverySnapshot(DiscoverySnapshot),
+    ProjectDirSummary(ProjectDirSummary),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

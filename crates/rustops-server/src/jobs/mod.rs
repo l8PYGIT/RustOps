@@ -1,3 +1,4 @@
+pub mod discovery_scan;
 pub mod system_check;
 
 use std::collections::HashMap;
@@ -106,7 +107,8 @@ impl JobRunner {
             reconciling_view.state = JobState::Reconciling;
             self.publish_job_updated(&reconciling_view);
 
-            let is_requeueable = job.kind == "system.check" && job.attempts < job.max_attempts;
+            let is_requeueable = matches!(job.kind.as_str(), "system.check" | "discovery.scan")
+                && job.attempts < job.max_attempts;
             let (outcome, outcome_label) = if is_requeueable {
                 (ReconcileOutcome::Queued, "requeued")
             } else {
@@ -345,6 +347,10 @@ impl JobRunner {
         match job.kind.as_str() {
             "system.check" => {
                 system_check::execute(&self.db, self.agent.as_ref(), &self.events, job, cancel)
+                    .await
+            }
+            "discovery.scan" => {
+                discovery_scan::execute(&self.db, self.agent.as_ref(), &self.events, job, cancel)
                     .await
             }
             other => Err(JobRunnerError::UnsupportedKind(other.to_owned())),

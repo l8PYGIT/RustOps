@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rustops_protocol::{
-    AgentOperation, AgentResponse, FramingError, HostInfoSnapshot, MAX_FRAME_BYTES, OperationState,
-    OperationStatusView, PROTOCOL_VERSION, PolicySummaryView, RpcError, RpcErrorCode,
-    RpcRequestEnvelope, RpcResponseEnvelope, Runtime, read_frame, write_frame,
+    AgentOperation, AgentResponse, DiscoverySnapshot, FramingError, HostInfoSnapshot,
+    MAX_FRAME_BYTES, OperationState, OperationStatusView, PROTOCOL_VERSION, PolicySummaryView,
+    ProjectDirSummary, RpcError, RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope, Runtime,
+    read_frame, write_frame,
 };
 use tokio::net::UnixStream;
 
@@ -140,6 +141,7 @@ struct FakeAgentState {
     policy_summary: PolicySummaryView,
     target_policies: HashMap<(Runtime, String), Result<(bool, String), RpcError>>,
     operations: HashMap<String, OperationStatusView>,
+    discovery_snapshot: DiscoverySnapshot,
     scripted: VecDeque<Result<AgentResponse, RpcError>>,
     calls: Vec<RpcRequestEnvelope>,
 }
@@ -179,6 +181,7 @@ impl FakeAgentClient {
                 },
                 target_policies: HashMap::new(),
                 operations: HashMap::new(),
+                discovery_snapshot: DiscoverySnapshot::default(),
                 scripted: VecDeque::new(),
                 calls: Vec::new(),
             })),
@@ -210,6 +213,11 @@ impl FakeAgentClient {
     pub fn set_operation(&self, status: OperationStatusView) {
         let mut guard = self.state.lock().expect("fake agent mutex poisoned");
         guard.operations.insert(status.op_id.clone(), status);
+    }
+
+    pub fn set_discovery_snapshot(&self, snapshot: DiscoverySnapshot) {
+        let mut guard = self.state.lock().expect("fake agent mutex poisoned");
+        guard.discovery_snapshot = snapshot;
     }
 
     pub fn push_scripted_result(&self, result: Result<AgentResponse, RpcError>) {
@@ -303,6 +311,30 @@ impl AgentClient for FakeAgentClient {
                     false
                 };
                 Ok(AgentResponse::CancelAck { op_id, cancelled })
+            }
+            AgentOperation::DiscoverAll => Ok(AgentResponse::DiscoverySnapshot(
+                guard.discovery_snapshot.clone(),
+            )),
+            AgentOperation::InspectProjectDir { path } => {
+                if let Some(dir) = guard
+                    .discovery_snapshot
+                    .directories
+                    .iter()
+                    .find(|d| d.path == path)
+                {
+                    Ok(AgentResponse::ProjectDirSummary(dir.clone()))
+                } else {
+                    Ok(AgentResponse::ProjectDirSummary(ProjectDirSummary {
+                        path,
+                        has_git: false,
+                        git_branch: None,
+                        git_commit: None,
+                        has_pyproject: false,
+                        has_requirements: false,
+                        has_venv: false,
+                        compose_files: Vec::new(),
+                    }))
+                }
             }
         }
     }

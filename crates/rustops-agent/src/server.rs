@@ -15,6 +15,7 @@ use rustops_protocol::{
 use tokio::net::{UnixListener, UnixStream};
 use tokio_util::sync::CancellationToken;
 
+use crate::discovery;
 use crate::host::collect_host_info;
 use crate::ops::OperationRegistry;
 use crate::policy_engine::PolicyEngine;
@@ -285,6 +286,29 @@ async fn dispatch_operation(
             ops.get_status(&op_id).map(AgentResponse::OperationStatus)
         }
         AgentOperation::CancelOperation { op_id } => Ok(ops.cancel(&op_id)),
+        AgentOperation::DiscoverAll => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let snapshot = discovery::discover_all(&engine).await?;
+            Ok(AgentResponse::DiscoverySnapshot(snapshot))
+        }
+        AgentOperation::InspectProjectDir { path } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let summary = tokio::task::spawn_blocking(move || {
+                discovery::inspect_project_dir(&engine, Path::new(&path))
+            })
+            .await
+            .map_err(|err| RpcError {
+                code: RpcErrorCode::RuntimeError,
+                message: format!("inspect project dir task failed: {err}"),
+            })??;
+            Ok(AgentResponse::ProjectDirSummary(summary))
+        }
     }
 }
 

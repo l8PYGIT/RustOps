@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod discovery;
 pub mod hosts;
 pub mod jobs;
 pub mod users;
@@ -13,6 +14,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub use audit::{AuditRecord, AuditRepo, NewAuditEntry};
+pub use discovery::{
+    DependencyRecord, DiscoveryItemRecord, DiscoveryRepo, UpsertDependency, UpsertDiscoveryItem,
+};
 pub use hosts::{HostRecord, HostRepo};
 pub use jobs::{JobRecord, JobRepo, NewJob, ReconcileOutcome};
 pub use users::{NewSession, SessionRecord, UserRecord, UserRepo};

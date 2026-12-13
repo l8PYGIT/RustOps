@@ -15,20 +15,23 @@
     type User,
   } from './lib/api';
   import Audit from './routes/Audit.svelte';
+  import Discovery from './routes/Discovery.svelte';
   import Jobs from './routes/Jobs.svelte';
   import Login from './routes/Login.svelte';
   import Overview from './routes/Overview.svelte';
 
-  type Route = 'overview' | 'jobs' | 'audit';
+  type Route = 'overview' | 'discovery' | 'jobs' | 'audit';
   type AuthPhase = 'checking' | 'unauthenticated' | 'authenticated' | 'error';
 
   const ROUTE_PATHS: Record<Route, string> = {
     overview: '/',
+    discovery: '/discovery',
     jobs: '/jobs',
     audit: '/audit',
   };
 
   function routeFromPath(pathname: string): Route {
+    if (pathname.startsWith('/discovery')) return 'discovery';
     if (pathname.startsWith('/jobs')) return 'jobs';
     if (pathname.startsWith('/audit')) return 'audit';
     return 'overview';
@@ -55,6 +58,7 @@
     'host.metrics': new Set(),
     'job.updated': new Set(),
     'audit.created': new Set(),
+    'discovery.updated': new Set(),
   };
 
   let sharedEventSource: EventSource | null = null;
@@ -88,7 +92,12 @@
       sseStatus = es.readyState === EventSource.CLOSED ? 'disconnected' : 'reconnecting';
     };
 
-    const eventTypes: SseEventType[] = ['host.metrics', 'job.updated', 'audit.created'];
+    const eventTypes: SseEventType[] = [
+      'host.metrics',
+      'job.updated',
+      'audit.created',
+      'discovery.updated',
+    ];
     for (const eventType of eventTypes) {
       es.addEventListener(eventType, (event) => {
         sseStatus = 'connected';
@@ -245,7 +254,7 @@
             </span>
             <div class="min-w-0">
               <div class="text-sm font-semibold leading-tight truncate">RustOps</div>
-              <div class="text-[11px] tabular-nums" style="color: var(--muted);">v0.1 Foundation</div>
+              <div class="text-[11px] tabular-nums" style="color: var(--muted);">v0.2 Discovery</div>
             </div>
           </div>
         </div>
@@ -261,6 +270,17 @@
             class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
           >
             Overview
+          </a>
+          <a
+            href="/discovery"
+            onclick={(e) => {
+              e.preventDefault();
+              navigate('discovery');
+            }}
+            aria-current={activeRoute === 'discovery' ? 'page' : undefined}
+            class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
+          >
+            Discovery
           </a>
           <a
             href="/jobs"
@@ -322,6 +342,8 @@
     <main class="flex-1 min-w-0 p-5 md:p-8 max-w-6xl w-full mx-auto">
       {#if activeRoute === 'overview'}
         <Overview onNavigate={navigate} {subscribeSse} />
+      {:else if activeRoute === 'discovery'}
+        <Discovery {subscribeSse} />
       {:else if activeRoute === 'jobs'}
         <Jobs {sseStatus} {subscribeSse} />
       {:else}

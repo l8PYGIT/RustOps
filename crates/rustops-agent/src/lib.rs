@@ -1,3 +1,4 @@
+pub mod discovery;
 pub mod host;
 pub mod ops;
 pub mod policy_engine;

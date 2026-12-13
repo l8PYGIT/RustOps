@@ -274,7 +274,11 @@ export async function logout(): Promise<void> {
 }
 
 export type SseStatus = 'connected' | 'reconnecting' | 'disconnected';
-export type SseEventType = 'host.metrics' | 'job.updated' | 'audit.created';
+export type SseEventType =
+  | 'host.metrics'
+  | 'job.updated'
+  | 'audit.created'
+  | 'discovery.updated';
 export type SseSubscribe = (eventType: SseEventType, listener: (data: string) => void) => () => void;
 
 export function isAbortError(err: unknown): boolean {
@@ -311,6 +315,56 @@ export async function cancelJob(jobId: string): Promise<JobResponse> {
     method: 'POST',
     body: JSON.stringify({}),
   });
+}
+
+export interface DiscoveryItem {
+  id: string;
+  external_id: string;
+  runtime: 'docker' | 'compose' | 'systemd' | 'python' | 'supervisor' | 'native';
+  name: string;
+  status: 'running' | 'stopped' | 'failed' | 'degraded' | 'unknown';
+  ownership: 'discovered' | 'adopted' | 'managed' | 'external' | 'archived';
+  working_dir: string | null;
+  ports: number[];
+  evidence: string[];
+  confidence: 'high' | 'medium' | 'low';
+  metadata_json: unknown;
+  last_seen_at: string;
+}
+
+export interface DependencyEdge {
+  id: string;
+  source_type: string;
+  source_id: string;
+  target_type: string;
+  target_id: string;
+  relation: string;
+  evidence: string[];
+  confidence: 'high' | 'medium' | 'low';
+  created_at: string;
+}
+
+export interface DiscoveryResultsResponse {
+  items: DiscoveryItem[];
+  dependencies: DependencyEdge[];
+  total: number;
+  last_seen_at?: string | null;
+  last_scan_at?: string | null;
+}
+
+export async function triggerDiscoveryScan(): Promise<SystemCheckResponse> {
+  return apiFetch<SystemCheckResponse>('/api/v1/discovery/scan', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function getDiscoveryResults(
+  runtime?: string,
+  signal?: AbortSignal,
+): Promise<DiscoveryResultsResponse> {
+  const qs = runtime ? `?runtime=${encodeURIComponent(runtime)}` : '';
+  return apiFetch<DiscoveryResultsResponse>(`/api/v1/discovery/results${qs}`, { signal });
 }
 
 export async function listAudit(
