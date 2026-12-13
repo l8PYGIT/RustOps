@@ -593,6 +593,7 @@ export type ProjectDbMode =
   | 'none'
   | 'shared_postgres'
   | 'dedicated_postgres'
+  | 'sqlite'
   | 'external';
 
 export interface StackComponent {
@@ -1489,6 +1490,8 @@ export interface ApplyDatabaseWizardPayload {
   db_mode: ProjectDbMode;
   db_env_key?: string;
   external_url?: string;
+  sqlite_path?: string;
+  sqlite_value?: string;
   shared_network?: boolean;
   network_alias?: string;
   migrate_command?: string;

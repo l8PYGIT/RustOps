@@ -121,6 +121,53 @@ impl PostgresMode {
 pub struct ManifestServices {
     #[serde(default)]
     pub postgres: Option<PostgresServiceSpec>,
+    #[serde(default)]
+    pub sqlite: Option<SqliteServiceSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SqliteServiceSpec {
+    Enabled(bool),
+    Config {
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default)]
+        env: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
+    },
+}
+
+impl SqliteServiceSpec {
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Self::Enabled(v) => *v,
+            Self::Config { enabled, .. } => *enabled,
+        }
+    }
+
+    pub fn env_key(&self) -> &str {
+        match self {
+            Self::Enabled(_) => "DATABASE_URL",
+            Self::Config { env, .. } => env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("DATABASE_URL"),
+        }
+    }
+
+    pub fn db_path(&self) -> &str {
+        match self {
+            Self::Enabled(_) => "/data/app.db",
+            Self::Config { path, .. } => path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/data/app.db"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +363,15 @@ impl ProjectManifest {
             .map(|pg| (pg.mode(), pg.env_key()))
     }
 
+    /// Returns `(env_key, container_db_path)` when persistent SQLite is enabled in `rustops.toml`.
+    pub fn sqlite_spec(&self) -> Option<(&str, &str)> {
+        self.services
+            .sqlite
+            .as_ref()
+            .filter(|sq| sq.is_enabled())
+            .map(|sq| (sq.env_key(), sq.db_path()))
+    }
+
     pub fn validate(&self) -> Result<(), ManifestError> {
         if self.schema_version != 1 {
             return Err(ManifestError::Validation(format!(
@@ -444,6 +500,28 @@ impl ProjectManifest {
                 )));
             }
         }
+        if let Some(SqliteServiceSpec::Config { env, path, .. }) = &self.services.sqlite {
+            if let Some(raw_env) = env {
+                let k = raw_env.trim();
+                if k.is_empty()
+                    || !k
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                {
+                    return Err(ManifestError::Validation(format!(
+                        "services.sqlite.env '{raw_env}' must be UPPER_SNAKE_CASE"
+                    )));
+                }
+                if k == "GIT_TOKEN" || k == "WEBHOOK_SECRET" {
+                    return Err(ManifestError::Validation(format!(
+                        "services.sqlite.env '{k}' cannot use reserved internal credential key"
+                    )));
+                }
+            }
+            if let Some(raw_path) = path {
+                validate_sqlite_container_path(raw_path).map_err(ManifestError::Validation)?;
+            }
+        }
         for key in &self.env.required {
             let k = key.trim();
             if k.is_empty()
@@ -509,6 +587,41 @@ impl ProjectManifest {
         }
         Ok(())
     }
+}
+
+/// Validates an in-container SQLite database file path (e.g. `/data/app.db`) and returns its
+/// clean mount directory (e.g. `/data`). Rejects traversal, root-level files, and sensitive paths.
+pub fn validate_sqlite_container_path(raw: &str) -> Result<String, String> {
+    let p = raw.trim();
+    if p.is_empty()
+        || p.len() > 160
+        || !p.starts_with('/')
+        || p.contains("..")
+        || p.contains('\0')
+        || p.contains("docker.sock")
+        || p.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!(
+            "sqlite path '{raw}' must be a safe absolute container path (e.g. /data/app.db)"
+        ));
+    }
+    let Some((dir, file)) = p.rsplit_once('/') else {
+        return Err("sqlite path must include a parent directory (e.g. /data/app.db)".to_owned());
+    };
+    if dir.is_empty() || file.is_empty() {
+        return Err(
+            "sqlite path must be inside a subdirectory like /data/app.db (not root '/')".to_owned(),
+        );
+    }
+    if matches!(
+        dir,
+        "/etc" | "/root" | "/proc" | "/sys" | "/dev" | "/run" | "/var/run"
+    ) || dir.starts_with("/etc/")
+        || dir.starts_with("/root/")
+    {
+        return Err(format!("sqlite mount directory '{dir}' is not permitted"));
+    }
+    Ok(dir.to_owned())
 }
 
 /// Validates a list of multi-part stack components (Compose-like services inside one project).
@@ -1052,5 +1165,20 @@ name = "api"
 depends_on = ["ghost"]
 "#;
         assert!(ProjectManifest::from_toml_str(bad_dep).is_err());
+
+        // SQLite bool & table variants
+        let sq_bool = "schema_version = 1\n[project]\nname = \"bot\"\n[services]\nsqlite = true\n";
+        let ms1 = ProjectManifest::from_toml_str(sq_bool).expect("valid bool sqlite");
+        assert_eq!(ms1.sqlite_spec(), Some(("DATABASE_URL", "/data/app.db")));
+
+        let sq_cfg = "schema_version = 1\n[project]\nname = \"bot\"\n[services.sqlite]\nenabled = true\nenv = \"DATABASE_PATH\"\npath = \"/data/bot.sqlite\"\n";
+        let ms2 = ProjectManifest::from_toml_str(sq_cfg).expect("valid config sqlite");
+        assert_eq!(
+            ms2.sqlite_spec(),
+            Some(("DATABASE_PATH", "/data/bot.sqlite"))
+        );
+
+        let sq_bad = "schema_version = 1\n[project]\nname = \"bot\"\n[services.sqlite]\npath = \"/etc/app.db\"\n";
+        assert!(ProjectManifest::from_toml_str(sq_bad).is_err());
     }
 }

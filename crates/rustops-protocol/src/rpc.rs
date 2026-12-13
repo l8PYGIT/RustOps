@@ -132,6 +132,8 @@ pub enum AgentOperation {
         compose_service: Option<String>,
         #[serde(default)]
         components: Vec<ManifestComponent>,
+        #[serde(default)]
+        sqlite_volume: Option<(String, String)>,
     },
     ProvisionPostgres {
         project_slug: String,

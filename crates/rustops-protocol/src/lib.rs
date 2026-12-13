@@ -17,8 +17,8 @@ pub use framing::{FramingError, read_frame, write_frame};
 pub use manifest::{
     HealthcheckKind, ManifestComponent, ManifestError, ManifestServices, PostgresMode,
     PostgresServiceSpec, ProjectManifest, SHARED_DOCKER_NETWORK, SHARED_POSTGRES_HOST,
-    SHARED_POSTGRES_PORT, validate_manifest_components, validate_network_alias,
-    validate_ssrf_safe_healthcheck,
+    SHARED_POSTGRES_PORT, SqliteServiceSpec, validate_manifest_components, validate_network_alias,
+    validate_sqlite_container_path, validate_ssrf_safe_healthcheck,
 };
 pub use policy::{
     AdoptBoundariesConfig, BuildPolicyConfig, DiscoveryPolicyConfig, PolicyConfig,

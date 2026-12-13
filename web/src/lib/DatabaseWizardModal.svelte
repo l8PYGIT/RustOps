@@ -26,6 +26,8 @@
   let envKey = $state('DATABASE_URL');
   let externalUrl = $state('');
   let showExternalUrl = $state(false);
+  let sqlitePath = $state('/data/app.db');
+  let sqliteFormat = $state<'file' | 'sqlalchemy' | 'raw'>('file');
   let sharedNetwork = $state(true);
   let networkAlias = $state('');
   let migrateCommand = $state('');
@@ -57,6 +59,13 @@
       desc: 'Dedicated rustops-pg-<slug> container with its own volume & independent lifecycle. Ideal for heavy or isolated workloads.',
     },
     {
+      id: 'sqlite',
+      title: 'SQLite (Persistent Volume)',
+      badge: 'Zero server RAM',
+      ramHint: '0 MiB extra',
+      desc: 'Mounts a named Docker volume (rustops_sqlite_<slug>:/data) so your SQLite file survives every immutable release & rollback.',
+    },
+    {
       id: 'external',
       title: 'External Database URL',
       badge: 'BYO DB',
@@ -65,10 +74,10 @@
     },
     {
       id: 'none',
-      title: 'No Managed Database',
-      badge: 'Stateless / SQLite',
+      title: 'No Database',
+      badge: 'Stateless / SPA',
       ramHint: '0 MiB',
-      desc: 'Skip database provisioning entirely (static apps, APIs without DB, or SQLite on a named Docker volume).',
+      desc: 'Skip database provisioning entirely (static SPAs, proxies, or stateless microservices).',
     },
   ];
 
@@ -95,6 +104,8 @@
       envKey = project.db_env_key || 'DATABASE_URL';
       externalUrl = '';
       showExternalUrl = false;
+      sqlitePath = '/data/app.db';
+      sqliteFormat = envKey.endsWith('_URL') ? 'file' : 'raw';
       sharedNetwork =
         project.shared_network ||
         initialMode === 'shared_postgres' ||
@@ -134,6 +145,13 @@
         errorMsg = 'Enter an external connection URL (or switch mode).';
         return;
       }
+      if (dbMode === 'sqlite') {
+        const sp = sqlitePath.trim();
+        if (!sp.startsWith('/') || sp.includes('..') || sp.split('/').length < 3) {
+          errorMsg = 'SQLite path must be inside a directory like /data/app.db.';
+          return;
+        }
+      }
       const alias = networkAlias.trim().toLowerCase();
       if (sharedNetwork && alias && !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(alias)) {
         errorMsg = 'Network alias must be a single lowercase DNS label (a-z, 0-9, hyphens).';
@@ -149,6 +167,13 @@
     if (dialogEl) dialogEl.returnValue = '';
     if (open) onClose();
   }
+
+  let computedSqliteValue = $derived.by(() => {
+    const clean = sqlitePath.trim() || '/data/app.db';
+    if (sqliteFormat === 'file') return `file:${clean}`;
+    if (sqliteFormat === 'sqlalchemy') return `sqlite:///${clean}`;
+    return clean;
+  });
 
   let tomlPreview = $derived.by(() => {
     const lines: string[] = [
@@ -172,6 +197,13 @@
       lines.push('', '[services.postgres]');
       lines.push('enabled = true');
       lines.push(`mode = "${dbMode === 'dedicated_postgres' ? 'dedicated' : 'shared'}"`);
+      if (k !== 'DATABASE_URL') lines.push(`env = "${k}"`);
+    } else if (dbMode === 'sqlite') {
+      const k = envKey.trim() || 'DATABASE_URL';
+      const p = sqlitePath.trim() || '/data/app.db';
+      lines.push('', '[services.sqlite]');
+      lines.push('enabled = true');
+      if (p !== '/data/app.db') lines.push(`path = "${p}"`);
       if (k !== 'DATABASE_URL') lines.push(`env = "${k}"`);
     }
     if (dbMode !== 'none') {
@@ -213,6 +245,8 @@
         db_mode: dbMode,
         db_env_key: dbMode === 'none' ? '' : envKey.trim() || 'DATABASE_URL',
         external_url: dbMode === 'external' ? externalUrl.trim() : undefined,
+        sqlite_path: dbMode === 'sqlite' ? sqlitePath.trim() || '/data/app.db' : undefined,
+        sqlite_value: dbMode === 'sqlite' ? computedSqliteValue : undefined,
         shared_network: sharedNetwork,
         network_alias: sharedNetwork ? networkAlias.trim().toLowerCase() : '',
         migrate_command: migrateCommand.trim(),
@@ -386,6 +420,80 @@
             <p class="text-[11px]" style="color: var(--muted);">
               RustOps injects the encrypted connection string into this key inside <code>.env</code>.
             </p>
+          </div>
+        {/if}
+
+        {#if dbMode === 'sqlite'}
+          <div class="panel-card p-3.5 space-y-3" style="background-color: var(--bg);">
+            <div class="space-y-1.5">
+              <label for="wiz-sqlite-path" class="block text-xs font-medium">
+                SQLite File Path inside Container
+              </label>
+              <input
+                id="wiz-sqlite-path"
+                name="sqlite_path"
+                type="text"
+                bind:value={sqlitePath}
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                placeholder="/data/app.db"
+                class="field-input mono-tabular"
+              />
+              <p class="text-[11px]" style="color: var(--muted);">
+                RustOps mounts persistent named volume
+                <code>rustops_sqlite_{project.slug.replace(/-/g, '_')}</code> onto its parent
+                directory so releases never wipe your database.
+              </p>
+            </div>
+
+            <div class="space-y-1.5">
+              <span class="block text-xs font-medium">Connection String Format</span>
+              <div class="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  class="btn-secondary rounded-md px-2.5 py-1 text-[11px]"
+                  style={sqliteFormat === 'file'
+                    ? 'background-color: var(--accent-soft); border-color: var(--accent-border);'
+                    : ''}
+                  onclick={() => {
+                    sqliteFormat = 'file';
+                    envKey = 'DATABASE_URL';
+                  }}
+                >
+                  Prisma / Drizzle (file:)
+                </button>
+                <button
+                  type="button"
+                  class="btn-secondary rounded-md px-2.5 py-1 text-[11px]"
+                  style={sqliteFormat === 'sqlalchemy'
+                    ? 'background-color: var(--accent-soft); border-color: var(--accent-border);'
+                    : ''}
+                  onclick={() => {
+                    sqliteFormat = 'sqlalchemy';
+                    envKey = 'DATABASE_URL';
+                  }}
+                >
+                  Python / SQLAlchemy (sqlite:///)
+                </button>
+                <button
+                  type="button"
+                  class="btn-secondary rounded-md px-2.5 py-1 text-[11px]"
+                  style={sqliteFormat === 'raw'
+                    ? 'background-color: var(--accent-soft); border-color: var(--accent-border);'
+                    : ''}
+                  onclick={() => {
+                    sqliteFormat = 'raw';
+                    envKey = 'DATABASE_PATH';
+                  }}
+                >
+                  Raw File Path (/data/app.db)
+                </button>
+              </div>
+              <div class="text-[11px] mono-tabular wrap-anywhere" style="color: var(--muted);">
+                Injects: <code>{envKey || 'DATABASE_URL'}={computedSqliteValue}</code>
+              </div>
+            </div>
           </div>
         {/if}
 

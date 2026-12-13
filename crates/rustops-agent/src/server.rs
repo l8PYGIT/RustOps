@@ -396,11 +396,15 @@ async fn dispatch_operation(
             network_alias,
             compose_service,
             components,
+            sqlite_volume,
         } => {
             let engine = {
                 let guard = policy.read().expect("policy lock poisoned");
                 guard.clone()
             };
+            let sqlite_ref = sqlite_volume
+                .as_ref()
+                .map(|(v, m)| (v.as_str(), m.as_str()));
             let staged = deploy::stage_release(
                 &engine,
                 deploy::StageReleaseRequest {
@@ -416,6 +420,7 @@ async fn dispatch_operation(
                     network_alias: network_alias.as_deref(),
                     compose_service: compose_service.as_deref(),
                     components: &components,
+                    sqlite_volume: sqlite_ref,
                 },
             )
             .await?;

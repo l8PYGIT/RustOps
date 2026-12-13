@@ -35,6 +35,7 @@ pub struct StageReleaseRequest<'a> {
     pub network_alias: Option<&'a str>,
     pub compose_service: Option<&'a str>,
     pub components: &'a [ManifestComponent],
+    pub sqlite_volume: Option<(&'a str, &'a str)>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +181,10 @@ pub async fn stage_release(
         None
     };
 
+    if let Some((vol_name, mount_dir)) = req.sqlite_volume {
+        validate_sqlite_volume_pair(vol_name, mount_dir)?;
+    }
+
     let mut logs = Vec::new();
     let detected = if !req.components.is_empty() {
         "compose".to_owned()
@@ -201,15 +206,19 @@ pub async fn stage_release(
             req.components,
             has_env_file,
             effective_alias.as_deref(),
+            req.sqlite_volume,
         );
         validate_compose_security(&compose)?;
         fs::write(release_dir.join(GENERATED_COMPOSE_FILE), compose).map_err(io_err)?;
         logs.push(format!(
-            "[stage] generated multi-part {GENERATED_COMPOSE_FILE} ({} component(s){})",
+            "[stage] generated multi-part {GENERATED_COMPOSE_FILE} ({} component(s){}{})",
             req.components.len(),
             effective_alias
                 .as_deref()
                 .map(|a| format!(", network={SHARED_DOCKER_NETWORK}, alias={a}"))
+                .unwrap_or_default(),
+            req.sqlite_volume
+                .map(|(v, m)| format!(", sqlite_vol={v}:{m}"))
                 .unwrap_or_default()
         ));
     } else {
@@ -230,19 +239,23 @@ pub async fn stage_release(
                 validate_compose_security(&content)?;
                 logs.push(format!("[stage] validated compose policy for {cf}"));
 
-                if let Some(alias) = effective_alias.as_deref() {
+                if effective_alias.is_some() || req.sqlite_volume.is_some() {
                     let services = extract_compose_services(&content);
                     if services.is_empty() {
                         return Err(RpcError {
                             code: RpcErrorCode::InvalidRequest,
                             message: format!(
-                                "shared_network enabled but no services were found in compose file '{cf}'"
+                                "compose override requested but no services were found in compose file '{cf}'"
                             ),
                         });
                     }
                     let primary = select_primary_service(&services, req.compose_service)?;
-                    let override_yaml =
-                        generate_compose_network_override(&services, &primary, alias);
+                    let override_yaml = generate_compose_runtime_override(
+                        &services,
+                        &primary,
+                        effective_alias.as_deref(),
+                        req.sqlite_volume,
+                    );
                     validate_compose_security(&override_yaml)?;
                     fs::write(
                         release_dir.join(GENERATED_NETWORK_OVERRIDE_FILE),
@@ -250,8 +263,15 @@ pub async fn stage_release(
                     )
                     .map_err(io_err)?;
                     logs.push(format!(
-                    "[stage] generated {GENERATED_NETWORK_OVERRIDE_FILE} (network={SHARED_DOCKER_NETWORK}, primary={primary}, alias={alias})"
-                ));
+                        "[stage] generated {GENERATED_NETWORK_OVERRIDE_FILE} (primary={primary}{}{})",
+                        effective_alias
+                            .as_deref()
+                            .map(|a| format!(", network={SHARED_DOCKER_NETWORK}, alias={a}"))
+                            .unwrap_or_default(),
+                        req.sqlite_volume
+                            .map(|(v, m)| format!(", sqlite_vol={v}:{m}"))
+                            .unwrap_or_default()
+                    ));
                 }
             }
             "docker" => {
@@ -281,16 +301,20 @@ pub async fn stage_release(
                     has_env_file,
                     true,
                     effective_alias.as_deref(),
+                    req.sqlite_volume,
                 );
                 validate_compose_security(&compose)?;
                 fs::write(release_dir.join(GENERATED_COMPOSE_FILE), compose).map_err(io_err)?;
                 logs.push(format!(
-                "[stage] generated {GENERATED_COMPOSE_FILE} (127.0.0.1:{host_port} -> {host_port}{})",
-                effective_alias
-                    .as_deref()
-                    .map(|a| format!(", network={SHARED_DOCKER_NETWORK}, alias={a}"))
-                    .unwrap_or_default()
-            ));
+                    "[stage] generated {GENERATED_COMPOSE_FILE} (127.0.0.1:{host_port} -> {host_port}{}{})",
+                    effective_alias
+                        .as_deref()
+                        .map(|a| format!(", network={SHARED_DOCKER_NETWORK}, alias={a}"))
+                        .unwrap_or_default(),
+                    req.sqlite_volume
+                        .map(|(v, m)| format!(", sqlite_vol={v}:{m}"))
+                        .unwrap_or_default()
+                ));
             }
             "static" => {
                 let df = "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\n";
@@ -304,6 +328,7 @@ pub async fn stage_release(
                     false,
                     false,
                     effective_alias.as_deref(),
+                    None,
                 );
                 validate_compose_security(&compose)?;
                 fs::write(release_dir.join(GENERATED_COMPOSE_FILE), compose).map_err(io_err)?;
@@ -434,7 +459,11 @@ pub async fn activate_release(
         let compose_project = format!("rustops-{}", req.project_slug);
         let network_override = release_dir.join(GENERATED_NETWORK_OVERRIDE_FILE);
         let has_network_override = network_override.is_file() && cf_rel != GENERATED_COMPOSE_FILE;
-        if has_network_override || content.contains(SHARED_DOCKER_NETWORK) {
+        let override_uses_shared = has_network_override
+            && fs::read_to_string(&network_override)
+                .map(|s| s.contains(SHARED_DOCKER_NETWORK))
+                .unwrap_or(false);
+        if override_uses_shared || content.contains(SHARED_DOCKER_NETWORK) {
             let created_net = crate::infra::ensure_shared_network().await?;
             runtime_logs.push(format!(
                 "[activate] ensured shared Docker network {SHARED_DOCKER_NETWORK} (created={created_net})"
@@ -686,14 +715,44 @@ fn generate_node_dockerfile(release_dir: &Path, port: u16) -> String {
     )
 }
 
+fn validate_sqlite_volume_pair(vol_name: &str, mount_dir: &str) -> Result<(), RpcError> {
+    if vol_name.is_empty()
+        || vol_name.len() > 63
+        || !vol_name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+    {
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: format!("invalid sqlite volume name '{vol_name}'"),
+        });
+    }
+    if !mount_dir.starts_with('/')
+        || mount_dir == "/"
+        || mount_dir.contains("..")
+        || mount_dir.contains('\0')
+        || mount_dir.contains("docker.sock")
+        || mount_dir
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: format!("invalid sqlite mount directory '{mount_dir}'"),
+        });
+    }
+    Ok(())
+}
+
 /// Generates a multi-part Compose stack (`docker-compose.rustops.yml`) from validated
 /// `ManifestComponent` definitions (build or image services, named volumes, depends_on,
-/// loopback port bindings, and optional `rustops-shared` network with alias on primary).
+/// loopback port bindings, optional persistent SQLite volume, and optional `rustops-shared` network).
 pub fn generate_compose_for_components(
     slug: &str,
     components: &[ManifestComponent],
     has_env_file: bool,
     shared_network_alias: Option<&str>,
+    sqlite_volume: Option<(&str, &str)>,
 ) -> String {
     let primary_name = components
         .iter()
@@ -706,7 +765,7 @@ pub fn generate_compose_for_components(
         .map(|c| c.name.trim().to_owned())
         .unwrap_or_else(|| components[0].name.trim().to_owned());
 
-    let mut named_volumes: Vec<String> = Vec::new();
+    let mut named_volumes: Vec<(String, bool)> = Vec::new();
     let mut out = String::from("services:\n");
 
     for comp in components {
@@ -760,16 +819,27 @@ pub fn generate_compose_for_components(
             let json_cmd = serde_json::to_string(&comp.command).unwrap_or_else(|_| "[]".to_owned());
             out.push_str(&format!("    command: {json_cmd}\n"));
         }
-        if !comp.volumes.is_empty() {
+        let attach_sqlite = name == primary_name && sqlite_volume.is_some();
+        if !comp.volumes.is_empty() || attach_sqlite {
             out.push_str("    volumes:\n");
             for v in &comp.volumes {
                 let trimmed = v.trim();
                 if let Some((vol_name, _)) = trimmed.split_once(':')
-                    && !named_volumes.iter().any(|existing| existing == vol_name)
+                    && !named_volumes
+                        .iter()
+                        .any(|(existing, _)| existing == vol_name)
                 {
-                    named_volumes.push(vol_name.to_owned());
+                    named_volumes.push((vol_name.to_owned(), false));
                 }
                 out.push_str(&format!("      - \"{trimmed}\"\n"));
+            }
+            if let Some((sq_vol, sq_dir)) = sqlite_volume
+                && name == primary_name
+            {
+                if !named_volumes.iter().any(|(existing, _)| existing == sq_vol) {
+                    named_volumes.push((sq_vol.to_owned(), true));
+                }
+                out.push_str(&format!("      - \"{sq_vol}:{sq_dir}\"\n"));
             }
         }
         if !comp.depends_on.is_empty() {
@@ -792,8 +862,12 @@ pub fn generate_compose_for_components(
 
     if !named_volumes.is_empty() {
         out.push_str("\nvolumes:\n");
-        for v in &named_volumes {
-            out.push_str(&format!("  {v}:\n"));
+        for (v, explicit_name) in &named_volumes {
+            if *explicit_name {
+                out.push_str(&format!("  {v}:\n    name: {v}\n"));
+            } else {
+                out.push_str(&format!("  {v}:\n"));
+            }
         }
     }
     if shared_network_alias.is_some() {
@@ -805,6 +879,7 @@ pub fn generate_compose_for_components(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn generate_compose_for_dockerfile(
     slug: &str,
     dockerfile: &str,
@@ -813,6 +888,7 @@ fn generate_compose_for_dockerfile(
     has_env_file: bool,
     pass_port_env: bool,
     shared_network_alias: Option<&str>,
+    sqlite_volume: Option<(&str, &str)>,
 ) -> String {
     let env_file_block = if has_env_file {
         "    env_file:\n      - .env\n"
@@ -824,6 +900,13 @@ fn generate_compose_for_dockerfile(
     } else {
         String::new()
     };
+    let (service_vol_block, top_vol_block) = match sqlite_volume {
+        Some((vol, dir)) => (
+            format!("    volumes:\n      - \"{vol}:{dir}\"\n"),
+            format!("\nvolumes:\n  {vol}:\n    name: {vol}\n"),
+        ),
+        None => (String::new(), String::new()),
+    };
     let (service_net_block, top_net_block) = match shared_network_alias {
         Some(alias) => (
             format!(
@@ -834,7 +917,7 @@ fn generate_compose_for_dockerfile(
         None => (String::new(), String::new()),
     };
     format!(
-        "services:\n  app:\n    container_name: rustops-app-{slug}\n    build:\n      context: .\n      dockerfile: {dockerfile}\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:{host_port}:{container_port}\"\n{env_file_block}{port_env_block}{service_net_block}{top_net_block}"
+        "services:\n  app:\n    container_name: rustops-app-{slug}\n    build:\n      context: .\n      dockerfile: {dockerfile}\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:{host_port}:{container_port}\"\n{env_file_block}{port_env_block}{service_vol_block}{service_net_block}{top_vol_block}{top_net_block}"
     )
 }
 
@@ -922,29 +1005,55 @@ fn select_primary_service(
     Ok(services[0].clone())
 }
 
-/// Generates a non-invasive Compose override file that attaches all stack services to
-/// `rustops-shared` while keeping their `default` intra-stack network and assigning the
-/// project's DNS alias to the primary service.
+/// Generates a non-invasive Compose override file that attaches stack services to
+/// `rustops-shared` (when requested) and/or mounts a persistent SQLite named volume on primary.
+pub fn generate_compose_runtime_override(
+    services: &[String],
+    primary: &str,
+    shared_alias: Option<&str>,
+    sqlite_volume: Option<(&str, &str)>,
+) -> String {
+    let mut out = String::from("services:\n");
+    for svc in services {
+        let needs_net = shared_alias.is_some();
+        let needs_vol = svc == primary && sqlite_volume.is_some();
+        if !needs_net && !needs_vol {
+            continue;
+        }
+        out.push_str(&format!("  {svc}:\n"));
+        if let Some((vol, dir)) = sqlite_volume
+            && svc == primary
+        {
+            out.push_str(&format!("    volumes:\n      - \"{vol}:{dir}\"\n"));
+        }
+        if let Some(alias) = shared_alias {
+            out.push_str("    networks:\n      default: {}\n");
+            if svc == primary {
+                out.push_str(&format!(
+                    "      {SHARED_DOCKER_NETWORK}:\n        aliases:\n          - {alias}\n"
+                ));
+            } else {
+                out.push_str(&format!("      {SHARED_DOCKER_NETWORK}: {{}}\n"));
+            }
+        }
+    }
+    if let Some((vol, _)) = sqlite_volume {
+        out.push_str(&format!("\nvolumes:\n  {vol}:\n    name: {vol}\n"));
+    }
+    if shared_alias.is_some() {
+        out.push_str(&format!(
+            "\nnetworks:\n  {SHARED_DOCKER_NETWORK}:\n    external: true\n"
+        ));
+    }
+    out
+}
+
 pub fn generate_compose_network_override(
     services: &[String],
     primary: &str,
     alias: &str,
 ) -> String {
-    let mut out = String::from("services:\n");
-    for svc in services {
-        out.push_str(&format!("  {svc}:\n    networks:\n      default: {{}}\n"));
-        if svc == primary {
-            out.push_str(&format!(
-                "      {SHARED_DOCKER_NETWORK}:\n        aliases:\n          - {alias}\n"
-            ));
-        } else {
-            out.push_str(&format!("      {SHARED_DOCKER_NETWORK}: {{}}\n"));
-        }
-    }
-    out.push_str(&format!(
-        "\nnetworks:\n  {SHARED_DOCKER_NETWORK}:\n    external: true\n"
-    ));
-    out
+    generate_compose_runtime_override(services, primary, Some(alias), None)
 }
 
 pub(crate) fn resolve_writable_docker_home() -> PathBuf {
@@ -1028,8 +1137,16 @@ mod tests {
 
     #[test]
     fn generated_compose_passes_security_policy_and_binds_loopback() {
-        let yaml =
-            generate_compose_for_dockerfile("demo", "Dockerfile", 3000, 3000, true, true, None);
+        let yaml = generate_compose_for_dockerfile(
+            "demo",
+            "Dockerfile",
+            3000,
+            3000,
+            true,
+            true,
+            None,
+            None,
+        );
         assert!(validate_compose_security(&yaml).is_ok());
         assert!(yaml.contains("127.0.0.1:3000:3000"));
         assert!(yaml.contains("env_file:"));
@@ -1043,12 +1160,17 @@ mod tests {
             true,
             true,
             Some("self"),
+            Some(("rustops_sqlite_self", "/data")),
         );
         assert!(validate_compose_security(&shared_yaml).is_ok());
         assert!(shared_yaml.contains("default: {}"));
         assert!(shared_yaml.contains("rustops-shared:"));
         assert!(shared_yaml.contains("aliases:\n          - self"));
         assert!(shared_yaml.contains("external: true"));
+        assert!(shared_yaml.contains("\"rustops_sqlite_self:/data\""));
+        assert!(
+            shared_yaml.contains("volumes:\n  rustops_sqlite_self:\n    name: rustops_sqlite_self")
+        );
     }
 
     #[test]
@@ -1124,13 +1246,21 @@ networks:
                 ..Default::default()
             },
         ];
-        let yaml = generate_compose_for_components("drive", &components, true, Some("drive"));
+        let yaml = generate_compose_for_components(
+            "drive",
+            &components,
+            true,
+            Some("drive"),
+            Some(("rustops_sqlite_drive", "/data")),
+        );
         assert!(validate_compose_security(&yaml).is_ok());
         assert!(yaml.contains("container_name: rustops-app-drive-api"));
         assert!(yaml.contains("127.0.0.1:4000:4000"));
         assert!(yaml.contains("image: redis:7-alpine"));
         assert!(yaml.contains("command: [\"node\",\"dist/worker.js\"]"));
-        assert!(yaml.contains("volumes:\n  uploads:\n"));
+        assert!(yaml.contains(
+            "volumes:\n  uploads:\n  rustops_sqlite_drive:\n    name: rustops_sqlite_drive\n"
+        ));
         assert!(yaml.contains("aliases:\n          - drive\n"));
         assert!(yaml.contains("networks:\n  rustops-shared:\n    external: true\n"));
     }

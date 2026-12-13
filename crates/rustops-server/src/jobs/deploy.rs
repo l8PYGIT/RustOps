@@ -8,6 +8,7 @@ use rustops_protocol::{
     AgentOperation, AgentResponse, HealthcheckKind, NginxSiteSpec, NginxSslMode, PROTOCOL_VERSION,
     PostgresMode, ProjectManifest, RpcError, RpcErrorCode, RpcRequestEnvelope,
     SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, validate_network_alias,
+    validate_sqlite_container_path,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -285,7 +286,7 @@ pub async fn execute_deploy(
                 .unwrap_or("DATABASE_URL")
                 .to_owned(),
         )),
-        "none" | "external" => None,
+        "none" | "external" | "sqlite" => None,
         _ => loaded_manifest
             .as_ref()
             .and_then(ProjectManifest::postgres_spec)
@@ -339,6 +340,72 @@ pub async fn execute_deploy(
                     Some(&safe_log),
                 )
                 .await;
+            }
+        }
+    }
+
+    // 2c-sqlite. Resolve persistent SQLite volume + default env injection when sqlite mode is active.
+    let desired_sqlite: Option<(String, String)> = if project.db_mode == "sqlite" {
+        let key = project
+            .db_env_key
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DATABASE_URL")
+            .to_owned();
+        let path_from_env = env_vars
+            .iter()
+            .find(|(k, _)| k == &key)
+            .and_then(|(_, v)| extract_sqlite_path_from_value(v));
+        let path = path_from_env
+            .or_else(|| {
+                loaded_manifest
+                    .as_ref()
+                    .and_then(ProjectManifest::sqlite_spec)
+                    .map(|(_, p)| p.to_owned())
+            })
+            .unwrap_or_else(|| "/data/app.db".to_owned());
+        Some((key, path))
+    } else if project.db_mode == "auto" {
+        loaded_manifest
+            .as_ref()
+            .and_then(ProjectManifest::sqlite_spec)
+            .map(|(k, p)| {
+                let effective_key = project
+                    .db_env_key
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(k)
+                    .to_owned();
+                (effective_key, p.to_owned())
+            })
+    } else {
+        None
+    };
+
+    let mut effective_sqlite_volume: Option<(String, String)> = None;
+    if let Some((env_key, db_path)) = desired_sqlite {
+        match validate_sqlite_container_path(&db_path) {
+            Ok(mount_dir) => {
+                let vol_name = derive_sqlite_volume_name(&project.slug);
+                if !env_vars.iter().any(|(k, _)| k == &env_key) {
+                    let default_val = if env_key.ends_with("_URL") {
+                        format!("file:{db_path}")
+                    } else {
+                        db_path.clone()
+                    };
+                    SecretRepo::upsert(&db.writer, cipher, &project.id, &env_key, &default_val)
+                        .await?;
+                    env_vars.push((env_key.clone(), default_val));
+                }
+                combined_logs.push(format!(
+                    "[services] persistent SQLite volume {vol_name}:{mount_dir} ready -> {env_key}"
+                ));
+                effective_sqlite_volume = Some((vol_name, mount_dir));
+            }
+            Err(msg) => {
+                combined_logs.push(format!("[services] ERROR: {msg}"));
+                let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+                return fail_deploy(db, events, &payload.deployment_id, msg, Some(&safe_log)).await;
             }
         }
     }
@@ -556,6 +623,7 @@ pub async fn execute_deploy(
                 network_alias: effective_network_alias,
                 compose_service: effective_compose_service.clone(),
                 components: effective_components,
+                sqlite_volume: effective_sqlite_volume,
             },
         })
         .await;
@@ -1313,6 +1381,41 @@ pub async fn provision_managed_postgres_for_project(
             secret_values,
         )),
         Err(err) => Err(redact_log_line(&err.to_string(), secret_values)),
+    }
+}
+
+/// Deterministic named Docker volume for persistent SQLite storage (`rustops_sqlite_<slug>`).
+pub fn derive_sqlite_volume_name(project_slug: &str) -> String {
+    let clean: String = project_slug
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_matches('_');
+    let label = if trimmed.is_empty() { "app" } else { trimmed };
+    let truncated: String = label.chars().take(48).collect();
+    format!("rustops_sqlite_{truncated}")
+}
+
+fn extract_sqlite_path_from_value(val: &str) -> Option<String> {
+    let v = val.trim();
+    let raw_path = v
+        .strip_prefix("sqlite+aiosqlite:///")
+        .or_else(|| v.strip_prefix("sqlite:///"))
+        .or_else(|| v.strip_prefix("file:"))
+        .unwrap_or(v);
+    let clean = raw_path.split('?').next().unwrap_or(raw_path).trim();
+    if clean.starts_with('/') {
+        Some(clean.to_owned())
+    } else {
+        None
     }
 }
 

@@ -81,10 +81,12 @@
         return 'Shared PostgreSQL (rustops-postgres)';
       case 'dedicated_postgres':
         return `Dedicated PostgreSQL (rustops-pg-${project.slug.replace(/_/g, '-')})`;
+      case 'sqlite':
+        return `SQLite (volume rustops_sqlite_${project.slug.replace(/-/g, '_')})`;
       case 'external':
         return 'External Database URL';
       case 'none':
-        return 'None / SQLite';
+        return 'No Database (Stateless)';
       default:
         return 'Auto (follows rustops.toml)';
     }

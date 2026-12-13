@@ -1051,6 +1051,71 @@ async fn database_wizard_dedicated_pg_multipart_stack_migrations_and_infra_api_w
     assert_eq!(st, StatusCode::OK, "restore: {rest}");
     assert_eq!(rest["restored"], true);
 
+    // 6. SQLite mode via Database Wizard mounts persistent volume and injects connection value
+    let bot_repo = create_real_git_repo(&tmp.path().join("sqlite-bot")).await;
+    let (st, _) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "notes-bot",
+            "name": "Notes Bot",
+            "repository_url": bot_repo,
+            "branch": "main",
+            "runtime": "auto"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, sq_wiz) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/notes-bot/database/apply",
+        Some(json!({
+            "db_mode": "sqlite",
+            "db_env_key": "DATABASE_URL",
+            "sqlite_path": "/data/notes.db",
+            "sqlite_value": "file:/data/notes.db",
+            "shared_network": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "sqlite wizard: {sq_wiz}");
+    assert_eq!(sq_wiz["project"]["db_mode"], "sqlite");
+    assert_eq!(sq_wiz["provisioned"]["volume"], "rustops_sqlite_notes_bot");
+
+    let (st, dep_sq_resp) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/notes-bot/deploy",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let dep_sq = wait_for_deployment(&app, dep_sq_resp["deployment_id"].as_str().unwrap()).await;
+    assert_eq!(dep_sq["state"], "succeeded", "sqlite deploy: {dep_sq}");
+
+    let sqlite_vols: Vec<Option<(String, String)>> = agent
+        .calls()
+        .into_iter()
+        .filter_map(|env| match env.operation {
+            AgentOperation::StageRelease {
+                project_slug,
+                sqlite_volume,
+                ..
+            } if project_slug == "notes-bot" => Some(sqlite_volume),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sqlite_vols,
+        vec![Some((
+            "rustops_sqlite_notes_bot".to_owned(),
+            "/data".to_owned()
+        ))]
+    );
+
     shutdown.cancel();
     let _ = handle.await;
 }

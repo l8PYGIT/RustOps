@@ -10,7 +10,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rustops_protocol::{
     AgentOperation, AgentResponse, PROTOCOL_VERSION, PostgresMode, RpcErrorCode,
-    RpcRequestEnvelope, validate_network_alias,
+    RpcRequestEnvelope, validate_network_alias, validate_sqlite_container_path,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -18,7 +18,9 @@ use serde_json::json;
 use crate::api::{ApiError, AppState, RequestId, publish_audit_event};
 use crate::auth::Actor;
 use crate::db::{AuditRepo, NewAuditEntry, ProjectRepo, SecretRepo, UpdateProject};
-use crate::jobs::deploy::{derive_managed_pg_ident, provision_managed_postgres_for_project};
+use crate::jobs::deploy::{
+    derive_managed_pg_ident, derive_sqlite_volume_name, provision_managed_postgres_for_project,
+};
 use crate::redact::redact_log_line;
 
 #[derive(Debug, Deserialize)]
@@ -44,6 +46,10 @@ pub struct ApplyDatabaseWizardRequest {
     #[serde(default)]
     pub external_url: Option<String>,
     #[serde(default)]
+    pub sqlite_path: Option<String>,
+    #[serde(default)]
+    pub sqlite_value: Option<String>,
+    #[serde(default)]
     pub shared_network: Option<bool>,
     #[serde(default)]
     pub network_alias: Option<String>,
@@ -64,10 +70,12 @@ pub struct RunMigrationRequest {
 pub fn validate_db_mode(raw: &str) -> Result<String, &'static str> {
     let clean = raw.trim().to_ascii_lowercase();
     match clean.as_str() {
-        "auto" | "none" | "shared_postgres" | "dedicated_postgres" | "external" => Ok(clean),
-        _ => {
-            Err("db_mode must be one of: auto, none, shared_postgres, dedicated_postgres, external")
+        "auto" | "none" | "shared_postgres" | "dedicated_postgres" | "sqlite" | "external" => {
+            Ok(clean)
         }
+        _ => Err(
+            "db_mode must be one of: auto, none, shared_postgres, dedicated_postgres, sqlite, external",
+        ),
     }
 }
 
@@ -478,7 +486,49 @@ pub async fn apply_project_database_wizard(
         .to_owned();
     let mut provisioned_summary = serde_json::Value::Null;
 
-    if db_mode == "external"
+    if db_mode == "sqlite" {
+        let sq_path = req
+            .sqlite_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/data/app.db");
+        let mount_dir = validate_sqlite_container_path(sq_path)
+            .map_err(|msg| ApiError::bad_request(&request_id, msg))?;
+        let sq_val = req
+            .sqlite_value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if env_key.ends_with("_URL") {
+                    format!("file:{sq_path}")
+                } else {
+                    sq_path.to_owned()
+                }
+            });
+        SecretRepo::upsert(
+            &state.db.writer,
+            &state.cipher,
+            &updated.id,
+            &env_key,
+            &sq_val,
+        )
+        .await
+        .map_err(|err| {
+            ApiError::internal(&request_id, format!("failed saving sqlite env var: {err}"))
+        })?;
+        let vol_name = derive_sqlite_volume_name(&updated.slug);
+        provisioned_summary = json!({
+            "mode": "sqlite",
+            "env_key": env_key,
+            "volume": vol_name,
+            "mount_dir": mount_dir,
+            "path": sq_path,
+            "detail": format!("Configured persistent SQLite volume {vol_name}:{mount_dir} -> {env_key}"),
+        });
+    } else if db_mode == "external"
         && let Some(ext_url) = req
             .external_url
             .as_deref()
