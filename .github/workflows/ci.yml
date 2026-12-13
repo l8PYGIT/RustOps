@@ -68,4 +68,4 @@ jobs:
           ! cargo tree -p rustops-agent | grep -E '\b(sqlx|axum|rust-embed|argon2|chacha20poly1305|hmac)\b'
           ! cargo tree -p rustops-server | grep -E '\b(bollard|zbus)\b'
       - name: Validate installer shell syntax
-        run: bash -n packaging/install.sh
+        run: bash -n install.sh packaging/install.sh

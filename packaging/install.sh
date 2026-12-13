@@ -58,7 +58,7 @@ SEARCH_DIRS=()
 if [[ -n "${RUSTOPS_BUILD_DIR:-}" ]]; then
   SEARCH_DIRS+=("${RUSTOPS_BUILD_DIR}")
 fi
-SEARCH_DIRS+=("${REPO_ROOT}/target/release" "${REPO_ROOT}/target/debug")
+SEARCH_DIRS+=("${REPO_ROOT}/target/release" "${REPO_ROOT}/target/debug" "${REPO_ROOT}")
 
 install_binary() {
   local name="$1"
@@ -96,5 +96,5 @@ fi
 
 echo "RustOps installation directories and configuration verified."
 echo "Next steps:"
-echo "  1. Create an admin user: sudo -u rustops ${BIN_DEST}/rustops init-admin --username admin"
+echo "  1. Create an admin user: sudo -u rustops ${BIN_DEST}/rustops-server init-admin --username admin"
 echo "  2. Enable & start services: sudo systemctl enable --now rustops-agent.service rustops.service"

@@ -89,6 +89,45 @@ flowchart TD
 
 ## Quick Start
 
+### One-Line Install (Linux `x86_64`)
+
+Downloads the latest GitHub Release archive, verifies its `SHA256SUMS.txt` digest, creates the unprivileged `rustops` user and directories, installs binaries + systemd units, and never touches existing Nginx, Docker, or firewall configs:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/l8PYGIT/RustOps/main/install.sh | sudo bash
+```
+
+Pin a specific release version:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/l8PYGIT/RustOps/main/install.sh | sudo RUSTOPS_VERSION=v1.0.0 bash
+```
+
+Prefer inspecting before running?
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/l8PYGIT/RustOps/main/install.sh -o install-rustops.sh
+less install-rustops.sh
+sudo bash install-rustops.sh
+```
+
+Then complete initial setup:
+
+```bash
+# 1. Review & configure allowed adoption boundaries
+sudo nano /etc/rustops/policy.toml
+
+# 2. Create initial admin user (no default password exists)
+sudo -u rustops /usr/local/bin/rustops-server init-admin --username admin
+
+# 3. Enable and start services
+sudo systemctl enable --now rustops-agent.service rustops.service
+
+# 4. Access the Web UI safely over an SSH tunnel (bound to 127.0.0.1:8440 by default)
+ssh -L 8440:127.0.0.1:8440 user@your-server
+# Open http://127.0.0.1:8440
+```
+
 ### Build from Source
 
 Requires Rust (`edition = "2024"`), Node 22+, and `pnpm` 10+:
@@ -100,26 +139,9 @@ pnpm --dir web check && pnpm --dir web build
 
 # 2. Build optimized release binaries
 cargo build --release --workspace
-```
 
-### Install on Ubuntu 24.04 / Debian 12+
-
-```bash
-# 1. Run idempotent installer (never modifies existing Nginx, Docker, or firewall configs)
+# 3. Run local idempotent installer
 sudo ./packaging/install.sh
-
-# 2. Review & configure allowed adoption boundaries
-sudo nano /etc/rustops/policy.toml
-
-# 3. Create initial admin user (no default password exists)
-sudo -u rustops /usr/local/bin/rustops-server init-admin --username admin
-
-# 4. Enable and start services
-sudo systemctl enable --now rustops-agent.service rustops.service
-
-# 5. Access the Web UI safely over an SSH tunnel (bound to 127.0.0.1:8440 by default)
-ssh -L 8440:127.0.0.1:8440 user@your-server
-# Open http://127.0.0.1:8440
 ```
 
 ### Operator CLI
@@ -150,7 +172,7 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 pnpm --dir web check && pnpm --dir web build
-bash -n packaging/install.sh
+bash -n install.sh packaging/install.sh
 ```
 
 ## Documentation
