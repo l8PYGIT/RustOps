@@ -1,0 +1,1294 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import {
+    ApiClientError,
+    createDomain,
+    createProject,
+    deleteProject,
+    deleteProjectSecret,
+    formatTimestamp,
+    generateWebhookSecret,
+    getProject,
+    isAbortError,
+    listProjects,
+    rollbackDeployment,
+    setProjectSecret,
+    triggerDeploy,
+    updateProject,
+    type ProjectDetailResponse,
+    type ProjectView,
+    type SseSubscribe,
+  } from '../lib/api';
+
+  interface Props {
+    subscribeSse: SseSubscribe;
+  }
+
+  let { subscribeSse }: Props = $props();
+
+  type ViewState = 'loading' | 'error' | 'empty' | 'synced';
+  type DetailTab = 'deployments' | 'env' | 'git' | 'domains';
+
+  let viewState = $state<ViewState>('loading');
+  let projects = $state<ProjectView[]>([]);
+  let errorMessage = $state<string | null>(null);
+  let feedback = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  // Create form state
+  let showCreateForm = $state(false);
+  let creating = $state(false);
+  let formName = $state('');
+  let formSlug = $state('');
+  let slugTouched = $state(false);
+  let formRepo = $state('');
+  let formBranch = $state('main');
+  let formRuntime = $state('auto');
+  let formPort = $state<string | number>('3000');
+  let formHealthPath = $state('');
+  let formWorkingDir = $state('');
+  let formGitToken = $state('');
+  let formAutoDeploy = $state(false);
+
+  // Project Detail state
+  let selectedSlug = $state<string | null>(null);
+  let detailState = $state<'loading' | 'error' | 'synced'>('loading');
+  let detail = $state<ProjectDetailResponse | null>(null);
+  let detailError = $state<string | null>(null);
+  let activeTab = $state<DetailTab>('deployments');
+  let deploying = $state(false);
+  let expandedLogId = $state<string | null>(null);
+  let confirmDelete = $state(false);
+  let deleting = $state(false);
+
+  // Env vars form state
+  let envKey = $state('');
+  let envValue = $state('');
+  let savingEnv = $state(false);
+
+  // Git & Webhook settings state
+  let editRepo = $state('');
+  let editBranch = $state('main');
+  let editRuntime = $state('auto');
+  let editPort = $state<string | number>('');
+  let editHealthPath = $state('');
+  let editAutoDeploy = $state(false);
+  let editGitToken = $state('');
+  let savingSettings = $state(false);
+  let generatingWebhook = $state(false);
+  let revealedWebhookSecret = $state<string | null>(null);
+  let copiedText = $state<string | null>(null);
+
+  // Domain attach form state
+  let domainName = $state('');
+  let domainUpstream = $state('http://127.0.0.1:3000');
+  let domainSsl = $state(false);
+  let applyingDomain = $state(false);
+
+  let listController: AbortController | null = null;
+  let detailController: AbortController | null = null;
+  let listSeq = 0;
+  let detailSeq = 0;
+
+  function slugify(raw: string): string {
+    return raw
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 64);
+  }
+
+  function handleNameInput(value: string) {
+    formName = value;
+    if (!slugTouched) {
+      formSlug = slugify(value);
+    }
+  }
+
+  async function loadProjects(silent = false) {
+    listController?.abort();
+    const controller = new AbortController();
+    listController = controller;
+    const seq = ++listSeq;
+
+    if (!silent) {
+      viewState = 'loading';
+      errorMessage = null;
+    }
+
+    try {
+      const res = await listProjects(controller.signal);
+      if (seq !== listSeq) return;
+      projects = res.projects;
+      viewState = res.projects.length === 0 ? 'empty' : 'synced';
+    } catch (err) {
+      if (isAbortError(err) || seq !== listSeq) return;
+      if (err instanceof ApiClientError && err.status === 401) return;
+      errorMessage = err instanceof Error ? err.message : 'Failed to load projects.';
+      viewState = 'error';
+    }
+  }
+
+  async function openProject(slug: string, silent = false) {
+    selectedSlug = slug;
+    detailController?.abort();
+    const controller = new AbortController();
+    detailController = controller;
+    const seq = ++detailSeq;
+
+    if (!silent) {
+      detailState = 'loading';
+      detailError = null;
+      confirmDelete = false;
+      revealedWebhookSecret = null;
+    }
+
+    try {
+      const res = await getProject(slug, controller.signal);
+      if (seq !== detailSeq) return;
+      detail = res;
+      editRepo = res.project.repository_url ?? '';
+      editBranch = res.project.branch ?? 'main';
+      editRuntime = res.project.runtime ?? 'auto';
+      editPort = res.project.port ? String(res.project.port) : '';
+      editHealthPath = res.project.healthcheck_path ?? '';
+      editAutoDeploy = res.project.auto_deploy;
+      editGitToken = '';
+      if (!domainName) {
+        domainUpstream = `http://127.0.0.1:${res.project.port ?? 3000}`;
+      }
+      detailState = 'synced';
+    } catch (err) {
+      if (isAbortError(err) || seq !== detailSeq) return;
+      if (err instanceof ApiClientError && err.status === 401) return;
+      detailError = err instanceof Error ? err.message : 'Failed to load project.';
+      detailState = 'error';
+    }
+  }
+
+  function closeDetail() {
+    selectedSlug = null;
+    detail = null;
+    confirmDelete = false;
+    revealedWebhookSecret = null;
+    void loadProjects(true);
+  }
+
+  async function handleCreateProject(event: SubmitEvent) {
+    event.preventDefault();
+    if (creating) return;
+    creating = true;
+    feedback = null;
+
+    try {
+      const trimmedPort = String(formPort ?? '').trim();
+      const portNum = trimmedPort ? Number.parseInt(trimmedPort, 10) : undefined;
+      if (portNum !== undefined && (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535)) {
+        feedback = { kind: 'err', text: 'Port must be a number between 1 and 65535.' };
+        return;
+      }
+
+      const res = await createProject({
+        name: formName.trim(),
+        slug: (formSlug.trim() || slugify(formName)).toLowerCase(),
+        repository_url: formRepo.trim() || undefined,
+        branch: formBranch.trim() || 'main',
+        runtime: formRuntime,
+        port: portNum,
+        healthcheck_path: formHealthPath.trim() || undefined,
+        working_dir: formWorkingDir.trim() || undefined,
+        git_token: formGitToken.trim() || undefined,
+        auto_deploy: formAutoDeploy,
+      });
+
+      feedback = {
+        kind: 'ok',
+        text: `Project '${res.project.name}' created. Click Deploy Now to clone & start it.`,
+      };
+      showCreateForm = false;
+      formName = '';
+      formSlug = '';
+      slugTouched = false;
+      formRepo = '';
+      formBranch = 'main';
+      formRuntime = 'auto';
+      formPort = '3000';
+      formHealthPath = '';
+      formWorkingDir = '';
+      formGitToken = '';
+      formAutoDeploy = false;
+
+      await loadProjects(true);
+      await openProject(res.project.slug);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to create project.',
+      };
+    } finally {
+      creating = false;
+    }
+  }
+
+  async function handleDeploy(slug: string) {
+    if (deploying) return;
+    deploying = true;
+    feedback = null;
+    try {
+      const res = await triggerDeploy(slug);
+      feedback = {
+        kind: 'ok',
+        text: `Deployment ${res.deployment_id} queued (job ${res.job_id}).`,
+      };
+      if (selectedSlug === slug) {
+        activeTab = 'deployments';
+        await openProject(slug, true);
+      }
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to trigger deployment.',
+      };
+    } finally {
+      deploying = false;
+    }
+  }
+
+  async function handleRollback(deploymentId: string) {
+    if (!selectedSlug) return;
+    feedback = null;
+    try {
+      const res = await rollbackDeployment(deploymentId);
+      feedback = { kind: 'ok', text: `Rollback queued (job ${res.job_id}).` };
+      await openProject(selectedSlug, true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Rollback failed.',
+      };
+    }
+  }
+
+  async function handleAddEnv(event: SubmitEvent) {
+    event.preventDefault();
+    if (!selectedSlug || savingEnv) return;
+    savingEnv = true;
+    feedback = null;
+    try {
+      await setProjectSecret(selectedSlug, envKey.trim().toUpperCase(), envValue);
+      feedback = { kind: 'ok', text: `Encrypted secret ${envKey.trim().toUpperCase()} saved.` };
+      envKey = '';
+      envValue = '';
+      await openProject(selectedSlug, true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to save secret.',
+      };
+    } finally {
+      savingEnv = false;
+    }
+  }
+
+  async function handleDeleteEnv(key: string) {
+    if (!selectedSlug) return;
+    feedback = null;
+    try {
+      await deleteProjectSecret(selectedSlug, key);
+      feedback = { kind: 'ok', text: `Deleted secret ${key}.` };
+      await openProject(selectedSlug, true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to delete secret.',
+      };
+    }
+  }
+
+  async function handleSaveGitSettings(event: SubmitEvent) {
+    event.preventDefault();
+    if (!selectedSlug || savingSettings) return;
+    savingSettings = true;
+    feedback = null;
+
+    try {
+      const trimmedPort = String(editPort ?? '').trim();
+      const portNum = trimmedPort ? Number.parseInt(trimmedPort, 10) : undefined;
+      if (portNum !== undefined && (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535)) {
+        feedback = { kind: 'err', text: 'Port must be between 1 and 65535.' };
+        return;
+      }
+
+      await updateProject(selectedSlug, {
+        repository_url: editRepo.trim(),
+        branch: editBranch.trim() || 'main',
+        runtime: editRuntime,
+        port: portNum,
+        clear_port: !trimmedPort,
+        healthcheck_path: editHealthPath.trim(),
+        auto_deploy: editAutoDeploy,
+        git_token: editGitToken.trim() || undefined,
+      });
+      feedback = { kind: 'ok', text: 'Project Git & runtime settings updated.' };
+      editGitToken = '';
+      await openProject(selectedSlug, true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to update project settings.',
+      };
+    } finally {
+      savingSettings = false;
+    }
+  }
+
+  async function handleGenerateWebhookSecret() {
+    if (!selectedSlug || generatingWebhook) return;
+    generatingWebhook = true;
+    feedback = null;
+    try {
+      const res = await generateWebhookSecret(selectedSlug);
+      revealedWebhookSecret = res.webhook_secret;
+      feedback = {
+        kind: 'ok',
+        text: 'New HMAC-SHA256 webhook secret generated. Copy it now — it will not be shown again.',
+      };
+      await openProject(selectedSlug, true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to generate webhook secret.',
+      };
+    } finally {
+      generatingWebhook = false;
+    }
+  }
+
+  async function handleAttachDomain(event: SubmitEvent) {
+    event.preventDefault();
+    if (!detail || applyingDomain) return;
+    applyingDomain = true;
+    feedback = null;
+    try {
+      const res = await createDomain({
+        project_id: detail.project.id,
+        domain: domainName.trim(),
+        upstream: domainUpstream.trim(),
+        ssl_enabled: domainSsl,
+      });
+      feedback = {
+        kind: 'ok',
+        text: `Domain ${res.domain.domain} linked to ${res.domain.upstream}.`,
+      };
+      domainName = '';
+      await openProject(detail.project.slug, true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to attach domain.',
+      };
+    } finally {
+      applyingDomain = false;
+    }
+  }
+
+  async function handleDeleteProject() {
+    if (!selectedSlug || deleting) return;
+    deleting = true;
+    feedback = null;
+    try {
+      await deleteProject(selectedSlug);
+      feedback = { kind: 'ok', text: `Project '${selectedSlug}' deleted.` };
+      closeDetail();
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to delete project.',
+      };
+    } finally {
+      deleting = false;
+    }
+  }
+
+  async function copyToClipboard(label: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedText = label;
+      setTimeout(() => {
+        if (copiedText === label) copiedText = null;
+      }, 2000);
+    } catch {
+      feedback = { kind: 'err', text: 'Clipboard unavailable in this context.' };
+    }
+  }
+
+  function stateStyle(state: string): string {
+    if (state === 'succeeded') {
+      return 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);';
+    }
+    if (state === 'failed') {
+      return 'background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);';
+    }
+    if (['cloning', 'staging', 'activating', 'rolled_back'].includes(state)) {
+      return 'background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);';
+    }
+    return 'background-color: var(--surface-elevated); color: var(--muted);';
+  }
+
+  function webhookFullUrl(path: string): string {
+    if (typeof window !== 'undefined' && window.location.origin) {
+      return `${window.location.origin}${path}`;
+    }
+    return path;
+  }
+
+  onMount(() => {
+    void loadProjects();
+    let sseTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsub = subscribeSse('deployment.updated', () => {
+      if (!selectedSlug) return;
+      if (sseTimer) clearTimeout(sseTimer);
+      sseTimer = setTimeout(() => {
+        sseTimer = null;
+        if (selectedSlug) {
+          void openProject(selectedSlug, true);
+        }
+      }, 100);
+    });
+    return () => {
+      if (sseTimer) clearTimeout(sseTimer);
+      listController?.abort();
+      detailController?.abort();
+      unsub();
+    };
+  });
+</script>
+
+{#if selectedSlug}
+  <section class="space-y-6" aria-labelledby="project-detail-heading">
+    <header class="flex flex-wrap items-start justify-between gap-4">
+      <div class="space-y-1.5 min-w-0">
+        <button
+          type="button"
+          class="text-xs font-medium hover:underline"
+          style="color: var(--muted);"
+          onclick={closeDetail}
+        >
+          ← Back to Projects
+        </button>
+        {#if detail}
+          <div class="flex flex-wrap items-center gap-2.5">
+            <h1 id="project-detail-heading" class="text-xl font-semibold tracking-tight">
+              {detail.project.name}
+            </h1>
+            <span
+              class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium mono-tabular"
+              style="background-color: var(--surface-elevated); color: var(--muted);"
+            >
+              {detail.project.runtime}
+            </span>
+            {#if detail.project.port}
+              <span
+                class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium mono-tabular"
+                style="background-color: var(--surface-elevated); color: var(--muted);"
+              >
+                127.0.0.1:{detail.project.port}
+              </span>
+            {/if}
+          </div>
+          <p class="text-xs mono-tabular wrap-anywhere" style="color: var(--muted);">
+            {#if detail.project.repository_url}
+              {detail.project.repository_url} ({detail.project.branch ?? 'main'})
+            {:else}
+              {detail.project.working_dir}
+            {/if}
+          </p>
+        {:else}
+          <h1 id="project-detail-heading" class="text-xl font-semibold tracking-tight">
+            {selectedSlug}
+          </h1>
+        {/if}
+      </div>
+
+      {#if detail}
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium disabled:opacity-60"
+            onclick={() => handleDeploy(detail!.project.slug)}
+            disabled={deploying}
+          >
+            {deploying ? 'Queueing…' : 'Deploy Now'}
+          </button>
+          <button
+            type="button"
+            class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
+            onclick={() => openProject(detail!.project.slug)}
+          >
+            Refresh
+          </button>
+          {#if !confirmDelete}
+            <button
+              type="button"
+              class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
+              style="color: var(--err);"
+              onclick={() => (confirmDelete = true)}
+            >
+              Delete
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="btn-secondary rounded-md px-3 py-2 text-xs font-medium disabled:opacity-60"
+              style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
+              onclick={handleDeleteProject}
+              disabled={deleting}
+            >
+              {deleting ? 'Deleting…' : 'Confirm Delete'}
+            </button>
+            <button
+              type="button"
+              class="btn-secondary rounded-md px-2.5 py-2 text-xs font-medium"
+              onclick={() => (confirmDelete = false)}
+            >
+              Cancel
+            </button>
+          {/if}
+        </div>
+      {/if}
+    </header>
+
+    {#if feedback}
+      <div
+        role={feedback.kind === 'err' ? 'alert' : 'status'}
+        class="rounded-md border px-4 py-3 text-sm"
+        style={feedback.kind === 'ok'
+          ? 'background-color: var(--ok-bg); border-color: var(--ok-border);'
+          : 'background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);'}
+      >
+        {feedback.text}
+      </div>
+    {/if}
+
+    {#if detailState === 'loading'}
+      <div class="panel-card p-6 space-y-3 animate-pulse" aria-busy="true">
+        <div class="h-8 rounded" style="background-color: var(--surface-elevated);"></div>
+        <div class="h-24 rounded" style="background-color: var(--surface-elevated);"></div>
+      </div>
+    {:else if detailState === 'error' || !detail}
+      <div role="alert" class="panel-card p-6 border" style="border-color: var(--err-border); background-color: var(--err-bg);">
+        <h2 class="text-sm font-semibold" style="color: var(--err);">Unable to load project</h2>
+        <p class="mt-1 text-sm">{detailError}</p>
+      </div>
+    {:else}
+      <div class="flex flex-wrap gap-1.5 border-b pb-2" role="tablist" aria-label="Project sections">
+        {#each [
+          { id: 'deployments', label: `Deployments (${detail.deployments.length})` },
+          { id: 'env', label: `Environment (${detail.secrets.length})` },
+          { id: 'git', label: 'Git & Webhook' },
+          { id: 'domains', label: `Domains (${detail.domains.length})` },
+        ] as tab (tab.id)}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
+            class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+            style={activeTab === tab.id
+              ? 'background-color: var(--accent); color: var(--accent-text);'
+              : 'color: var(--muted);'}
+            onclick={() => (activeTab = tab.id as DetailTab)}
+          >
+            {tab.label}
+          </button>
+        {/each}
+      </div>
+
+      {#if activeTab === 'deployments'}
+        {#if detail.deployments.length === 0}
+          <div class="panel-card p-8 text-center space-y-3">
+            <h2 class="text-base font-medium">No deployments yet</h2>
+            <p class="text-sm" style="color: var(--muted);">
+              Click <strong>Deploy Now</strong> to clone the repository, run secret scanning, build, and activate this project.
+            </p>
+            <button
+              type="button"
+              class="btn-primary rounded-md px-4 py-2 text-xs font-medium disabled:opacity-60"
+              onclick={() => handleDeploy(detail!.project.slug)}
+              disabled={deploying}
+            >
+              {deploying ? 'Queueing…' : 'Deploy Now'}
+            </button>
+          </div>
+        {:else}
+          <div class="space-y-3">
+            {#each detail.deployments as dep (dep.id)}
+              <article class="panel-card p-4 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                  <div class="flex flex-wrap items-center gap-2.5 min-w-0">
+                    <span
+                      class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap"
+                      style={stateStyle(dep.state)}
+                    >
+                      {dep.state}
+                    </span>
+                    <span class="mono-tabular text-xs font-medium">{dep.release_id}</span>
+                    {#if dep.commit_sha}
+                      <span
+                        class="rounded px-1.5 py-0.5 mono-tabular text-[11px] border"
+                        style="background-color: var(--surface-elevated); color: var(--muted);"
+                      >
+                        {dep.commit_sha}
+                      </span>
+                    {/if}
+                    <span class="mono-tabular text-xs" style="color: var(--muted);">
+                      {formatTimestamp(dep.created_at)}
+                    </span>
+                  </div>
+
+                  <div class="flex items-center gap-2">
+                    {#if dep.build_log}
+                      <button
+                        type="button"
+                        class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
+                        onclick={() => (expandedLogId = expandedLogId === dep.id ? null : dep.id)}
+                      >
+                        {expandedLogId === dep.id ? 'Hide Logs' : 'Build Logs'}
+                      </button>
+                    {/if}
+                    {#if dep.previous_release_id}
+                      <button
+                        type="button"
+                        class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
+                        onclick={() => handleRollback(dep.id)}
+                      >
+                        Rollback
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+
+                {#if dep.error_message}
+                  <p class="text-xs wrap-anywhere" style="color: var(--err);">{dep.error_message}</p>
+                {:else if dep.health_result && dep.health_result !== 'skipped'}
+                  <p class="text-xs" style="color: var(--muted);">Healthcheck: {dep.health_result}</p>
+                {/if}
+
+                {#if expandedLogId === dep.id && dep.build_log}
+                  <pre
+                    class="rounded-md border p-3 text-xs mono-tabular overflow-x-auto max-h-80 overflow-y-auto whitespace-pre-wrap wrap-anywhere"
+                    style="background-color: var(--bg);"
+                  >{dep.build_log}</pre>
+                {/if}
+              </article>
+            {/each}
+          </div>
+        {/if}
+      {:else if activeTab === 'env'}
+        <div class="space-y-4">
+          <div class="panel-card p-4 flex flex-wrap items-center gap-3 text-xs">
+            <span style="color: var(--muted);">Stored encrypted at rest (XChaCha20-Poly1305). Values are never returned to the browser.</span>
+            <span
+              class="rounded-full border px-2 py-0.5"
+              style={detail.has_git_token
+                ? 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);'
+                : 'background-color: var(--surface-elevated); color: var(--muted);'}
+            >
+              GIT_TOKEN: {detail.has_git_token ? 'Configured' : 'Not set'}
+            </span>
+            <span
+              class="rounded-full border px-2 py-0.5"
+              style={detail.has_webhook_secret
+                ? 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);'
+                : 'background-color: var(--surface-elevated); color: var(--muted);'}
+            >
+              WEBHOOK_SECRET: {detail.has_webhook_secret ? 'Configured' : 'Not set'}
+            </span>
+          </div>
+
+          <form class="panel-card p-5 grid grid-cols-1 md:grid-cols-3 gap-3 items-end" onsubmit={handleAddEnv}>
+            <div>
+              <label for="env-key" class="block text-xs font-medium mb-1" style="color: var(--muted);">Key (UPPER_SNAKE_CASE)</label>
+              <input
+                id="env-key"
+                type="text"
+                required
+                placeholder="DATABASE_URL"
+                bind:value={envKey}
+                class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                style="background-color: var(--bg); color: var(--text);"
+              />
+            </div>
+            <div>
+              <label for="env-value" class="block text-xs font-medium mb-1" style="color: var(--muted);">Secret Value</label>
+              <input
+                id="env-value"
+                type="password"
+                required
+                placeholder="••••••••••••"
+                bind:value={envValue}
+                class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                style="background-color: var(--bg); color: var(--text);"
+              />
+            </div>
+            <button
+              type="submit"
+              class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium disabled:opacity-60"
+              disabled={savingEnv}
+            >
+              {savingEnv ? 'Encrypting…' : 'Add / Update Secret'}
+            </button>
+          </form>
+
+          {#if detail.secrets.length === 0}
+            <div class="panel-card p-6 text-center text-sm" style="color: var(--muted);">
+              No environment secrets configured yet.
+            </div>
+          {:else}
+            <div class="panel-card overflow-hidden">
+              <table class="w-full text-left border-collapse text-sm">
+                <thead>
+                  <tr class="border-b text-xs uppercase tracking-wider" style="color: var(--muted); background-color: var(--surface-elevated);">
+                    <th class="py-2.5 px-4 font-medium">Key</th>
+                    <th class="py-2.5 px-4 font-medium">Value</th>
+                    <th class="py-2.5 px-4 font-medium">Updated</th>
+                    <th class="py-2.5 px-4 font-medium text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y">
+                  {#each detail.secrets as sec (sec.id)}
+                    <tr class="table-row">
+                      <td class="py-2.5 px-4 mono-tabular text-xs font-medium">{sec.key}</td>
+                      <td class="py-2.5 px-4 mono-tabular text-xs" style="color: var(--muted);">•••••••• (v{sec.key_version})</td>
+                      <td class="py-2.5 px-4 mono-tabular text-xs" style="color: var(--muted);">{formatTimestamp(sec.updated_at)}</td>
+                      <td class="py-2.5 px-4 text-right">
+                        <button
+                          type="button"
+                          class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
+                          style="color: var(--err);"
+                          onclick={() => handleDeleteEnv(sec.key)}
+                        >
+                          Remove
+                        </button>
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {/if}
+        </div>
+      {:else if activeTab === 'git'}
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <form class="panel-card p-5 space-y-4" onsubmit={handleSaveGitSettings}>
+            <h2 class="text-sm font-semibold">Repository & Runtime</h2>
+            <div class="space-y-3">
+              <div>
+                <label for="edit-repo" class="block text-xs font-medium mb-1" style="color: var(--muted);">Git Repository URL</label>
+                <input
+                  id="edit-repo"
+                  type="text"
+                  placeholder="https://github.com/user/repo.git"
+                  bind:value={editRepo}
+                  class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                  style="background-color: var(--bg); color: var(--text);"
+                />
+              </div>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label for="edit-branch" class="block text-xs font-medium mb-1" style="color: var(--muted);">Branch</label>
+                  <input
+                    id="edit-branch"
+                    type="text"
+                    bind:value={editBranch}
+                    class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                    style="background-color: var(--bg); color: var(--text);"
+                  />
+                </div>
+                <div>
+                  <label for="edit-runtime" class="block text-xs font-medium mb-1" style="color: var(--muted);">Runtime</label>
+                  <select
+                    id="edit-runtime"
+                    bind:value={editRuntime}
+                    class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
+                    style="background-color: var(--bg); color: var(--text);"
+                  >
+                    <option value="auto">Auto-detect</option>
+                    <option value="compose">Docker Compose</option>
+                    <option value="docker">Dockerfile / Node</option>
+                    <option value="static">Static Site (Nginx)</option>
+                    <option value="python">Python (uv)</option>
+                    <option value="files">Files Only</option>
+                  </select>
+                </div>
+              </div>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label for="edit-port" class="block text-xs font-medium mb-1" style="color: var(--muted);">Loopback Port</label>
+                  <input
+                    id="edit-port"
+                    type="number"
+                    min="1"
+                    max="65535"
+                    placeholder="3000"
+                    bind:value={editPort}
+                    class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                    style="background-color: var(--bg); color: var(--text);"
+                  />
+                </div>
+                <div>
+                  <label for="edit-hc" class="block text-xs font-medium mb-1" style="color: var(--muted);">Healthcheck Path (optional)</label>
+                  <input
+                    id="edit-hc"
+                    type="text"
+                    placeholder="/health"
+                    bind:value={editHealthPath}
+                    class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                    style="background-color: var(--bg); color: var(--text);"
+                  />
+                </div>
+              </div>
+              <div>
+                <label for="edit-token" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+                  GitHub Token / PAT (leave blank to keep existing)
+                </label>
+                <input
+                  id="edit-token"
+                  type="password"
+                  placeholder={detail.has_git_token ? 'Configured (enter new token to rotate)' : 'ghp_... (for private repos)'}
+                  bind:value={editGitToken}
+                  class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                  style="background-color: var(--bg); color: var(--text);"
+                />
+              </div>
+              <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
+                <input type="checkbox" bind:checked={editAutoDeploy} />
+                <span>Auto-deploy on signed GitHub push webhook</span>
+              </label>
+            </div>
+            <button
+              type="submit"
+              class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium disabled:opacity-60"
+              disabled={savingSettings}
+            >
+              {savingSettings ? 'Saving…' : 'Save Settings'}
+            </button>
+          </form>
+
+          <div class="panel-card p-5 space-y-4">
+            <h2 class="text-sm font-semibold">GitHub Auto-Deploy Webhook</h2>
+            <p class="text-xs leading-relaxed" style="color: var(--muted);">
+              Add this webhook in your GitHub repository under <strong>Settings → Webhooks → Add webhook</strong>
+              with Content type <code class="mono-tabular">application/json</code> and <strong>Just the push event</strong>.
+            </p>
+
+            <div class="space-y-1.5">
+              <div class="text-xs font-medium" style="color: var(--muted);">Payload URL</div>
+              <div class="flex items-center gap-2">
+                <code
+                  class="flex-1 rounded-md border px-3 py-2 text-xs mono-tabular wrap-anywhere"
+                  style="background-color: var(--bg);"
+                >
+                  {webhookFullUrl(detail.webhook_path)}
+                </code>
+                <button
+                  type="button"
+                  class="btn-secondary rounded-md px-3 py-2 text-xs font-medium whitespace-nowrap"
+                  onclick={() => copyToClipboard('url', webhookFullUrl(detail!.webhook_path))}
+                >
+                  {copiedText === 'url' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            </div>
+
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-medium" style="color: var(--muted);">HMAC-SHA256 Secret</span>
+                <button
+                  type="button"
+                  class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+                  onclick={handleGenerateWebhookSecret}
+                  disabled={generatingWebhook}
+                >
+                  {generatingWebhook
+                    ? 'Generating…'
+                    : detail.has_webhook_secret
+                      ? 'Rotate Secret'
+                      : 'Generate Secret'}
+                </button>
+              </div>
+
+              {#if revealedWebhookSecret}
+                <div class="flex items-center gap-2">
+                  <code
+                    class="flex-1 rounded-md border px-3 py-2 text-xs mono-tabular wrap-anywhere"
+                    style="background-color: var(--ok-bg); border-color: var(--ok-border);"
+                  >
+                    {revealedWebhookSecret}
+                  </code>
+                  <button
+                    type="button"
+                    class="btn-secondary rounded-md px-3 py-2 text-xs font-medium whitespace-nowrap"
+                    onclick={() => copyToClipboard('secret', revealedWebhookSecret!)}
+                  >
+                    {copiedText === 'secret' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              {:else}
+                <p class="text-xs" style="color: var(--muted);">
+                  {detail.has_webhook_secret
+                    ? 'A webhook secret is configured. Rotate it to reveal a fresh secret.'
+                    : 'No webhook secret generated yet.'}
+                </p>
+              {/if}
+            </div>
+          </div>
+        </div>
+      {:else}
+        <div class="space-y-4">
+          <form class="panel-card p-5 grid grid-cols-1 md:grid-cols-4 gap-3 items-end" onsubmit={handleAttachDomain}>
+            <div>
+              <label for="proj-domain" class="block text-xs font-medium mb-1" style="color: var(--muted);">Domain</label>
+              <input
+                id="proj-domain"
+                type="text"
+                required
+                placeholder="app.example.com"
+                bind:value={domainName}
+                class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
+                style="background-color: var(--bg); color: var(--text);"
+              />
+            </div>
+            <div>
+              <label for="proj-upstream" class="block text-xs font-medium mb-1" style="color: var(--muted);">Loopback Upstream</label>
+              <input
+                id="proj-upstream"
+                type="text"
+                required
+                bind:value={domainUpstream}
+                class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                style="background-color: var(--bg); color: var(--text);"
+              />
+            </div>
+            <label class="inline-flex items-center gap-2 text-xs py-2 cursor-pointer">
+              <input type="checkbox" bind:checked={domainSsl} />
+              <span>Enable Certbot SSL</span>
+            </label>
+            <button
+              type="submit"
+              class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium disabled:opacity-60"
+              disabled={applyingDomain}
+            >
+              {applyingDomain ? 'Applying…' : 'Attach Domain'}
+            </button>
+          </form>
+
+          {#if detail.domains.length === 0}
+            <div class="panel-card p-6 text-center text-sm" style="color: var(--muted);">
+              No domains attached to this project yet.
+            </div>
+          {:else}
+            <div class="panel-card overflow-hidden">
+              <table class="w-full text-left border-collapse text-sm">
+                <thead>
+                  <tr class="border-b text-xs uppercase tracking-wider" style="color: var(--muted); background-color: var(--surface-elevated);">
+                    <th class="py-2.5 px-4 font-medium">Domain</th>
+                    <th class="py-2.5 px-4 font-medium">Upstream</th>
+                    <th class="py-2.5 px-4 font-medium">SSL</th>
+                    <th class="py-2.5 px-4 font-medium">Nginx Config</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y">
+                  {#each detail.domains as d (d.id)}
+                    <tr class="table-row">
+                      <td class="py-2.5 px-4 text-xs font-medium">{d.domain}</td>
+                      <td class="py-2.5 px-4 mono-tabular text-xs">{d.upstream}</td>
+                      <td class="py-2.5 px-4 text-xs">{d.ssl_enabled ? 'TLS' : 'HTTP'}</td>
+                      <td class="py-2.5 px-4 mono-tabular text-xs wrap-anywhere" style="color: var(--muted);">{d.config_path}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {/if}
+        </div>
+      {/if}
+    {/if}
+  </section>
+{:else}
+  <section class="space-y-6" aria-labelledby="projects-heading">
+    <header class="flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h1 id="projects-heading" class="text-xl font-semibold tracking-tight">Projects</h1>
+        <p class="text-sm mt-0.5" style="color: var(--muted);">
+          Deploy GitHub repositories directly with Docker Compose, Dockerfile, Node, Static, or Python runtimes.
+        </p>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2.5">
+        <button
+          type="button"
+          class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium"
+          onclick={() => (showCreateForm = !showCreateForm)}
+        >
+          {showCreateForm ? 'Close Form' : '+ New Project'}
+        </button>
+        <button
+          type="button"
+          class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
+          onclick={() => loadProjects()}
+        >
+          Refresh
+        </button>
+      </div>
+    </header>
+
+    {#if feedback}
+      <div
+        role={feedback.kind === 'err' ? 'alert' : 'status'}
+        class="rounded-md border px-4 py-3 text-sm"
+        style={feedback.kind === 'ok'
+          ? 'background-color: var(--ok-bg); border-color: var(--ok-border);'
+          : 'background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);'}
+      >
+        {feedback.text}
+      </div>
+    {/if}
+
+    {#if showCreateForm}
+      <form class="panel-card p-5 space-y-4" onsubmit={handleCreateProject}>
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-semibold">Import Git Repository / Create Project</h2>
+          <span class="text-xs" style="color: var(--muted);">Public repos work directly; private repos use an encrypted PAT.</span>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <div>
+            <label for="new-name" class="block text-xs font-medium mb-1" style="color: var(--muted);">Project Name</label>
+            <input
+              id="new-name"
+              type="text"
+              required
+              placeholder="My Web App"
+              value={formName}
+              oninput={(e) => handleNameInput((e.currentTarget as HTMLInputElement).value)}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
+              style="background-color: var(--bg); color: var(--text);"
+            />
+          </div>
+          <div>
+            <label for="new-slug" class="block text-xs font-medium mb-1" style="color: var(--muted);">Slug</label>
+            <input
+              id="new-slug"
+              type="text"
+              required
+              placeholder="my-web-app"
+              bind:value={formSlug}
+              oninput={() => (slugTouched = true)}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+              style="background-color: var(--bg); color: var(--text);"
+            />
+          </div>
+          <div class="md:col-span-2">
+            <label for="new-repo" class="block text-xs font-medium mb-1" style="color: var(--muted);">GitHub / Git Repository URL</label>
+            <input
+              id="new-repo"
+              type="text"
+              placeholder="https://github.com/username/repository.git"
+              bind:value={formRepo}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+              style="background-color: var(--bg); color: var(--text);"
+            />
+          </div>
+          <div>
+            <label for="new-branch" class="block text-xs font-medium mb-1" style="color: var(--muted);">Branch</label>
+            <input
+              id="new-branch"
+              type="text"
+              placeholder="main"
+              bind:value={formBranch}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+              style="background-color: var(--bg); color: var(--text);"
+            />
+          </div>
+          <div>
+            <label for="new-runtime" class="block text-xs font-medium mb-1" style="color: var(--muted);">Runtime Mode</label>
+            <select
+              id="new-runtime"
+              bind:value={formRuntime}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
+              style="background-color: var(--bg); color: var(--text);"
+            >
+              <option value="auto">Auto-detect (Compose / Dockerfile / Node / Static)</option>
+              <option value="compose">Docker Compose</option>
+              <option value="docker">Dockerfile / Node.js</option>
+              <option value="static">Static Site (Nginx)</option>
+              <option value="python">Python (uv)</option>
+              <option value="files">Local Files Only</option>
+            </select>
+          </div>
+          <div>
+            <label for="new-port" class="block text-xs font-medium mb-1" style="color: var(--muted);">Loopback Port (127.0.0.1:PORT)</label>
+            <input
+              id="new-port"
+              type="number"
+              min="1"
+              max="65535"
+              placeholder="3000"
+              bind:value={formPort}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+              style="background-color: var(--bg); color: var(--text);"
+            />
+          </div>
+          <div>
+            <label for="new-hc" class="block text-xs font-medium mb-1" style="color: var(--muted);">Healthcheck Path (optional)</label>
+            <input
+              id="new-hc"
+              type="text"
+              placeholder="/health or /"
+              bind:value={formHealthPath}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+              style="background-color: var(--bg); color: var(--text);"
+            />
+          </div>
+          <div>
+            <label for="new-token" class="block text-xs font-medium mb-1" style="color: var(--muted);">GitHub Token / PAT (optional, private repos)</label>
+            <input
+              id="new-token"
+              type="password"
+              placeholder="ghp_..."
+              bind:value={formGitToken}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+              style="background-color: var(--bg); color: var(--text);"
+            />
+          </div>
+          <div>
+            <label for="new-dir" class="block text-xs font-medium mb-1" style="color: var(--muted);">Local Directory (only if no Git URL)</label>
+            <input
+              id="new-dir"
+              type="text"
+              placeholder="/srv/rustops/apps/my-app"
+              bind:value={formWorkingDir}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+              style="background-color: var(--bg); color: var(--text);"
+            />
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
+            <input type="checkbox" bind:checked={formAutoDeploy} />
+            <span>Enable Auto-Deploy on signed GitHub webhook pushes</span>
+          </label>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
+              onclick={() => (showCreateForm = false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              class="btn-primary rounded-md px-4 py-2 text-xs font-medium disabled:opacity-60"
+              disabled={creating}
+            >
+              {creating ? 'Creating…' : 'Create Project'}
+            </button>
+          </div>
+        </div>
+      </form>
+    {/if}
+
+    {#if viewState === 'loading'}
+      <div class="panel-card p-6 space-y-3 animate-pulse" aria-busy="true">
+        {#each [1, 2, 3] as row (row)}
+          <div class="h-12 rounded" style="background-color: var(--surface-elevated);"></div>
+        {/each}
+      </div>
+    {:else if viewState === 'error'}
+      <div role="alert" class="panel-card p-6 border" style="border-color: var(--err-border); background-color: var(--err-bg);">
+        <h2 class="text-sm font-semibold" style="color: var(--err);">Unable to load projects</h2>
+        <p class="mt-1 text-sm">{errorMessage}</p>
+        <button type="button" class="btn-secondary mt-4 rounded-md px-3.5 py-1.5 text-xs font-medium" onclick={() => loadProjects()}>
+          Retry
+        </button>
+      </div>
+    {:else if viewState === 'empty'}
+      <div class="panel-card p-8 text-center space-y-3">
+        <h2 class="text-base font-medium">No projects yet</h2>
+        <p class="text-sm max-w-md mx-auto" style="color: var(--muted);">
+          Connect a GitHub repository to deploy Docker Compose, Dockerfile, Node.js, or Static sites directly to this server.
+        </p>
+        <button
+          type="button"
+          class="btn-primary rounded-md px-4 py-2 text-xs font-medium"
+          onclick={() => (showCreateForm = true)}
+        >
+          + New Project
+        </button>
+      </div>
+    {:else}
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {#each projects as p (p.id)}
+          <article class="panel-card p-5 flex flex-col justify-between gap-4">
+            <div class="space-y-2 min-w-0">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <h2 class="text-sm font-semibold truncate">{p.name}</h2>
+                  <div class="mono-tabular text-xs" style="color: var(--muted);">{p.slug}</div>
+                </div>
+                <span
+                  class="rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap shrink-0"
+                  style="background-color: var(--surface-elevated); color: var(--muted);"
+                >
+                  {p.runtime}
+                </span>
+              </div>
+
+              <div class="text-xs mono-tabular wrap-anywhere" style="color: var(--muted);">
+                {#if p.repository_url}
+                  {p.repository_url} · {p.branch ?? 'main'}
+                {:else}
+                  {p.working_dir}
+                {/if}
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2 text-[11px]">
+                {#if p.port}
+                  <span class="rounded border px-2 py-0.5 mono-tabular" style="background-color: var(--bg); color: var(--muted);">
+                    127.0.0.1:{p.port}
+                  </span>
+                {/if}
+                {#if p.auto_deploy}
+                  <span
+                    class="rounded border px-2 py-0.5"
+                    style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
+                  >
+                    Auto-deploy
+                  </span>
+                {/if}
+              </div>
+            </div>
+
+            <div class="flex items-center justify-end gap-2 pt-2 border-t">
+              <button
+                type="button"
+                class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
+                onclick={() => openProject(p.slug)}
+              >
+                Manage
+              </button>
+              <button
+                type="button"
+                class="btn-primary rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+                onclick={() => handleDeploy(p.slug)}
+                disabled={deploying}
+              >
+                Deploy
+              </button>
+            </div>
+          </article>
+        {/each}
+      </div>
+    {/if}
+  </section>
+{/if}

@@ -14,6 +14,49 @@ use tokio::process::Command;
 use crate::policy_engine::PolicyEngine;
 use crate::runtime;
 
+const DEFAULT_STAGING_ROOT: &str = "/var/lib/rustops/staging";
+const GENERATED_COMPOSE_FILE: &str = "docker-compose.rustops.yml";
+const GENERATED_DOCKERFILE: &str = "Dockerfile.rustops";
+const MAX_LOG_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct StageReleaseRequest<'a> {
+    pub project_slug: &'a str,
+    pub release_id: &'a str,
+    pub source_dir: &'a str,
+    pub env_vars: &'a [(String, String)],
+    pub run_on_host_build: bool,
+    pub compose_file: Option<&'a str>,
+    pub runtime_mode: Option<&'a str>,
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StageReleaseOutput {
+    pub release_path: String,
+    pub artifact_digest: String,
+    pub build_log: Option<String>,
+    pub detected_runtime: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivateReleaseRequest<'a> {
+    pub project_slug: &'a str,
+    pub release_id: &'a str,
+    pub systemd_unit: Option<&'a str>,
+    pub runtime_mode: Option<&'a str>,
+    pub port: Option<u16>,
+    pub compose_file: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivateReleaseOutput {
+    pub active_symlink: String,
+    pub release_path: String,
+    pub runtime_log: Option<String>,
+    pub service_target: Option<String>,
+}
+
 /// Rejects untrusted Docker Compose files containing privileged mode, host namespaces,
 /// or sensitive host mounts (Docker socket, `/etc`, `/root`).
 pub fn validate_compose_security(content: &str) -> Result<(), RpcError> {
@@ -57,15 +100,10 @@ pub fn validate_compose_security(content: &str) -> Result<(), RpcError> {
 
 pub async fn stage_release(
     policy: &PolicyEngine,
-    project_slug: &str,
-    release_id: &str,
-    source_dir: &str,
-    env_vars: &[(String, String)],
-    run_on_host_build: bool,
-    compose_file: Option<&str>,
-) -> Result<(String, String), RpcError> {
-    validate_identifier(project_slug, "project_slug")?;
-    validate_identifier(release_id, "release_id")?;
+    req: StageReleaseRequest<'_>,
+) -> Result<StageReleaseOutput, RpcError> {
+    validate_identifier(req.project_slug, "project_slug")?;
+    validate_identifier(req.release_id, "release_id")?;
 
     if policy.strict_deny_mode() {
         return Err(RpcError {
@@ -74,27 +112,22 @@ pub async fn stage_release(
         });
     }
 
-    if run_on_host_build && !policy.config().build.enabled_on_host {
+    if req.run_on_host_build && !policy.config().build.enabled_on_host {
         return Err(RpcError {
             code: RpcErrorCode::PolicyDenied,
             message: "on-host builds are disabled by [build] enabled_on_host = false".to_owned(),
         });
     }
 
-    // Validate source directory inside configured scan roots (anti-traversal / anti-symlink).
-    let canonical_src = policy.validate_path_within_roots(
-        Path::new(source_dir),
-        &policy.config().discovery.allow_scan_roots,
-    )?;
-
-    if let Some(cf) = compose_file {
-        let cf_path = canonical_src.join(cf);
-        let content = fs::read_to_string(&cf_path).map_err(|err| RpcError {
-            code: RpcErrorCode::NotFound,
-            message: format!("failed reading compose file '{}': {err}", cf_path.display()),
-        })?;
-        validate_compose_security(&content)?;
+    // Validate source directory inside configured scan roots OR default RustOps staging dir
+    // (anti-traversal / anti-symlink).
+    let mut allowed_roots = policy.config().discovery.allow_scan_roots.clone();
+    let default_staging = PathBuf::from(DEFAULT_STAGING_ROOT);
+    if !allowed_roots.iter().any(|r| r == &default_staging) {
+        allowed_roots.push(default_staging);
     }
+    let canonical_src =
+        policy.validate_path_within_roots(Path::new(req.source_dir), &allowed_roots)?;
 
     let base_root = policy
         .config()
@@ -104,74 +137,171 @@ pub async fn stage_release(
         .cloned()
         .unwrap_or_else(|| PathBuf::from("/srv/rustops/releases"));
     let release_dir = base_root
-        .join(project_slug)
+        .join(req.project_slug)
         .join("releases")
-        .join(release_id);
+        .join(req.release_id);
     fs::create_dir_all(&release_dir).map_err(io_err)?;
 
     copy_dir_no_symlinks(&canonical_src, &release_dir)?;
 
     // Write runtime .env with strict 0600 permissions inside the immutable release directory.
-    if !env_vars.is_empty() {
+    // Exclude RustOps internal credentials so containers never receive GitHub PATs or webhook secrets.
+    let runtime_env: Vec<&(String, String)> = req
+        .env_vars
+        .iter()
+        .filter(|(k, _)| k != "GIT_TOKEN" && k != "WEBHOOK_SECRET")
+        .collect();
+    let has_env_file = !runtime_env.is_empty();
+    if has_env_file {
         let env_path = release_dir.join(".env");
         let mut body = String::new();
-        for (k, v) in env_vars {
+        for (k, v) in &runtime_env {
             body.push_str(k);
             body.push('=');
-            body.push_str(&v.replace('\n', ""));
+            body.push_str(&v.replace(['\n', '\r'], ""));
             body.push('\n');
         }
         fs::write(&env_path, body).map_err(io_err)?;
         fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).map_err(io_err)?;
     }
 
-    if run_on_host_build && release_dir.join("pyproject.toml").is_file() {
-        let build_cfg = &policy.config().build;
-        let out = Command::new("systemd-run")
-            .args([
-                "--wait",
-                "--pipe",
-                "--collect",
-                "-p",
-                "DynamicUser=yes",
-                "-p",
-                &format!("MemoryMax={}", build_cfg.memory_max),
-                "-p",
-                &format!("CPUQuota={}", build_cfg.cpu_quota),
-                "-p",
-                &format!("TasksMax={}", build_cfg.tasks_max),
-                &format!("--working-directory={}", release_dir.display()),
-                "uv",
-                "sync",
-                "--locked",
-            ])
-            .output()
-            .await
-            .map_err(io_err)?;
-        if !out.status.success() {
-            return Err(RpcError {
-                code: RpcErrorCode::RuntimeError,
-                message: format!(
-                    "constrained build failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
-            });
+    let mut logs = Vec::new();
+    let detected = detect_runtime(&release_dir, req.runtime_mode, req.compose_file)?;
+    logs.push(format!(
+        "[stage] copied release to {} (runtime={detected})",
+        release_dir.display()
+    ));
+
+    match detected.as_str() {
+        "compose" => {
+            let cf = find_compose_file(&release_dir, req.compose_file).ok_or_else(|| RpcError {
+                code: RpcErrorCode::NotFound,
+                message: "compose runtime selected but no docker-compose.yml / compose.yml found"
+                    .to_owned(),
+            })?;
+            let cf_path = safe_join_relative(&release_dir, &cf)?;
+            let content = fs::read_to_string(&cf_path).map_err(|err| RpcError {
+                code: RpcErrorCode::NotFound,
+                message: format!("failed reading compose file '{}': {err}", cf_path.display()),
+            })?;
+            validate_compose_security(&content)?;
+            logs.push(format!("[stage] validated compose policy for {cf}"));
+        }
+        "docker" => {
+            let dockerfile = if release_dir.join("Dockerfile").is_file() {
+                "Dockerfile".to_owned()
+            } else if release_dir.join("package.json").is_file() {
+                let df = generate_node_dockerfile(&release_dir, req.port.unwrap_or(3000));
+                fs::write(release_dir.join(GENERATED_DOCKERFILE), df).map_err(io_err)?;
+                logs.push(format!(
+                    "[stage] generated {GENERATED_DOCKERFILE} for Node.js project"
+                ));
+                GENERATED_DOCKERFILE.to_owned()
+            } else {
+                return Err(RpcError {
+                    code: RpcErrorCode::NotFound,
+                    message:
+                        "docker runtime selected but neither Dockerfile nor package.json found"
+                            .to_owned(),
+                });
+            };
+            let host_port = req.port.unwrap_or(3000);
+            let compose = generate_compose_for_dockerfile(
+                req.project_slug,
+                &dockerfile,
+                host_port,
+                host_port,
+                has_env_file,
+                true,
+            );
+            validate_compose_security(&compose)?;
+            fs::write(release_dir.join(GENERATED_COMPOSE_FILE), compose).map_err(io_err)?;
+            logs.push(format!(
+                "[stage] generated {GENERATED_COMPOSE_FILE} (127.0.0.1:{host_port} -> {host_port})"
+            ));
+        }
+        "static" => {
+            let df = "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\n";
+            fs::write(release_dir.join(GENERATED_DOCKERFILE), df).map_err(io_err)?;
+            let host_port = req.port.unwrap_or(8080);
+            let compose = generate_compose_for_dockerfile(
+                req.project_slug,
+                GENERATED_DOCKERFILE,
+                host_port,
+                80,
+                false,
+                false,
+            );
+            validate_compose_security(&compose)?;
+            fs::write(release_dir.join(GENERATED_COMPOSE_FILE), compose).map_err(io_err)?;
+            logs.push(format!(
+                "[stage] generated nginx:alpine static bundle (127.0.0.1:{host_port} -> 80)"
+            ));
+        }
+        "python" => {
+            if req.run_on_host_build && release_dir.join("pyproject.toml").is_file() {
+                let build_cfg = &policy.config().build;
+                let out = Command::new("systemd-run")
+                    .args([
+                        "--wait",
+                        "--pipe",
+                        "--collect",
+                        "-p",
+                        "DynamicUser=yes",
+                        "-p",
+                        &format!("MemoryMax={}", build_cfg.memory_max),
+                        "-p",
+                        &format!("CPUQuota={}", build_cfg.cpu_quota),
+                        "-p",
+                        &format!("TasksMax={}", build_cfg.tasks_max),
+                        &format!("--working-directory={}", release_dir.display()),
+                        "uv",
+                        "sync",
+                        "--locked",
+                    ])
+                    .output()
+                    .await
+                    .map_err(io_err)?;
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !out.status.success() {
+                    return Err(RpcError {
+                        code: RpcErrorCode::RuntimeError,
+                        message: format!("constrained build failed: {}", stderr.trim()),
+                    });
+                }
+                if !stdout.trim().is_empty() {
+                    logs.push(stdout.trim().to_owned());
+                }
+            } else {
+                logs.push(
+                    "[stage] python release staged (host build disabled or no pyproject.toml)"
+                        .to_owned(),
+                );
+            }
+        }
+        _ => {
+            logs.push("[stage] files release staged".to_owned());
         }
     }
 
-    let digest = format!("rel-{project_slug}-{release_id}");
-    Ok((release_dir.display().to_string(), digest))
+    let digest = format!("rel-{}-{}", req.project_slug, req.release_id);
+    Ok(StageReleaseOutput {
+        release_path: release_dir.display().to_string(),
+        artifact_digest: digest,
+        build_log: Some(truncate_log(&logs.join("\n"))),
+        detected_runtime: Some(detected),
+    })
 }
 
-/// Atomically swaps `<root>/<project_slug>/current` symlink to the target release and optionally restarts systemd unit.
+/// Atomically swaps `<root>/<project_slug>/current` symlink to the target release and activates
+/// the runtime (Docker Compose stack if present, or optional Systemd unit).
 pub async fn activate_release(
     policy: &PolicyEngine,
-    project_slug: &str,
-    release_id: &str,
-    systemd_unit: Option<&str>,
-) -> Result<(String, String), RpcError> {
-    validate_identifier(project_slug, "project_slug")?;
-    validate_identifier(release_id, "release_id")?;
+    req: ActivateReleaseRequest<'_>,
+) -> Result<ActivateReleaseOutput, RpcError> {
+    validate_identifier(req.project_slug, "project_slug")?;
+    validate_identifier(req.release_id, "release_id")?;
 
     if policy.strict_deny_mode() {
         return Err(RpcError {
@@ -187,8 +317,8 @@ pub async fn activate_release(
         .first()
         .cloned()
         .unwrap_or_else(|| PathBuf::from("/srv/rustops/releases"));
-    let project_dir = base_root.join(project_slug);
-    let release_dir = project_dir.join("releases").join(release_id);
+    let project_dir = base_root.join(req.project_slug);
+    let release_dir = project_dir.join("releases").join(req.release_id);
     if !release_dir.is_dir() {
         return Err(RpcError {
             code: RpcErrorCode::NotFound,
@@ -196,21 +326,95 @@ pub async fn activate_release(
         });
     }
 
-    let tmp_link = project_dir.join(format!("current.next.{release_id}"));
+    let tmp_link = project_dir.join(format!("current.next.{}", req.release_id));
     let current_link = project_dir.join("current");
     let _ = fs::remove_file(&tmp_link);
     symlink(&release_dir, &tmp_link).map_err(io_err)?;
     fs::rename(&tmp_link, &current_link).map_err(io_err)?;
 
-    if let Some(unit) = systemd_unit {
-        runtime::execute_service_action(policy, Runtime::Systemd, unit, ServiceActionKind::Restart)
-            .await?;
+    let mut runtime_logs = vec![format!(
+        "[activate] symlinked {} -> {}",
+        current_link.display(),
+        release_dir.display()
+    )];
+    let mut service_target = None;
+
+    let mode = req.runtime_mode.unwrap_or("auto");
+    let compose_candidate = if matches!(mode, "files" | "local" | "python") {
+        None
+    } else if release_dir.join(GENERATED_COMPOSE_FILE).is_file() {
+        Some(GENERATED_COMPOSE_FILE.to_owned())
+    } else {
+        find_compose_file(&release_dir, req.compose_file)
+    };
+
+    if let Some(cf_rel) = compose_candidate {
+        let cf_path = safe_join_relative(&release_dir, &cf_rel)?;
+        let content = fs::read_to_string(&cf_path).map_err(io_err)?;
+        validate_compose_security(&content)?;
+
+        let compose_project = format!("rustops-{}", req.project_slug);
+        runtime_logs.push(format!(
+            "[activate] running docker compose -p {compose_project} -f {cf_rel} up -d --build"
+        ));
+
+        let out = Command::new("docker")
+            .args([
+                "compose",
+                "-p",
+                &compose_project,
+                "-f",
+                &cf_path.display().to_string(),
+                "up",
+                "-d",
+                "--build",
+                "--remove-orphans",
+            ])
+            .current_dir(&current_link)
+            .output()
+            .await
+            .map_err(|err| RpcError {
+                code: RpcErrorCode::RuntimeError,
+                message: format!(
+                    "failed executing docker compose (is Docker installed & running?): {err}"
+                ),
+            })?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stdout.trim().is_empty() {
+            runtime_logs.push(stdout.trim().to_owned());
+        }
+        if !stderr.trim().is_empty() {
+            runtime_logs.push(stderr.trim().to_owned());
+        }
+
+        if !out.status.success() {
+            return Err(RpcError {
+                code: RpcErrorCode::RuntimeError,
+                message: format!(
+                    "docker compose up failed (exit {:?}): {}",
+                    out.status.code(),
+                    truncate_log(&runtime_logs.join("\n"))
+                ),
+            });
+        }
+        service_target = Some(format!("compose:{compose_project}"));
     }
 
-    Ok((
-        current_link.display().to_string(),
-        release_dir.display().to_string(),
-    ))
+    if let Some(unit) = req.systemd_unit {
+        runtime::execute_service_action(policy, Runtime::Systemd, unit, ServiceActionKind::Restart)
+            .await?;
+        runtime_logs.push(format!("[activate] restarted systemd unit {unit}"));
+        service_target = Some(format!("systemd:{unit}"));
+    }
+
+    Ok(ActivateReleaseOutput {
+        active_symlink: current_link.display().to_string(),
+        release_path: release_dir.display().to_string(),
+        runtime_log: Some(truncate_log(&runtime_logs.join("\n"))),
+        service_target,
+    })
 }
 
 pub async fn run_healthcheck(
@@ -287,6 +491,115 @@ pub async fn run_healthcheck(
     }
 }
 
+fn detect_runtime(
+    release_dir: &Path,
+    requested: Option<&str>,
+    compose_file: Option<&str>,
+) -> Result<String, RpcError> {
+    let mode = requested.unwrap_or("auto").trim().to_ascii_lowercase();
+    if mode != "auto" && !mode.is_empty() {
+        return match mode.as_str() {
+            "compose" | "docker" | "static" | "python" | "files" | "local" => Ok(mode),
+            other => Err(RpcError {
+                code: RpcErrorCode::InvalidRequest,
+                message: format!("unsupported runtime_mode '{other}'"),
+            }),
+        };
+    }
+
+    if find_compose_file(release_dir, compose_file).is_some() {
+        return Ok("compose".to_owned());
+    }
+    if release_dir.join("Dockerfile").is_file() || release_dir.join("package.json").is_file() {
+        return Ok("docker".to_owned());
+    }
+    if release_dir.join("index.html").is_file() {
+        return Ok("static".to_owned());
+    }
+    if release_dir.join("pyproject.toml").is_file()
+        || release_dir.join("requirements.txt").is_file()
+    {
+        return Ok("python".to_owned());
+    }
+    Ok("files".to_owned())
+}
+
+fn find_compose_file(release_dir: &Path, explicit: Option<&str>) -> Option<String> {
+    if let Some(cf) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(cf.to_owned());
+    }
+    for name in [
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+    ] {
+        if release_dir.join(name).is_file() {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+fn safe_join_relative(base: &Path, rel: &str) -> Result<PathBuf, RpcError> {
+    let p = Path::new(rel);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: format!("compose_file '{rel}' must be a relative path without '..'"),
+        });
+    }
+    Ok(base.join(p))
+}
+
+fn generate_node_dockerfile(release_dir: &Path, port: u16) -> String {
+    let has_build = fs::read_to_string(release_dir.join("package.json"))
+        .map(|s| s.contains("\"build\""))
+        .unwrap_or(false);
+    let build_line = if has_build { "RUN npm run build\n" } else { "" };
+    format!(
+        "FROM node:22-alpine\nWORKDIR /app\nCOPY package*.json ./\nRUN if [ -f package-lock.json ]; then npm ci; else npm install; fi\nCOPY . .\n{build_line}ENV PORT={port}\nEXPOSE {port}\nCMD [\"npm\", \"start\"]\n"
+    )
+}
+
+fn generate_compose_for_dockerfile(
+    slug: &str,
+    dockerfile: &str,
+    host_port: u16,
+    container_port: u16,
+    has_env_file: bool,
+    pass_port_env: bool,
+) -> String {
+    let env_file_block = if has_env_file {
+        "    env_file:\n      - .env\n"
+    } else {
+        ""
+    };
+    let port_env_block = if pass_port_env {
+        format!("    environment:\n      - PORT={container_port}\n")
+    } else {
+        String::new()
+    };
+    format!(
+        "services:\n  app:\n    container_name: rustops-app-{slug}\n    build:\n      context: .\n      dockerfile: {dockerfile}\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:{host_port}:{container_port}\"\n{env_file_block}{port_env_block}"
+    )
+}
+
+fn truncate_log(input: &str) -> String {
+    if input.len() <= MAX_LOG_BYTES {
+        return input.to_owned();
+    }
+    let start = input.len() - MAX_LOG_BYTES;
+    let mut idx = start;
+    while !input.is_char_boundary(idx) && idx < input.len() {
+        idx += 1;
+    }
+    format!("...[truncated]...\n{}", &input[idx..])
+}
+
 fn validate_identifier(val: &str, field: &str) -> Result<(), RpcError> {
     if val.is_empty()
         || val.len() > 96
@@ -344,5 +657,13 @@ mod tests {
                 .is_err()
         );
         assert!(validate_compose_security("services:\n  app:\n    network_mode: host\n").is_err());
+    }
+
+    #[test]
+    fn generated_compose_passes_security_policy_and_binds_loopback() {
+        let yaml = generate_compose_for_dockerfile("demo", "Dockerfile", 3000, 3000, true, true);
+        assert!(validate_compose_security(&yaml).is_ok());
+        assert!(yaml.contains("127.0.0.1:3000:3000"));
+        assert!(yaml.contains("env_file:"));
     }
 }

@@ -25,6 +25,7 @@ pub struct DeploymentRecord {
     pub state: String,
     pub health_result: Option<String>,
     pub error_message: Option<String>,
+    pub build_log: Option<String>,
     pub created_by: String,
     pub created_at: String,
     pub finished_at: Option<String>,
@@ -152,10 +153,12 @@ pub struct DeploymentRepo;
 #[derive(Debug, Default, Clone)]
 pub struct DeploymentProgress<'a> {
     pub state: &'a str,
+    pub commit_sha: Option<&'a str>,
     pub artifact_digest: Option<&'a str>,
     pub release_path: Option<&'a str>,
     pub health_result: Option<&'a str>,
     pub error_message: Option<&'a str>,
+    pub build_log: Option<&'a str>,
     pub finished: bool,
 }
 
@@ -196,6 +199,7 @@ impl DeploymentRepo {
             state: "queued".to_owned(),
             health_result: None,
             error_message: None,
+            build_log: None,
             created_by: new.created_by,
             created_at: now,
             finished_at: None,
@@ -216,20 +220,24 @@ impl DeploymentRepo {
             r#"
             UPDATE deployments
             SET state = ?2,
-                artifact_digest = COALESCE(?3, artifact_digest),
-                release_path = COALESCE(?4, release_path),
-                health_result = COALESCE(?5, health_result),
-                error_message = COALESCE(?6, error_message),
-                finished_at = COALESCE(?7, finished_at)
+                commit_sha = COALESCE(?3, commit_sha),
+                artifact_digest = COALESCE(?4, artifact_digest),
+                release_path = COALESCE(?5, release_path),
+                health_result = COALESCE(?6, health_result),
+                error_message = COALESCE(?7, error_message),
+                build_log = COALESCE(?8, build_log),
+                finished_at = COALESCE(?9, finished_at)
             WHERE id = ?1
             "#,
         )
         .bind(deployment_id)
         .bind(progress.state)
+        .bind(progress.commit_sha)
         .bind(progress.artifact_digest)
         .bind(progress.release_path)
         .bind(progress.health_result)
         .bind(progress.error_message)
+        .bind(progress.build_log)
         .bind(finished_at)
         .execute(pool)
         .await?;
@@ -243,7 +251,7 @@ impl DeploymentRepo {
         let row = sqlx::query(
             r#"
             SELECT id, project_id, release_id, commit_sha, artifact_digest, release_path,
-                   previous_release_id, state, health_result, error_message,
+                   previous_release_id, state, health_result, error_message, build_log,
                    created_by, created_at, finished_at
             FROM deployments
             WHERE project_id = ?1 AND state = 'succeeded'
@@ -264,7 +272,7 @@ impl DeploymentRepo {
         let row = sqlx::query(
             r#"
             SELECT id, project_id, release_id, commit_sha, artifact_digest, release_path,
-                   previous_release_id, state, health_result, error_message,
+                   previous_release_id, state, health_result, error_message, build_log,
                    created_by, created_at, finished_at
             FROM deployments
             WHERE id = ?1
@@ -281,7 +289,7 @@ impl DeploymentRepo {
         let rows = sqlx::query(
             r#"
             SELECT id, project_id, release_id, commit_sha, artifact_digest, release_path,
-                   previous_release_id, state, health_result, error_message,
+                   previous_release_id, state, health_result, error_message, build_log,
                    created_by, created_at, finished_at
             FROM deployments
             ORDER BY created_at DESC
@@ -289,6 +297,29 @@ impl DeploymentRepo {
             "#,
         )
         .bind(limit.clamp(1, 200))
+        .fetch_all(pool)
+        .await?;
+        rows.into_iter().map(row_to_deployment).collect()
+    }
+
+    pub async fn list_for_project(
+        pool: &SqlitePool,
+        project_id: &str,
+        limit: i64,
+    ) -> Result<Vec<DeploymentRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, project_id, release_id, commit_sha, artifact_digest, release_path,
+                   previous_release_id, state, health_result, error_message, build_log,
+                   created_by, created_at, finished_at
+            FROM deployments
+            WHERE project_id = ?1
+            ORDER BY created_at DESC
+            LIMIT ?2
+            "#,
+        )
+        .bind(project_id)
+        .bind(limit.clamp(1, 100))
         .fetch_all(pool)
         .await?;
         rows.into_iter().map(row_to_deployment).collect()
@@ -307,6 +338,7 @@ fn row_to_deployment(r: sqlx::sqlite::SqliteRow) -> Result<DeploymentRecord, DbE
         state: r.try_get("state")?,
         health_result: r.try_get("health_result")?,
         error_message: r.try_get("error_message")?,
+        build_log: r.try_get("build_log")?,
         created_by: r.try_get("created_by")?,
         created_at: r.try_get("created_at")?,
         finished_at: r.try_get("finished_at")?,

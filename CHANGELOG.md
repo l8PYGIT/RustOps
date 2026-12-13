@@ -2,6 +2,20 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [1.1.0] - 2026-12-13 — Real Git-to-Deploy PaaS & Projects UI
+
+### Added
+- **Real Git Cloner (`crates/rustops-server/src/deploy/git.rs`):** Shallow argv-only `git clone` into `/var/lib/rustops/staging/<slug>/<release_id>`, real `commit_sha` capture, optional private repository auth via encrypted `GIT_TOKEN` passed strictly via `GIT_CONFIG_*` environment variables (never CLI args, URLs, or logs), URL/branch option-injection guards, and automatic staging cleanup.
+- **Auto-Detect Runtime & Real Docker/Compose/Static Activation (`crates/rustops-agent/src/deploy/mod.rs`):** Auto-detects `docker-compose.yml`/`compose.yml`, `Dockerfile`, Node.js (`package.json`), Static (`index.html`), and Python (`pyproject.toml`/`requirements.txt`), generates security-validated loopback-only Compose manifests (`127.0.0.1:<port>`), runs real `docker compose -p rustops-<slug> up -d --build --remove-orphans`, and captures bounded build/runtime logs (`deployments.build_log`).
+- **Project CRUD & Webhook Auto-Deploy (`migrations/0006_git_paas_projects.sql`):** `GET/PATCH/DELETE /api/v1/projects/{id}`, `POST /api/v1/projects/{id}/webhook-secret` (one-time secret generation), and live HMAC-SHA256 webhook auto-deploy when `auto_deploy = true` and branch matches.
+- **Projects & Project Detail UI (`web/src/routes/Projects.svelte`):** `+ New Project` form (Git URL, branch, runtime, port, healthcheck path, private PAT, auto-deploy) and 4-tab Project Detail view (**Deployments & Build Logs**, **Environment / Secrets**, **Git & Webhook**, **Domains**).
+- **Verified One-Line Installer (`install.sh`):** Downloads latest (or pinned `RUSTOPS_VERSION`) Linux `x86_64` GitHub Release, verifies `SHA256SUMS.txt`, and runs `packaging/install.sh` idempotently.
+
+### Fixed
+- Fixed `rustops-agent` RPC timeout clamping so `StageRelease` and `ActivateRelease` honor `[build] timeout_secs` instead of truncating at `30s`.
+- Fixed `packaging/systemd/rustops-agent.service` `ReadWritePaths` to permit optional `-/etc/nginx` and `-/etc/systemd/system` writes under `ProtectSystem=strict`.
+- Fixed `packaging/install.sh` binary search path for extracted release archives and `rustops-server init-admin` post-install hint.
+
 ## [1.0.0] - 2026-12-13 — Production Release
 
 ### Summary

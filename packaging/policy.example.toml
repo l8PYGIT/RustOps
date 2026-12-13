@@ -23,7 +23,7 @@ allow_docker_names = []
 allow_supervisor_programs = []
 
 [discovery]
-allow_scan_roots = ["/srv/rustops"]
+allow_scan_roots = ["/srv/rustops", "/var/lib/rustops/staging"]
 max_depth = 4
 max_entries = 5000
 follow_symlinks = false

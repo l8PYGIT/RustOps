@@ -1,0 +1,220 @@
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use tokio::process::Command;
+
+use crate::redact::redact_log_line;
+
+const GIT_CLONE_TIMEOUT_SECS: u64 = 180;
+
+#[derive(Debug, Clone)]
+pub struct GitCloneResult {
+    pub commit_sha: String,
+    pub log: String,
+}
+
+/// Validates a Git repository URL to block option injection (`--upload-pack`) and dangerous remote helpers (`ext::`).
+pub fn validate_git_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() || url.len() > 1024 {
+        return Err("repository_url must be non-empty and <= 1024 characters".to_owned());
+    }
+    if url.starts_with('-') || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(
+            "repository_url contains invalid leading '-' or whitespace/control chars".to_owned(),
+        );
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("ext::") || lower.contains("fd::") {
+        return Err("git remote helper protocols (ext::, fd::) are forbidden".to_owned());
+    }
+    let allowed = lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("file://")
+        || url.starts_with('/');
+    if !allowed {
+        return Err(
+            "repository_url must start with https://, http://, or file:// (for local repos)"
+                .to_owned(),
+        );
+    }
+    Ok(url.to_owned())
+}
+
+/// Validates a Git branch/ref name against option injection and path traversal.
+pub fn validate_git_branch(raw: &str) -> Result<String, String> {
+    let branch = raw.trim();
+    if branch.is_empty() || branch.len() > 128 {
+        return Err("branch must be non-empty and <= 128 characters".to_owned());
+    }
+    if branch.starts_with('-')
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.contains("..")
+        || !branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+    {
+        return Err(format!("invalid git branch name '{branch}'"));
+    }
+    Ok(branch.to_owned())
+}
+
+/// Clones a Git repository shallowly into `target_dir` using argv-only `git` invocation.
+/// Optional `git_token` is passed strictly via environment (`GIT_CONFIG_*`), never CLI args or URLs.
+pub async fn clone_repository(
+    repo_url: &str,
+    branch: &str,
+    git_token: Option<&str>,
+    target_dir: &Path,
+) -> Result<GitCloneResult, String> {
+    let clean_url = validate_git_url(repo_url)?;
+    let clean_branch = validate_git_branch(branch)?;
+
+    if target_dir.exists() {
+        let _ = fs::remove_dir_all(target_dir);
+    }
+    if let Some(parent) = target_dir.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed creating staging dir '{}': {err}", parent.display()))?;
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_ALLOW_PROTOCOL", "https:http:file");
+
+    let mut extra_secrets: Vec<String> = Vec::new();
+    if let Some(tok) = git_token.map(str::trim).filter(|t| !t.is_empty()) {
+        extra_secrets.push(tok.to_owned());
+        let encoded = BASE64_STD.encode(format!("x-access-token:{tok}"));
+        extra_secrets.push(encoded.clone());
+        cmd.env("GIT_CONFIG_COUNT", "1");
+        cmd.env("GIT_CONFIG_KEY_0", "http.extraheader");
+        cmd.env(
+            "GIT_CONFIG_VALUE_0",
+            format!("AUTHORIZATION: basic {encoded}"),
+        );
+    }
+
+    cmd.args([
+        "clone",
+        "--depth",
+        "1",
+        "--branch",
+        &clean_branch,
+        "--single-branch",
+        "--",
+        &clean_url,
+        &target_dir.display().to_string(),
+    ]);
+
+    let out = tokio::time::timeout(Duration::from_secs(GIT_CLONE_TIMEOUT_SECS), cmd.output())
+        .await
+        .map_err(|_| format!("git clone timed out after {GIT_CLONE_TIMEOUT_SECS}s"))?
+        .map_err(|err| format!("failed executing git binary (is git installed?): {err}"))?;
+
+    let stderr = redact_log_line(&String::from_utf8_lossy(&out.stderr), &extra_secrets);
+    let stdout = redact_log_line(&String::from_utf8_lossy(&out.stdout), &extra_secrets);
+
+    if !out.status.success() {
+        let _ = fs::remove_dir_all(target_dir);
+        return Err(format!(
+            "git clone failed (exit {:?}): {}",
+            out.status.code(),
+            stderr.trim()
+        ));
+    }
+
+    let rev = Command::new("git")
+        .args([
+            "-C",
+            &target_dir.display().to_string(),
+            "rev-parse",
+            "--short=12",
+            "HEAD",
+        ])
+        .output()
+        .await
+        .map_err(|err| format!("failed reading git HEAD commit: {err}"))?;
+
+    let commit_sha = if rev.status.success() {
+        String::from_utf8_lossy(&rev.stdout).trim().to_owned()
+    } else {
+        "unknown".to_owned()
+    };
+
+    let mut log_lines = vec![format!(
+        "[git] cloned {clean_url} (branch={clean_branch}, commit={commit_sha})"
+    )];
+    if !stdout.trim().is_empty() {
+        log_lines.push(stdout.trim().to_owned());
+    }
+    if !stderr.trim().is_empty() {
+        log_lines.push(stderr.trim().to_owned());
+    }
+
+    Ok(GitCloneResult {
+        commit_sha,
+        log: log_lines.join("\n"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsafe_git_urls_and_branches() {
+        assert!(validate_git_url("https://github.com/l8PYGIT/RustOps.git").is_ok());
+        assert!(validate_git_url("--upload-pack=sh").is_err());
+        assert!(validate_git_url("ext::sh -c id").is_err());
+        assert!(validate_git_url("ssh://git@github.com/a/b.git").is_err());
+
+        assert!(validate_git_branch("main").is_ok());
+        assert!(validate_git_branch("release/v1.1").is_ok());
+        assert!(validate_git_branch("-bad").is_err());
+        assert!(validate_git_branch("main..evil").is_err());
+    }
+
+    #[tokio::test]
+    async fn clones_real_local_git_repository_and_reads_commit_sha() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        let staging = tmp.path().join("staging");
+        fs::create_dir_all(&origin).unwrap();
+
+        let status = Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&origin)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+
+        fs::write(origin.join("index.html"), "<h1>Hello RustOps</h1>\n").unwrap();
+        for args in [
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["add", "."],
+            vec!["commit", "-m", "initial"],
+        ] {
+            let s = Command::new("git")
+                .args(&args)
+                .current_dir(&origin)
+                .status()
+                .await
+                .unwrap();
+            assert!(s.success());
+        }
+
+        let repo_url = format!("file://{}", origin.display());
+        let res = clone_repository(&repo_url, "main", None, &staging)
+            .await
+            .expect("real git clone must succeed");
+        assert!(res.commit_sha.len() >= 7);
+        assert!(staging.join("index.html").is_file());
+    }
+}

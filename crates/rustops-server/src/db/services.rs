@@ -13,6 +13,11 @@ pub struct ProjectRecord {
     pub working_dir: String,
     pub repository_url: Option<String>,
     pub branch: Option<String>,
+    pub runtime: String,
+    pub port: Option<u16>,
+    pub auto_deploy: bool,
+    pub compose_file: Option<String>,
+    pub healthcheck_path: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -25,6 +30,23 @@ pub struct NewProject {
     pub working_dir: String,
     pub repository_url: Option<String>,
     pub branch: Option<String>,
+    pub runtime: String,
+    pub port: Option<u16>,
+    pub auto_deploy: bool,
+    pub compose_file: Option<String>,
+    pub healthcheck_path: Option<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct UpdateProject {
+    pub name: Option<String>,
+    pub repository_url: Option<Option<String>>,
+    pub branch: Option<Option<String>>,
+    pub runtime: Option<String>,
+    pub port: Option<Option<u16>>,
+    pub auto_deploy: Option<bool>,
+    pub compose_file: Option<Option<String>>,
+    pub healthcheck_path: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,10 +106,19 @@ impl ProjectRepo {
     pub async fn create(pool: &SqlitePool, new: NewProject) -> Result<ProjectRecord, DbError> {
         let id = new_id();
         let now = now_rfc3339();
+        let runtime = if new.runtime.trim().is_empty() {
+            "auto".to_owned()
+        } else {
+            new.runtime
+        };
         sqlx::query(
             r#"
-            INSERT INTO projects (id, slug, name, ownership, working_dir, repository_url, branch, created_at, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+            INSERT INTO projects (
+                id, slug, name, ownership, working_dir, repository_url, branch,
+                runtime, port, auto_deploy, compose_file, healthcheck_path,
+                created_at, updated_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
             "#,
         )
         .bind(&id)
@@ -97,6 +128,11 @@ impl ProjectRepo {
         .bind(&new.working_dir)
         .bind(&new.repository_url)
         .bind(&new.branch)
+        .bind(&runtime)
+        .bind(new.port.map(i64::from))
+        .bind(if new.auto_deploy { 1i64 } else { 0i64 })
+        .bind(&new.compose_file)
+        .bind(&new.healthcheck_path)
         .bind(&now)
         .execute(pool)
         .await?;
@@ -109,6 +145,11 @@ impl ProjectRepo {
             working_dir: new.working_dir,
             repository_url: new.repository_url,
             branch: new.branch,
+            runtime,
+            port: new.port,
+            auto_deploy: new.auto_deploy,
+            compose_file: new.compose_file,
+            healthcheck_path: new.healthcheck_path,
             created_at: now.clone(),
             updated_at: now,
         })
@@ -117,7 +158,9 @@ impl ProjectRepo {
     pub async fn list(pool: &SqlitePool) -> Result<Vec<ProjectRecord>, DbError> {
         let rows = sqlx::query(
             r#"
-            SELECT id, slug, name, ownership, working_dir, repository_url, branch, created_at, updated_at
+            SELECT id, slug, name, ownership, working_dir, repository_url, branch,
+                   runtime, port, auto_deploy, compose_file, healthcheck_path,
+                   created_at, updated_at
             FROM projects
             ORDER BY name ASC
             "#,
@@ -134,7 +177,9 @@ impl ProjectRepo {
     ) -> Result<Option<ProjectRecord>, DbError> {
         let row = sqlx::query(
             r#"
-            SELECT id, slug, name, ownership, working_dir, repository_url, branch, created_at, updated_at
+            SELECT id, slug, name, ownership, working_dir, repository_url, branch,
+                   runtime, port, auto_deploy, compose_file, healthcheck_path,
+                   created_at, updated_at
             FROM projects
             WHERE id = ?1 OR slug = ?1
             LIMIT 1
@@ -145,6 +190,63 @@ impl ProjectRepo {
         .await?;
 
         row.map(row_to_project).transpose()
+    }
+
+    pub async fn update(
+        pool: &SqlitePool,
+        project_id: &str,
+        patch: UpdateProject,
+    ) -> Result<Option<ProjectRecord>, DbError> {
+        let Some(existing) = Self::get_by_id_or_slug(pool, project_id).await? else {
+            return Ok(None);
+        };
+        let name = patch.name.unwrap_or(existing.name);
+        let repository_url = patch.repository_url.unwrap_or(existing.repository_url);
+        let branch = patch.branch.unwrap_or(existing.branch);
+        let runtime = patch.runtime.unwrap_or(existing.runtime);
+        let port = patch.port.unwrap_or(existing.port);
+        let auto_deploy = patch.auto_deploy.unwrap_or(existing.auto_deploy);
+        let compose_file = patch.compose_file.unwrap_or(existing.compose_file);
+        let healthcheck_path = patch.healthcheck_path.unwrap_or(existing.healthcheck_path);
+        let now = now_rfc3339();
+
+        sqlx::query(
+            r#"
+            UPDATE projects
+            SET name = ?2,
+                repository_url = ?3,
+                branch = ?4,
+                runtime = ?5,
+                port = ?6,
+                auto_deploy = ?7,
+                compose_file = ?8,
+                healthcheck_path = ?9,
+                updated_at = ?10
+            WHERE id = ?1
+            "#,
+        )
+        .bind(&existing.id)
+        .bind(&name)
+        .bind(&repository_url)
+        .bind(&branch)
+        .bind(&runtime)
+        .bind(port.map(i64::from))
+        .bind(if auto_deploy { 1i64 } else { 0i64 })
+        .bind(&compose_file)
+        .bind(&healthcheck_path)
+        .bind(&now)
+        .execute(pool)
+        .await?;
+
+        Self::get_by_id_or_slug(pool, &existing.id).await
+    }
+
+    pub async fn delete(pool: &SqlitePool, project_id: &str) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM projects WHERE id = ?1")
+            .bind(project_id)
+            .execute(pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn set_ownership(
@@ -256,6 +358,8 @@ impl ServiceRepo {
 
 fn row_to_project(row: sqlx::sqlite::SqliteRow) -> Result<ProjectRecord, DbError> {
     let own_str: String = row.try_get("ownership")?;
+    let port_raw: Option<i64> = row.try_get("port")?;
+    let auto_dep: i64 = row.try_get("auto_deploy")?;
     Ok(ProjectRecord {
         id: row.try_get("id")?,
         slug: row.try_get("slug")?,
@@ -266,6 +370,11 @@ fn row_to_project(row: sqlx::sqlite::SqliteRow) -> Result<ProjectRecord, DbError
         working_dir: row.try_get("working_dir")?,
         repository_url: row.try_get("repository_url")?,
         branch: row.try_get("branch")?,
+        runtime: row.try_get("runtime")?,
+        port: port_raw.and_then(|p| u16::try_from(p).ok()),
+        auto_deploy: auto_dep != 0,
+        compose_file: row.try_get("compose_file")?,
+        healthcheck_path: row.try_get("healthcheck_path")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })

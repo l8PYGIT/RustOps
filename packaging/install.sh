@@ -95,6 +95,8 @@ if [[ -d "${SYSTEMD_DEST}" ]]; then
 fi
 
 echo "RustOps installation directories and configuration verified."
-echo "Next steps:"
-echo "  1. Create an admin user: sudo -u rustops ${BIN_DEST}/rustops-server init-admin --username admin"
-echo "  2. Enable & start services: sudo systemctl enable --now rustops-agent.service rustops.service"
+if [[ "${RUSTOPS_QUIET_NEXT_STEPS:-0}" != "1" ]]; then
+  echo "Next steps:"
+  echo "  1. Create an admin user: sudo -u rustops ${BIN_DEST}/rustops-server init-admin --username admin"
+  echo "  2. Enable & start (or restart on upgrade): sudo systemctl enable --now rustops-agent.service rustops.service"
+fi

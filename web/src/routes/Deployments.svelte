@@ -28,6 +28,7 @@
   let errorMessage = $state<string | null>(null);
   let feedback = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
   let deploying = $state(false);
+  let expandedLogId = $state<string | null>(null);
 
   let activeController: AbortController | null = null;
   let loadSeq = 0;
@@ -105,7 +106,7 @@
     if (state === 'failed') {
       return 'background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);';
     }
-    if (state === 'rolled_back' || state === 'staging' || state === 'activating') {
+    if (state === 'cloning' || state === 'rolled_back' || state === 'staging' || state === 'activating') {
       return 'background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);';
     }
     return 'background-color: var(--surface-elevated); color: var(--muted);';
@@ -231,7 +232,16 @@
                 <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs" style="color: var(--muted);">
                   {formatTimestamp(dep.created_at)}
                 </td>
-                <td class="py-3 px-4 whitespace-nowrap text-right">
+                <td class="py-3 px-4 whitespace-nowrap text-right space-x-1.5">
+                  {#if dep.build_log}
+                    <button
+                      type="button"
+                      class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
+                      onclick={() => (expandedLogId = expandedLogId === dep.id ? null : dep.id)}
+                    >
+                      {expandedLogId === dep.id ? 'Hide Log' : 'Log'}
+                    </button>
+                  {/if}
                   {#if dep.previous_release_id}
                     <button
                       type="button"
@@ -240,11 +250,18 @@
                     >
                       Rollback
                     </button>
-                  {:else}
+                  {:else if !dep.build_log}
                     <span class="text-xs" style="color: var(--muted);">—</span>
                   {/if}
                 </td>
               </tr>
+              {#if expandedLogId === dep.id && dep.build_log}
+                <tr>
+                  <td colspan="6" class="px-4 py-3" style="background-color: var(--bg);">
+                    <pre class="text-xs mono-tabular overflow-x-auto max-h-64 overflow-y-auto whitespace-pre-wrap wrap-anywhere">{dep.build_log}</pre>
+                  </td>
+                </tr>
+              {/if}
             {/each}
           </tbody>
         </table>

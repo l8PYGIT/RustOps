@@ -1,0 +1,230 @@
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use hmac::{Hmac, Mac};
+use http_body_util::BodyExt;
+use rustops_server::agent_client::FakeAgentClient;
+use rustops_server::api::{AppState, build_router};
+use rustops_server::auth::{LoginRateLimiter, PeerInfo};
+use rustops_server::config::ServerConfig;
+use rustops_server::crypto::SecretsCipher;
+use rustops_server::db::DbPools;
+use rustops_server::events::EventBus;
+use rustops_server::jobs::JobRunner;
+use serde_json::{Value, json};
+use sha2::Sha256;
+use tempfile::TempDir;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+type HmacSha256 = Hmac<Sha256>;
+
+async fn create_real_git_repo(dir: &Path) -> String {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join("index.html"),
+        "<!doctype html><html><body><h1>RustOps Deployed</h1></body></html>\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "RustOps Test"],
+        vec!["config", "user.email", "test@rustops.local"],
+        vec!["add", "."],
+        vec!["commit", "-m", "initial commit"],
+    ] {
+        let out = Command::new("git")
+            .args(&args)
+            .current_dir(dir)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    format!("file://{}", dir.display())
+}
+
+async fn cli_json(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    let payload = if let Some(v) = body {
+        builder = builder.header("content-type", "application/json");
+        Body::from(v.to_string())
+    } else {
+        Body::empty()
+    };
+    let mut req = builder.body(payload).unwrap();
+    req.extensions_mut().insert(PeerInfo::UnixCli { uid: 0 });
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let val = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    (status, val)
+}
+
+#[tokio::test]
+async fn real_git_project_lifecycle_deploy_and_webhook_auto_deploy() {
+    let tmp = TempDir::new().unwrap();
+    let db = DbPools::connect(&tmp.path().join("rustops.db"))
+        .await
+        .unwrap();
+    let cipher = SecretsCipher::ephemeral();
+    let agent = Arc::new(FakeAgentClient::new());
+    let events = Arc::new(EventBus::new());
+    let staging_root = tmp.path().join("staging");
+    let jobs = JobRunner::new(db.clone(), agent.clone(), (*events).clone())
+        .with_cipher(cipher.clone())
+        .with_staging_root(staging_root.clone());
+
+    let shutdown = CancellationToken::new();
+    let handle = jobs.clone().spawn(shutdown.clone());
+
+    let state = Arc::new(AppState {
+        db: db.clone(),
+        agent: agent.clone(),
+        events,
+        jobs,
+        cipher,
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        config: ServerConfig::default(),
+    });
+    let app = build_router(state);
+
+    let repo_url = create_real_git_repo(&tmp.path().join("sample-repo")).await;
+
+    // 1. Create Git-backed project via API (no working_dir needed!)
+    let (status, created) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "my-site",
+            "name": "My Static Site",
+            "repository_url": repo_url,
+            "branch": "main",
+            "runtime": "auto",
+            "port": 8099,
+            "auto_deploy": true,
+            "git_token": "ghp_secret_test_token_123456"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "resp: {created}");
+    assert_eq!(created["project"]["ownership"], "managed");
+    assert_eq!(created["project"]["port"], 8099);
+    assert_eq!(created["project"]["auto_deploy"], true);
+
+    // 2. Fetch project detail — verify GIT_TOKEN is stored encrypted & never exposed in plaintext
+    let (status, detail) = cli_json(&app, Method::GET, "/api/v1/projects/my-site", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["has_git_token"], true);
+    assert_eq!(detail["has_webhook_secret"], false);
+    assert!(!detail.to_string().contains("ghp_secret_test_token_123456"));
+
+    // 3. Trigger real deployment (actually clones the Git repo, reads commit SHA, scans, stages, activates!)
+    let (status, dep_res) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/my-site/deploy",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let dep_id = dep_res["deployment_id"].as_str().unwrap().to_owned();
+
+    // Poll until terminal state
+    let mut final_dep = Value::Null;
+    for _ in 0..40 {
+        let (_, d) = cli_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/deployments/{dep_id}"),
+            None,
+        )
+        .await;
+        let st = d["deployment"]["state"].as_str().unwrap_or("");
+        if matches!(st, "succeeded" | "failed" | "rolled_back") {
+            final_dep = d["deployment"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_dep["state"], "succeeded", "dep: {final_dep}");
+    let sha = final_dep["commit_sha"].as_str().unwrap_or("");
+    assert!(sha.len() >= 7, "expected real git commit SHA, got '{sha}'");
+    let log = final_dep["build_log"].as_str().unwrap_or("");
+    assert!(
+        log.contains("[git] cloned"),
+        "expected git clone log: {log}"
+    );
+    assert!(
+        !log.contains("ghp_secret_test_token_123456"),
+        "GIT_TOKEN must never leak into build_log"
+    );
+
+    // 4. Generate webhook secret & verify signed GitHub push webhook triggers real auto-deploy!
+    let (status, wh) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/my-site/webhook-secret",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let secret = wh["webhook_secret"].as_str().unwrap().to_owned();
+    assert_eq!(secret.len(), 64);
+
+    let push_body = br#"{"ref":"refs/heads/main","after":"deadbeef1234"}"#;
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(push_body);
+    let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+
+    let wh_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/webhooks/git/my-site")
+        .header("content-type", "application/json")
+        .header("x-hub-signature-256", sig)
+        .header("x-github-delivery", "gh-delivery-auto-1")
+        .body(Body::from(push_body.to_vec()))
+        .unwrap();
+    let wh_resp = app.clone().oneshot(wh_req).await.unwrap();
+    assert_eq!(wh_resp.status(), StatusCode::OK);
+    let wh_bytes = wh_resp.into_body().collect().await.unwrap().to_bytes();
+    let wh_json: Value = serde_json::from_slice(&wh_bytes).unwrap();
+    assert_eq!(wh_json["auto_deploy"], true);
+    assert!(wh_json["deployment_id"].as_str().is_some());
+    assert!(wh_json["job_id"].as_str().is_some());
+
+    // 5. Update & Delete project
+    let (status, upd) = cli_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/projects/my-site",
+        Some(json!({ "auto_deploy": false, "port": 8100 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(upd["project"]["auto_deploy"], false);
+    assert_eq!(upd["project"]["port"], 8100);
+
+    let (status, del) = cli_json(&app, Method::DELETE, "/api/v1/projects/my-site", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(del["deleted"], true);
+
+    shutdown.cancel();
+    let _ = handle.await;
+}

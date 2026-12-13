@@ -156,6 +156,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/projects",
             get(services::list_projects).post(services::create_project),
         )
+        .route(
+            "/api/v1/projects/{id}",
+            get(services::get_project)
+                .patch(services::update_project)
+                .delete(services::delete_project),
+        )
+        .route(
+            "/api/v1/projects/{id}/webhook-secret",
+            post(services::generate_webhook_secret),
+        )
         .route("/api/v1/projects/{id}/adopt", post(services::adopt_project))
         .route("/api/v1/projects/{id}/deploy", post(deploy::trigger_deploy))
         .route(

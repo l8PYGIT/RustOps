@@ -186,25 +186,32 @@ async fn deploy_succeeds_then_failed_healthcheck_triggers_automatic_rollback_and
     let d2_json: serde_json::Value =
         serde_json::from_slice(&d2_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let d2_id = d2_json["deployment_id"].as_str().unwrap().to_owned();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    let mut get2 = Request::builder()
-        .method(Method::GET)
-        .uri(format!("/api/v1/deployments/{d2_id}"))
-        .body(Body::empty())
+    let mut g2_json = serde_json::Value::Null;
+    for _ in 0..60 {
+        let mut get2 = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/v1/deployments/{d2_id}"))
+            .body(Body::empty())
+            .unwrap();
+        get2.extensions_mut().insert(PeerInfo::UnixCli { uid: 0 });
+        g2_json = serde_json::from_slice(
+            &app.clone()
+                .oneshot(get2)
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
         .unwrap();
-    get2.extensions_mut().insert(PeerInfo::UnixCli { uid: 0 });
-    let g2_json: serde_json::Value = serde_json::from_slice(
-        &app.oneshot(get2)
-            .await
-            .unwrap()
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes(),
-    )
-    .unwrap();
+        let st = g2_json["deployment"]["state"].as_str().unwrap_or("");
+        if matches!(st, "succeeded" | "failed" | "rolled_back") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(g2_json["deployment"]["state"], "rolled_back");
     let activated = agent.activated_releases();
     assert_eq!(

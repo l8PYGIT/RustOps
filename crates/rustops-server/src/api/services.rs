@@ -14,9 +14,14 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::api::{ApiError, AppState, RequestId, publish_audit_event};
 use crate::auth::Actor;
-use crate::db::{AuditRepo, NewAuditEntry, NewProject, ProjectRepo, ServiceRepo};
+use crate::db::{
+    AuditRepo, DeploymentRepo, DomainRepo, NewAuditEntry, NewProject, ProjectRepo, SecretRepo,
+    ServiceRepo, UpdateProject,
+};
+use crate::deploy::{validate_git_branch, validate_git_url};
 use crate::events::EVENT_SERVICE_UPDATED;
 use crate::redact::redact_log_line;
+use rand::RngCore;
 
 static SERVICE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
 
@@ -34,9 +39,39 @@ fn lock_for_service(service_id: &str) -> Arc<AsyncMutex<()>> {
 pub struct CreateProjectRequest {
     pub slug: String,
     pub name: String,
-    pub working_dir: String,
+    pub working_dir: Option<String>,
     pub repository_url: Option<String>,
     pub branch: Option<String>,
+    pub runtime: Option<String>,
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub auto_deploy: bool,
+    pub compose_file: Option<String>,
+    pub healthcheck_path: Option<String>,
+    pub git_token: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateProjectRequest {
+    pub name: Option<String>,
+    pub repository_url: Option<String>,
+    pub branch: Option<String>,
+    pub runtime: Option<String>,
+    pub port: Option<u16>,
+    pub clear_port: Option<bool>,
+    pub auto_deploy: Option<bool>,
+    pub compose_file: Option<String>,
+    pub healthcheck_path: Option<String>,
+    pub git_token: Option<String>,
+}
+
+fn validate_runtime_mode(raw: &str) -> Result<String, &'static str> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" | "auto" => Ok("auto".to_owned()),
+        "compose" | "docker" | "static" | "python" | "files" | "local" => Ok(normalized),
+        _ => Err("runtime must be one of: auto, compose, docker, static, python, files"),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -66,33 +101,108 @@ pub async fn create_project(
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let slug = req.slug.trim().to_ascii_lowercase();
     let name = req.name.trim().to_owned();
-    let working_dir = req.working_dir.trim().to_owned();
     if slug.is_empty()
+        || slug.len() > 64
         || !slug
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
     {
         return Err(ApiError::bad_request(
             &request_id,
-            "project slug must be non-empty lowercase alphanumeric, '-' or '_'",
+            "project slug must be 1..64 lowercase alphanumeric, '-' or '_'",
         ));
     }
-    if name.is_empty() || working_dir.is_empty() {
+    if name.is_empty() {
         return Err(ApiError::bad_request(
             &request_id,
-            "project name and working_dir are required",
+            "project name is required",
         ));
     }
+
+    let repository_url = match req
+        .repository_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => {
+            Some(validate_git_url(url).map_err(|msg| ApiError::bad_request(&request_id, msg))?)
+        }
+        None => None,
+    };
+
+    let branch = match req
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(b) => {
+            Some(validate_git_branch(b).map_err(|msg| ApiError::bad_request(&request_id, msg))?)
+        }
+        None if repository_url.is_some() => Some("main".to_owned()),
+        None => None,
+    };
+
+    let working_dir = match req
+        .working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(dir) => dir.to_owned(),
+        None if repository_url.is_some() => format!("/srv/rustops/stacks/{slug}/current"),
+        None => {
+            return Err(ApiError::bad_request(
+                &request_id,
+                "either repository_url or working_dir is required",
+            ));
+        }
+    };
+
+    let runtime = validate_runtime_mode(req.runtime.as_deref().unwrap_or("auto"))
+        .map_err(|msg| ApiError::bad_request(&request_id, msg))?;
+
+    if let Some(0) = req.port {
+        return Err(ApiError::bad_request(
+            &request_id,
+            "port must be between 1 and 65535",
+        ));
+    }
+
+    let ownership = if repository_url.is_some() {
+        Ownership::Managed
+    } else {
+        Ownership::Discovered
+    };
+
+    let compose_file = req
+        .compose_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let healthcheck_path = req
+        .healthcheck_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     let project = ProjectRepo::create(
         &state.db.writer,
         NewProject {
             slug,
             name,
-            ownership: Ownership::Discovered,
+            ownership,
             working_dir,
-            repository_url: req.repository_url,
-            branch: req.branch,
+            repository_url,
+            branch,
+            runtime,
+            port: req.port,
+            auto_deploy: req.auto_deploy,
+            compose_file,
+            healthcheck_path,
         },
     )
     .await
@@ -109,12 +219,275 @@ pub async fn create_project(
         }
     })?;
 
+    if let Some(token) = req
+        .git_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        SecretRepo::upsert(
+            &state.db.writer,
+            &state.cipher,
+            &project.id,
+            "GIT_TOKEN",
+            token,
+        )
+        .await
+        .map_err(|err| {
+            ApiError::internal(&request_id, format!("failed saving git token: {err}"))
+        })?;
+    }
+
     if let Ok(audit) = AuditRepo::record(
         &state.db.writer,
         NewAuditEntry {
             actor: actor.audit_actor(),
             actor_type: actor.actor_type().to_owned(),
             action: "project.create".to_owned(),
+            target_type: Some("project".to_owned()),
+            target_id: Some(project.id.clone()),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({
+                "slug": project.slug,
+                "runtime": project.runtime,
+                "has_repo": project.repository_url.is_some(),
+            }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok((StatusCode::CREATED, Json(json!({ "project": project }))))
+}
+
+pub async fn get_project(
+    State(state): State<Arc<AppState>>,
+    _actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let project = ProjectRepo::get_by_id_or_slug(&state.db.reader, &id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| ApiError::not_found(&request_id, format!("project '{id}' not found")))?;
+
+    let deployments = DeploymentRepo::list_for_project(&state.db.reader, &project.id, 30)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+    let secrets = SecretRepo::list_metadata(&state.db.reader, &project.id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+    let domains = DomainRepo::list_for_project(&state.db.reader, &project.id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+
+    let has_git_token = secrets.iter().any(|s| s.key == "GIT_TOKEN");
+    let has_webhook_secret = secrets.iter().any(|s| s.key == "WEBHOOK_SECRET");
+
+    Ok(Json(json!({
+        "project": project,
+        "deployments": deployments,
+        "secrets": secrets,
+        "domains": domains,
+        "has_git_token": has_git_token,
+        "has_webhook_secret": has_webhook_secret,
+        "webhook_path": format!("/api/v1/webhooks/git/{}", project.slug),
+    })))
+}
+
+pub async fn update_project(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateProjectRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let existing = ProjectRepo::get_by_id_or_slug(&state.db.reader, &id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| ApiError::not_found(&request_id, format!("project '{id}' not found")))?;
+
+    let repository_url = match req.repository_url {
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => Some(Some(
+            validate_git_url(&raw).map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+        )),
+        None => None,
+    };
+    let branch = match req.branch {
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => Some(Some(
+            validate_git_branch(&raw).map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+        )),
+        None => None,
+    };
+    let runtime = match req.runtime {
+        Some(raw) => Some(
+            validate_runtime_mode(&raw).map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+        ),
+        None => None,
+    };
+    let port = if req.clear_port == Some(true) {
+        Some(None)
+    } else if let Some(p) = req.port {
+        if p == 0 {
+            return Err(ApiError::bad_request(
+                &request_id,
+                "port must be between 1 and 65535",
+            ));
+        }
+        Some(Some(p))
+    } else {
+        None
+    };
+
+    let patch = UpdateProject {
+        name: req
+            .name
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty()),
+        repository_url,
+        branch,
+        runtime,
+        port,
+        auto_deploy: req.auto_deploy,
+        compose_file: req.compose_file.map(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }),
+        healthcheck_path: req.healthcheck_path.map(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }),
+    };
+
+    let updated = ProjectRepo::update(&state.db.writer, &existing.id, patch)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("failed updating project: {err}")))?
+        .ok_or_else(|| ApiError::not_found(&request_id, format!("project '{id}' not found")))?;
+
+    if let Some(token) = req
+        .git_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        SecretRepo::upsert(
+            &state.db.writer,
+            &state.cipher,
+            &updated.id,
+            "GIT_TOKEN",
+            token,
+        )
+        .await
+        .map_err(|err| {
+            ApiError::internal(&request_id, format!("failed saving git token: {err}"))
+        })?;
+    }
+
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "project.update".to_owned(),
+            target_type: Some("project".to_owned()),
+            target_id: Some(updated.id.clone()),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({
+                "slug": updated.slug,
+                "auto_deploy": updated.auto_deploy,
+                "runtime": updated.runtime,
+            }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok(Json(json!({ "project": updated })))
+}
+
+pub async fn delete_project(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let existing = ProjectRepo::get_by_id_or_slug(&state.db.reader, &id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| ApiError::not_found(&request_id, format!("project '{id}' not found")))?;
+
+    let deleted = ProjectRepo::delete(&state.db.writer, &existing.id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "project.delete".to_owned(),
+            target_type: Some("project".to_owned()),
+            target_id: Some(existing.id.clone()),
+            result: if deleted { "ok" } else { "not_found" }.to_owned(),
+            request_id,
+            details_json: json!({ "slug": existing.slug }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+pub async fn generate_webhook_secret(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let project = ProjectRepo::get_by_id_or_slug(&state.db.reader, &id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| ApiError::not_found(&request_id, format!("project '{id}' not found")))?;
+
+    let mut raw = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    let secret = hex::encode(raw);
+
+    SecretRepo::upsert(
+        &state.db.writer,
+        &state.cipher,
+        &project.id,
+        "WEBHOOK_SECRET",
+        &secret,
+    )
+    .await
+    .map_err(|err| ApiError::internal(&request_id, format!("failed storing secret: {err}")))?;
+
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "project.webhook_secret_rotated".to_owned(),
             target_type: Some("project".to_owned()),
             target_id: Some(project.id.clone()),
             result: "ok".to_owned(),
@@ -127,7 +500,10 @@ pub async fn create_project(
         publish_audit_event(&state.events, &audit);
     }
 
-    Ok((StatusCode::CREATED, Json(json!({ "project": project }))))
+    Ok(Json(json!({
+        "webhook_secret": secret,
+        "webhook_path": format!("/api/v1/webhooks/git/{}", project.slug),
+    })))
 }
 
 pub async fn adopt_project(

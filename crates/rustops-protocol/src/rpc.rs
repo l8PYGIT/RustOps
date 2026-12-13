@@ -116,11 +116,21 @@ pub enum AgentOperation {
         env_vars: Vec<(String, String)>,
         run_on_host_build: bool,
         compose_file: Option<String>,
+        #[serde(default)]
+        runtime_mode: Option<String>,
+        #[serde(default)]
+        port: Option<u16>,
     },
     ActivateRelease {
         project_slug: String,
         release_id: String,
         systemd_unit: Option<String>,
+        #[serde(default)]
+        runtime_mode: Option<String>,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        compose_file: Option<String>,
     },
     RunHealthcheck {
         kind: HealthcheckKind,
@@ -209,10 +219,18 @@ pub enum AgentResponse {
     ReleaseStaged {
         release_path: String,
         artifact_digest: String,
+        #[serde(default)]
+        build_log: Option<String>,
+        #[serde(default)]
+        detected_runtime: Option<String>,
     },
     ReleaseActivated {
         active_symlink: String,
         release_path: String,
+        #[serde(default)]
+        runtime_log: Option<String>,
+        #[serde(default)]
+        service_target: Option<String>,
     },
     HealthcheckResult {
         healthy: bool,

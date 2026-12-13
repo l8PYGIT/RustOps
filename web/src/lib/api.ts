@@ -455,6 +455,58 @@ export interface ProjectView {
   working_dir: string;
   repository_url: string | null;
   branch: string | null;
+  runtime: string;
+  port: number | null;
+  auto_deploy: boolean;
+  compose_file: string | null;
+  healthcheck_path: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface SecretMetadataView {
+  id: string;
+  project_id: string;
+  key: string;
+  key_version: number;
+  updated_at: string;
+}
+
+export interface ProjectDetailResponse {
+  project: ProjectView;
+  deployments: DeploymentView[];
+  secrets: SecretMetadataView[];
+  domains: DomainView[];
+  has_git_token: boolean;
+  has_webhook_secret: boolean;
+  webhook_path: string;
+}
+
+export interface CreateProjectPayload {
+  slug: string;
+  name: string;
+  working_dir?: string;
+  repository_url?: string;
+  branch?: string;
+  runtime?: string;
+  port?: number;
+  auto_deploy?: boolean;
+  compose_file?: string;
+  healthcheck_path?: string;
+  git_token?: string;
+}
+
+export interface UpdateProjectPayload {
+  name?: string;
+  repository_url?: string;
+  branch?: string;
+  runtime?: string;
+  port?: number;
+  clear_port?: boolean;
+  auto_deploy?: boolean;
+  compose_file?: string;
+  healthcheck_path?: string;
+  git_token?: string;
 }
 
 export interface DeploymentView {
@@ -467,6 +519,7 @@ export interface DeploymentView {
   state: string;
   health_result: string | null;
   error_message: string | null;
+  build_log: string | null;
   created_by: string;
   created_at: string;
   finished_at: string | null;
@@ -474,6 +527,78 @@ export interface DeploymentView {
 
 export async function listProjects(signal?: AbortSignal): Promise<{ projects: ProjectView[] }> {
   return apiFetch<{ projects: ProjectView[] }>('/api/v1/projects', { signal });
+}
+
+export async function getProject(
+  idOrSlug: string,
+  signal?: AbortSignal,
+): Promise<ProjectDetailResponse> {
+  return apiFetch<ProjectDetailResponse>(
+    `/api/v1/projects/${encodeURIComponent(idOrSlug)}`,
+    { signal },
+  );
+}
+
+export async function createProject(
+  payload: CreateProjectPayload,
+): Promise<{ project: ProjectView }> {
+  return apiFetch<{ project: ProjectView }>('/api/v1/projects', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateProject(
+  idOrSlug: string,
+  payload: UpdateProjectPayload,
+): Promise<{ project: ProjectView }> {
+  return apiFetch<{ project: ProjectView }>(
+    `/api/v1/projects/${encodeURIComponent(idOrSlug)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function deleteProject(idOrSlug: string): Promise<{ deleted: boolean }> {
+  return apiFetch<{ deleted: boolean }>(
+    `/api/v1/projects/${encodeURIComponent(idOrSlug)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function setProjectSecret(
+  idOrSlug: string,
+  key: string,
+  value: string,
+): Promise<{ secret: SecretMetadataView }> {
+  return apiFetch<{ secret: SecretMetadataView }>(
+    `/api/v1/projects/${encodeURIComponent(idOrSlug)}/secrets`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ key, value }),
+    },
+  );
+}
+
+export async function deleteProjectSecret(
+  idOrSlug: string,
+  key: string,
+): Promise<{ deleted: boolean }> {
+  return apiFetch<{ deleted: boolean }>(
+    `/api/v1/projects/${encodeURIComponent(idOrSlug)}/secrets/${encodeURIComponent(key)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function generateWebhookSecret(
+  idOrSlug: string,
+): Promise<{ webhook_secret: string; webhook_path: string }> {
+  return apiFetch<{ webhook_secret: string; webhook_path: string }>(
+    `/api/v1/projects/${encodeURIComponent(idOrSlug)}/webhook-secret`,
+    { method: 'POST', body: JSON.stringify({}) },
+  );
 }
 
 export async function listDeployments(
@@ -584,6 +709,7 @@ export async function listDomains(signal?: AbortSignal): Promise<{ domains: Doma
 }
 
 export async function createDomain(payload: {
+  project_id?: string;
   domain: string;
   upstream: string;
   ssl_enabled: boolean;

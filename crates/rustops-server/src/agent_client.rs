@@ -438,10 +438,13 @@ impl AgentClient for FakeAgentClient {
             AgentOperation::StageRelease {
                 project_slug,
                 release_id,
+                runtime_mode,
                 ..
             } => Ok(AgentResponse::ReleaseStaged {
                 release_path: format!("/srv/rustops/releases/{project_slug}/{release_id}"),
                 artifact_digest: format!("sha256:fake-{release_id}"),
+                build_log: Some(format!("[fake-stage] staged {project_slug}/{release_id}")),
+                detected_runtime: runtime_mode.or_else(|| Some("static".to_owned())),
             }),
             AgentOperation::ActivateRelease {
                 project_slug,
@@ -452,6 +455,8 @@ impl AgentClient for FakeAgentClient {
                 Ok(AgentResponse::ReleaseActivated {
                     active_symlink: format!("/srv/rustops/apps/{project_slug}/current"),
                     release_path: format!("/srv/rustops/releases/{project_slug}/{release_id}"),
+                    runtime_log: Some(format!("[fake-activate] activated {release_id}")),
+                    service_target: Some(format!("compose:rustops-{project_slug}")),
                 })
             }
             AgentOperation::RunHealthcheck { target, .. } => {

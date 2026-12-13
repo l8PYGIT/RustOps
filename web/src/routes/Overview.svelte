@@ -18,6 +18,7 @@
     onNavigate: (
       route:
         | 'overview'
+        | 'projects'
         | 'discovery'
         | 'services'
         | 'deployments'

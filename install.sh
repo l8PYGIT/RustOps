@@ -91,7 +91,7 @@ if [[ ! -f "${TMP_DIR}/bundle/packaging/install.sh" ]]; then
   exit 1
 fi
 
-RUSTOPS_BUILD_DIR="${TMP_DIR}/bundle" bash "${TMP_DIR}/bundle/packaging/install.sh"
+RUSTOPS_BUILD_DIR="${TMP_DIR}/bundle" RUSTOPS_QUIET_NEXT_STEPS=1 bash "${TMP_DIR}/bundle/packaging/install.sh"
 
 for bin in rustops-agent rustops-server rustops; do
   if [[ ! -x "${BIN_DEST}/${bin}" ]]; then

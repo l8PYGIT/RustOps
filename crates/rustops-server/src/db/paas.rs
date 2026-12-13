@@ -83,24 +83,44 @@ impl DomainRepo {
         .fetch_all(pool)
         .await?;
 
-        rows.into_iter()
-            .map(|r| {
-                let ssl: i64 = r.try_get("ssl_enabled")?;
-                Ok(DomainRecord {
-                    id: r.try_get("id")?,
-                    project_id: r.try_get("project_id")?,
-                    domain: r.try_get("domain")?,
-                    upstream: r.try_get("upstream")?,
-                    ssl_enabled: ssl != 0,
-                    config_path: r.try_get("config_path")?,
-                    owner: r.try_get("owner")?,
-                    state: r.try_get("state")?,
-                    created_at: r.try_get("created_at")?,
-                    updated_at: r.try_get("updated_at")?,
-                })
-            })
-            .collect()
+        rows.into_iter().map(row_to_domain).collect()
     }
+
+    pub async fn list_for_project(
+        pool: &SqlitePool,
+        project_id: &str,
+    ) -> Result<Vec<DomainRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, project_id, domain, upstream, ssl_enabled, config_path,
+                   owner, state, created_at, updated_at
+            FROM domains
+            WHERE project_id = ?1
+            ORDER BY domain ASC
+            "#,
+        )
+        .bind(project_id)
+        .fetch_all(pool)
+        .await?;
+
+        rows.into_iter().map(row_to_domain).collect()
+    }
+}
+
+fn row_to_domain(r: sqlx::sqlite::SqliteRow) -> Result<DomainRecord, DbError> {
+    let ssl: i64 = r.try_get("ssl_enabled")?;
+    Ok(DomainRecord {
+        id: r.try_get("id")?,
+        project_id: r.try_get("project_id")?,
+        domain: r.try_get("domain")?,
+        upstream: r.try_get("upstream")?,
+        ssl_enabled: ssl != 0,
+        config_path: r.try_get("config_path")?,
+        owner: r.try_get("owner")?,
+        state: r.try_get("state")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
 }
 
 pub struct WebhookDeliveryRepo;

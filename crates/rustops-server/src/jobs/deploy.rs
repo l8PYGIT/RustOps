@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rustops_protocol::{
     AgentOperation, AgentResponse, HealthcheckKind, PROTOCOL_VERSION, RpcError, RpcErrorCode,
@@ -14,9 +16,10 @@ use crate::db::{
     AuditRepo, DbPools, DeploymentProgress, DeploymentRepo, JobRecord, NewAuditEntry, ProjectRepo,
     SecretRepo, new_id,
 };
-use crate::deploy::scan_directory_for_secrets;
+use crate::deploy::{clone_repository, scan_directory_for_secrets};
 use crate::events::{EVENT_AUDIT_CREATED, EVENT_DEPLOYMENT_UPDATED, EventBus};
 use crate::jobs::JobRunnerError;
+use crate::redact::redact_log_line;
 
 #[derive(Debug, Deserialize)]
 pub struct DeployJobPayload {
@@ -46,11 +49,22 @@ pub struct RollbackJobPayload {
     pub systemd_unit: Option<String>,
 }
 
+struct StagingCleanupGuard(Option<PathBuf>);
+
+impl Drop for StagingCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 pub async fn execute_deploy(
     db: &DbPools,
     agent: &dyn AgentClient,
     events: &EventBus,
     cipher: &SecretsCipher,
+    staging_root: &Path,
     job: &JobRecord,
     cancel: &CancellationToken,
 ) -> Result<serde_json::Value, JobRunnerError> {
@@ -71,19 +85,99 @@ pub async fn execute_deploy(
             })
         })?;
 
-    // 1. Secret scan on staging working_dir before staging release (zero secret leakage).
-    let findings = scan_directory_for_secrets(Path::new(&project.working_dir));
+    // Decrypt project env secrets ONLY in memory right before clone/stage RPC calls.
+    let env_vars = SecretRepo::decrypt_all_for_project(&db.reader, cipher, &project.id).await?;
+    let secret_values: Vec<String> = env_vars.iter().map(|(_, v)| v.clone()).collect();
+    let git_token = env_vars
+        .iter()
+        .find(|(k, _)| k == "GIT_TOKEN")
+        .map(|(_, v)| v.as_str());
+
+    let mut combined_logs: Vec<String> = Vec::new();
+    let mut resolved_commit: Option<String> = None;
+    let mut _cleanup_guard = StagingCleanupGuard(None);
+
+    // 1. Real Git clone into staging dir when project has a repository_url; otherwise use working_dir.
+    let effective_source_dir = if let Some(repo_url) = project
+        .repository_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let branch = project
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main");
+
+        let _ = DeploymentRepo::update_progress(
+            &db.writer,
+            &payload.deployment_id,
+            DeploymentProgress {
+                state: "cloning",
+                ..Default::default()
+            },
+        )
+        .await;
+        publish_deployment(db, events, &payload.deployment_id).await;
+
+        let staging_dir = staging_root.join(&project.slug).join(&payload.release_id);
+        _cleanup_guard = StagingCleanupGuard(Some(staging_dir.clone()));
+
+        match clone_repository(repo_url, branch, git_token, &staging_dir).await {
+            Ok(cloned) => {
+                resolved_commit = Some(cloned.commit_sha.clone());
+                combined_logs.push(cloned.log);
+                let log_snapshot = redact_log_line(&combined_logs.join("\n"), &secret_values);
+                let _ = DeploymentRepo::update_progress(
+                    &db.writer,
+                    &payload.deployment_id,
+                    DeploymentProgress {
+                        state: "staging",
+                        commit_sha: Some(&cloned.commit_sha),
+                        build_log: Some(&log_snapshot),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                publish_deployment(db, events, &payload.deployment_id).await;
+                staging_dir.display().to_string()
+            }
+            Err(err) => {
+                let safe_err = redact_log_line(&err, &secret_values);
+                combined_logs.push(format!("[git] ERROR: {safe_err}"));
+                return fail_deploy(
+                    db,
+                    events,
+                    &payload.deployment_id,
+                    safe_err,
+                    Some(&combined_logs.join("\n")),
+                )
+                .await;
+            }
+        }
+    } else {
+        project.working_dir.clone()
+    };
+
+    // 2. Secret scan on staging tree before handing off to privileged agent (zero secret leakage).
+    let findings = scan_directory_for_secrets(Path::new(&effective_source_dir));
     if !findings.is_empty() {
         let msg = format!(
             "deployment blocked: {} potential secret finding(s) in staging tree",
             findings.len()
         );
+        combined_logs.push(format!("[scan] BLOCKED: {msg}"));
+        let log_snapshot = redact_log_line(&combined_logs.join("\n"), &secret_values);
         let _ = DeploymentRepo::update_progress(
             &db.writer,
             &payload.deployment_id,
             DeploymentProgress {
                 state: "failed",
+                commit_sha: resolved_commit.as_deref(),
                 error_message: Some(&msg),
+                build_log: Some(&log_snapshot),
                 finished: true,
                 ..Default::default()
             },
@@ -100,19 +194,23 @@ pub async fn execute_deploy(
         return Err(JobRunnerError::Cancelled);
     }
 
-    // 2. Decrypt project env secrets ONLY in memory right before RPC call.
-    let env_vars = SecretRepo::decrypt_all_for_project(&db.reader, cipher, &project.id).await?;
-
     let _ = DeploymentRepo::update_progress(
         &db.writer,
         &payload.deployment_id,
         DeploymentProgress {
             state: "staging",
+            commit_sha: resolved_commit.as_deref(),
             ..Default::default()
         },
     )
     .await;
     publish_deployment(db, events, &payload.deployment_id).await;
+
+    let effective_compose = payload
+        .compose_file
+        .clone()
+        .or_else(|| project.compose_file.clone());
+    let runtime_mode = Some(project.runtime.clone());
 
     let stage_resp = agent
         .call(RpcRequestEnvelope {
@@ -123,90 +221,180 @@ pub async fn execute_deploy(
             operation: AgentOperation::StageRelease {
                 project_slug: project.slug.clone(),
                 release_id: payload.release_id.clone(),
-                source_dir: project.working_dir.clone(),
+                source_dir: effective_source_dir,
                 env_vars,
                 run_on_host_build: payload.run_on_host_build,
-                compose_file: payload.compose_file.clone(),
+                compose_file: effective_compose.clone(),
+                runtime_mode: runtime_mode.clone(),
+                port: project.port,
             },
         })
         .await;
 
-    let (release_path, artifact_digest) = match stage_resp {
+    let (release_path, artifact_digest, detected_runtime) = match stage_resp {
         Ok(AgentResponse::ReleaseStaged {
             release_path,
             artifact_digest,
-        }) => (release_path, artifact_digest),
+            build_log,
+            detected_runtime,
+        }) => {
+            if let Some(log) = build_log {
+                combined_logs.push(redact_log_line(&log, &secret_values));
+            }
+            (release_path, artifact_digest, detected_runtime)
+        }
         Ok(other) => {
             return fail_deploy(
                 db,
                 events,
                 &payload.deployment_id,
                 format!("unexpected response to StageRelease: {other:?}"),
+                Some(&combined_logs.join("\n")),
             )
             .await;
         }
         Err(err) => {
-            return fail_deploy(db, events, &payload.deployment_id, err.to_string()).await;
+            let safe_err = redact_log_line(&err.to_string(), &secret_values);
+            combined_logs.push(format!("[stage] ERROR: {safe_err}"));
+            return fail_deploy(
+                db,
+                events,
+                &payload.deployment_id,
+                safe_err,
+                Some(&combined_logs.join("\n")),
+            )
+            .await;
         }
     };
 
-    // 3. Activate release atomically.
+    // 3. Activate release atomically (symlink swap + docker compose up / systemd restart).
+    let log_snapshot = redact_log_line(&combined_logs.join("\n"), &secret_values);
     let _ = DeploymentRepo::update_progress(
         &db.writer,
         &payload.deployment_id,
         DeploymentProgress {
             state: "activating",
+            commit_sha: resolved_commit.as_deref(),
             artifact_digest: Some(&artifact_digest),
             release_path: Some(&release_path),
+            build_log: Some(&log_snapshot),
             ..Default::default()
         },
     )
     .await;
     publish_deployment(db, events, &payload.deployment_id).await;
 
-    if let Err(err) = agent
+    let effective_runtime = detected_runtime.or(runtime_mode);
+    match agent
         .call(RpcRequestEnvelope {
             version: PROTOCOL_VERSION,
             request_id: job.id.clone(),
             actor: job.created_by.clone(),
-            timeout_secs: Some(30),
+            timeout_secs: Some(600),
             operation: AgentOperation::ActivateRelease {
                 project_slug: project.slug.clone(),
                 release_id: payload.release_id.clone(),
                 systemd_unit: payload.systemd_unit.clone(),
+                runtime_mode: effective_runtime.clone(),
+                port: project.port,
+                compose_file: effective_compose.clone(),
             },
         })
         .await
     {
-        return fail_deploy(db, events, &payload.deployment_id, err.to_string()).await;
+        Ok(AgentResponse::ReleaseActivated { runtime_log, .. }) => {
+            if let Some(log) = runtime_log {
+                combined_logs.push(redact_log_line(&log, &secret_values));
+            }
+        }
+        Ok(other) => {
+            return fail_deploy(
+                db,
+                events,
+                &payload.deployment_id,
+                format!("unexpected response to ActivateRelease: {other:?}"),
+                Some(&combined_logs.join("\n")),
+            )
+            .await;
+        }
+        Err(err) => {
+            let safe_err = redact_log_line(&err.to_string(), &secret_values);
+            combined_logs.push(format!("[activate] ERROR: {safe_err}"));
+            return fail_deploy(
+                db,
+                events,
+                &payload.deployment_id,
+                safe_err,
+                Some(&combined_logs.join("\n")),
+            )
+            .await;
+        }
     }
 
-    // 4. Optional SSRF-safe healthcheck with automatic rollback to previous_release_id on failure!
-    let mut health_summary = "skipped".to_owned();
-    if let (Some(kind), Some(target)) = (
+    // 4. Optional SSRF-safe healthcheck (explicit override OR derived from project port + healthcheck_path)
+    // with automatic rollback to previous_release_id on failure!
+    let derived_hc = match (
         payload.healthcheck_kind,
         payload.healthcheck_target.as_deref(),
     ) {
-        let hc_res = agent
-            .call(RpcRequestEnvelope {
-                version: PROTOCOL_VERSION,
-                request_id: job.id.clone(),
-                actor: job.created_by.clone(),
-                timeout_secs: Some(20),
-                operation: AgentOperation::RunHealthcheck {
-                    kind,
-                    target: target.to_owned(),
-                    timeout_secs: 5,
-                },
-            })
-            .await;
+        (Some(k), Some(t)) => Some((k, t.to_owned())),
+        _ => match (project.port, project.healthcheck_path.as_deref()) {
+            (Some(port), Some(path)) if !path.trim().is_empty() => {
+                let p = if path.starts_with('/') {
+                    path.to_owned()
+                } else {
+                    format!("/{path}")
+                };
+                Some((HealthcheckKind::Http, format!("http://127.0.0.1:{port}{p}")))
+            }
+            _ => None,
+        },
+    };
 
-        let (healthy, detail) = match hc_res {
-            Ok(AgentResponse::HealthcheckResult { healthy, detail }) => (healthy, detail),
-            Ok(other) => (false, format!("unexpected healthcheck response: {other:?}")),
-            Err(err) => (false, err.to_string()),
-        };
+    let mut health_summary = "skipped".to_owned();
+    if let Some((kind, target)) = derived_hc {
+        let mut healthy = false;
+        let mut detail = String::new();
+        // Brief readiness retry for freshly started containers (max 3 attempts).
+        for attempt in 1..=3 {
+            let hc_res = agent
+                .call(RpcRequestEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: job.id.clone(),
+                    actor: job.created_by.clone(),
+                    timeout_secs: Some(20),
+                    operation: AgentOperation::RunHealthcheck {
+                        kind,
+                        target: target.clone(),
+                        timeout_secs: 5,
+                    },
+                })
+                .await;
+
+            match hc_res {
+                Ok(AgentResponse::HealthcheckResult {
+                    healthy: ok,
+                    detail: d,
+                }) => {
+                    healthy = ok;
+                    detail = d;
+                }
+                Ok(other) => {
+                    healthy = false;
+                    detail = format!("unexpected healthcheck response: {other:?}");
+                }
+                Err(err) => {
+                    healthy = false;
+                    detail = err.to_string();
+                }
+            }
+            if healthy || attempt == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
         health_summary = detail.clone();
+        combined_logs.push(format!("[healthcheck] {target} -> {detail}"));
 
         if !healthy {
             if payload.rollback_on_failure
@@ -217,25 +405,32 @@ pub async fn execute_deploy(
                         version: PROTOCOL_VERSION,
                         request_id: job.id.clone(),
                         actor: job.created_by.clone(),
-                        timeout_secs: Some(30),
+                        timeout_secs: Some(120),
                         operation: AgentOperation::ActivateRelease {
                             project_slug: project.slug.clone(),
                             release_id: prev_rel.to_owned(),
                             systemd_unit: payload.systemd_unit.clone(),
+                            runtime_mode: effective_runtime.clone(),
+                            port: project.port,
+                            compose_file: effective_compose.clone(),
                         },
                     })
                     .await;
 
                 let msg = format!("healthcheck failed ({detail}); rolled back to {prev_rel}");
+                combined_logs.push(format!("[rollback] {msg}"));
+                let final_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
                 let _ = DeploymentRepo::update_progress(
                     &db.writer,
                     &payload.deployment_id,
                     DeploymentProgress {
                         state: "rolled_back",
+                        commit_sha: resolved_commit.as_deref(),
                         artifact_digest: Some(&artifact_digest),
                         release_path: Some(&release_path),
                         health_result: Some(&detail),
                         error_message: Some(&msg),
+                        build_log: Some(&final_log),
                         finished: true,
                     },
                 )
@@ -256,24 +451,29 @@ pub async fn execute_deploy(
                     message: msg,
                 }));
             }
+            let final_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
             return fail_deploy(
                 db,
                 events,
                 &payload.deployment_id,
                 format!("healthcheck failed: {detail}"),
+                Some(&final_log),
             )
             .await;
         }
     }
 
+    let final_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
     let _ = DeploymentRepo::update_progress(
         &db.writer,
         &payload.deployment_id,
         DeploymentProgress {
             state: "succeeded",
+            commit_sha: resolved_commit.as_deref(),
             artifact_digest: Some(&artifact_digest),
             release_path: Some(&release_path),
             health_result: Some(&health_summary),
+            build_log: Some(&final_log),
             finished: true,
             ..Default::default()
         },
@@ -283,6 +483,7 @@ pub async fn execute_deploy(
     let result = json!({
         "deployment_id": payload.deployment_id,
         "release_id": payload.release_id,
+        "commit_sha": resolved_commit,
         "artifact_digest": artifact_digest,
         "health": health_summary,
     });
@@ -328,11 +529,14 @@ pub async fn execute_rollback(
             version: PROTOCOL_VERSION,
             request_id: job.id.clone(),
             actor: job.created_by.clone(),
-            timeout_secs: Some(30),
+            timeout_secs: Some(120),
             operation: AgentOperation::ActivateRelease {
                 project_slug: project.slug.clone(),
                 release_id: payload.target_release_id.clone(),
                 systemd_unit: payload.systemd_unit.clone(),
+                runtime_mode: Some(project.runtime.clone()),
+                port: project.port,
+                compose_file: project.compose_file.clone(),
             },
         })
         .await?;
@@ -372,6 +576,7 @@ async fn fail_deploy(
     events: &EventBus,
     deployment_id: &str,
     msg: String,
+    build_log: Option<&str>,
 ) -> Result<serde_json::Value, JobRunnerError> {
     let _ = DeploymentRepo::update_progress(
         &db.writer,
@@ -379,6 +584,7 @@ async fn fail_deploy(
         DeploymentProgress {
             state: "failed",
             error_message: Some(&msg),
+            build_log,
             finished: true,
             ..Default::default()
         },

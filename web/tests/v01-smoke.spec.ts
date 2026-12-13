@@ -6,9 +6,10 @@ const ADMIN_PASS =
   process.env.RUSTOPS_ADMIN_PASSWORD ||
   'RustOpsTestPass123!';
 
-test('v1.0 end-to-end UI smoke: auth gate, all 8 views, system check, backup restore drill, audit log', async ({
+test('v1.1 end-to-end UI smoke: auth gate, all 9 views, real Git project deploy, env secrets, webhook, backup restore drill', async ({
   page,
 }) => {
+  const SAMPLE_GIT_REPO = process.env.RUSTOPS_SAMPLE_GIT_REPO || '';
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
   const unexpectedNetworkErrors: string[] = [];
@@ -60,11 +61,12 @@ test('v1.0 end-to-end UI smoke: auth gate, all 8 views, system check, backup res
   await expect(page.getByRole('heading', { name: 'System Overview' })).toBeVisible();
   allowInitialAuthMe401 = false;
 
-  // 3. Verify all 8 v1.0 sidebar views exist with zero dead routes.
+  // 3. Verify all 9 v1.1 sidebar views exist with zero dead routes.
   const navLinks = page.locator('nav[aria-label="Primary"] a');
-  await expect(navLinks).toHaveCount(8);
+  await expect(navLinks).toHaveCount(9);
   await expect(navLinks).toHaveText([
     'Overview',
+    'Projects',
     'Discovery',
     'Services',
     'Deployments',
@@ -73,6 +75,44 @@ test('v1.0 end-to-end UI smoke: auth gate, all 8 views, system check, backup res
     'Jobs',
     'Audit Log',
   ]);
+
+  // 3b. Real Git-to-Deploy PaaS user journey inside Projects UI!
+  await page.getByRole('link', { name: 'Projects' }).click();
+  await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeVisible();
+  if (SAMPLE_GIT_REPO) {
+    await page.getByRole('button', { name: '+ New Project' }).first().click();
+    await page.getByLabel('Project Name').fill('Demo Web App');
+    await page.getByLabel('GitHub / Git Repository URL').fill(SAMPLE_GIT_REPO);
+    await page.getByLabel('Branch').fill('main');
+    await page.getByLabel('Runtime Mode').selectOption('files');
+    await page.getByLabel(/Loopback Port/).fill('8091');
+    await page.getByRole('button', { name: 'Create Project' }).click();
+
+    await expect(page.getByRole('heading', { name: 'Demo Web App' })).toBeVisible();
+    await page.getByRole('button', { name: 'Deploy Now' }).first().click();
+    await expect(page.getByText('succeeded')).toBeVisible({ timeout: 15_000 });
+    await page.getByRole('button', { name: 'Build Logs' }).click();
+    await expect(page.locator('pre')).toContainText('[git] cloned');
+
+    // Encrypted Environment secret
+    await page.getByRole('tab', { name: /Environment/ }).click();
+    await page.getByLabel(/Key/).fill('APP_API_KEY');
+    await page.getByLabel(/Secret Value/).fill('super-secret-value-999');
+    await page.getByRole('button', { name: 'Add / Update Secret' }).click();
+    await expect(page.getByRole('cell', { name: 'APP_API_KEY' })).toBeVisible();
+    await expect(page.locator('body')).not.toContainText('super-secret-value-999');
+
+    // Git & Webhook secret generation
+    await page.getByRole('tab', { name: 'Git & Webhook' }).click();
+    await page.getByRole('button', { name: 'Generate Secret' }).click();
+    await expect(page.getByText(/New HMAC-SHA256 webhook secret generated/)).toBeVisible();
+
+    // Domains tab pre-fills project loopback upstream
+    await page.getByRole('tab', { name: /Domains/ }).click();
+    await expect(page.getByLabel('Loopback Upstream')).toHaveValue('http://127.0.0.1:8091');
+  }
+  await page.getByRole('link', { name: 'Overview' }).click();
+  await expect(page.getByRole('heading', { name: 'System Overview' })).toBeVisible();
 
   // 4. Overview host metrics + System Check -> Jobs live SSE completion.
   await expect(page.getByText('Agent Online')).toBeVisible();
@@ -89,10 +129,10 @@ test('v1.0 end-to-end UI smoke: auth gate, all 8 views, system check, backup res
   await expect(page.getByRole('heading', { name: 'Discovery' })).toBeVisible();
 
   await page.getByRole('link', { name: 'Services' }).click();
-  await expect(page.getByRole('heading', { name: 'Services' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Services', exact: true })).toBeVisible();
 
   await page.getByRole('link', { name: 'Deployments' }).click();
-  await expect(page.getByRole('heading', { name: 'Deployments' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Deployments', exact: true })).toBeVisible();
 
   await page.getByRole('link', { name: 'Domains' }).click();
   await expect(page.getByRole('heading', { name: 'Domains & SSL' })).toBeVisible();

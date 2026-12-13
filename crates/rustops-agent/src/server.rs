@@ -214,14 +214,23 @@ async fn process_request(
         };
     }
 
-    let policy_default_timeout = {
+    let (policy_default_timeout, policy_build_timeout) = {
         let guard = policy.read().expect("policy lock poisoned");
-        guard.config().rpc.default_timeout_secs
+        (
+            guard.config().rpc.default_timeout_secs,
+            guard.config().build.timeout_secs,
+        )
+    };
+    let max_timeout = match &req.operation {
+        AgentOperation::StageRelease { .. } | AgentOperation::ActivateRelease { .. } => {
+            policy_build_timeout.max(policy_default_timeout)
+        }
+        _ => policy_default_timeout,
     };
     let timeout_secs = req
         .timeout_secs
         .unwrap_or(policy_default_timeout)
-        .min(policy_default_timeout)
+        .min(max_timeout)
         .max(1);
 
     let result = match tokio::time::timeout(
@@ -367,45 +376,63 @@ async fn dispatch_operation(
             env_vars,
             run_on_host_build,
             compose_file,
+            runtime_mode,
+            port,
         } => {
             let engine = {
                 let guard = policy.read().expect("policy lock poisoned");
                 guard.clone()
             };
-            let (release_path, artifact_digest) = deploy::stage_release(
+            let staged = deploy::stage_release(
                 &engine,
-                &project_slug,
-                &release_id,
-                &source_dir,
-                &env_vars,
-                run_on_host_build,
-                compose_file.as_deref(),
+                deploy::StageReleaseRequest {
+                    project_slug: &project_slug,
+                    release_id: &release_id,
+                    source_dir: &source_dir,
+                    env_vars: &env_vars,
+                    run_on_host_build,
+                    compose_file: compose_file.as_deref(),
+                    runtime_mode: runtime_mode.as_deref(),
+                    port,
+                },
             )
             .await?;
             Ok(AgentResponse::ReleaseStaged {
-                release_path,
-                artifact_digest,
+                release_path: staged.release_path,
+                artifact_digest: staged.artifact_digest,
+                build_log: staged.build_log,
+                detected_runtime: staged.detected_runtime,
             })
         }
         AgentOperation::ActivateRelease {
             project_slug,
             release_id,
             systemd_unit,
+            runtime_mode,
+            port,
+            compose_file,
         } => {
             let engine = {
                 let guard = policy.read().expect("policy lock poisoned");
                 guard.clone()
             };
-            let (active_symlink, release_path) = deploy::activate_release(
+            let activated = deploy::activate_release(
                 &engine,
-                &project_slug,
-                &release_id,
-                systemd_unit.as_deref(),
+                deploy::ActivateReleaseRequest {
+                    project_slug: &project_slug,
+                    release_id: &release_id,
+                    systemd_unit: systemd_unit.as_deref(),
+                    runtime_mode: runtime_mode.as_deref(),
+                    port,
+                    compose_file: compose_file.as_deref(),
+                },
             )
             .await?;
             Ok(AgentResponse::ReleaseActivated {
-                active_symlink,
-                release_path,
+                active_symlink: activated.active_symlink,
+                release_path: activated.release_path,
+                runtime_log: activated.runtime_log,
+                service_target: activated.service_target,
             })
         }
         AgentOperation::RunHealthcheck {

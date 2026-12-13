@@ -3,6 +3,7 @@ pub mod discovery_scan;
 pub mod system_check;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,6 +55,7 @@ pub struct JobRunner {
     agent: Arc<dyn AgentClient>,
     events: EventBus,
     cipher: SecretsCipher,
+    staging_root: PathBuf,
     lease_owner: String,
     notify: Arc<Notify>,
     active_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
@@ -66,6 +68,7 @@ impl JobRunner {
             agent,
             events,
             cipher: SecretsCipher::ephemeral(),
+            staging_root: PathBuf::from("/var/lib/rustops/staging"),
             lease_owner: format!("server-{}", Uuid::now_v7()),
             notify: Arc::new(Notify::new()),
             active_tokens: Arc::new(Mutex::new(HashMap::new())),
@@ -74,6 +77,11 @@ impl JobRunner {
 
     pub fn with_cipher(mut self, cipher: SecretsCipher) -> Self {
         self.cipher = cipher;
+        self
+    }
+
+    pub fn with_staging_root(mut self, staging_root: impl Into<PathBuf>) -> Self {
+        self.staging_root = staging_root.into();
         self
     }
 
@@ -368,6 +376,7 @@ impl JobRunner {
                     self.agent.as_ref(),
                     &self.events,
                     &self.cipher,
+                    &self.staging_root,
                     job,
                     cancel,
                 )

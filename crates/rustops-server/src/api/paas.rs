@@ -15,8 +15,8 @@ use crate::api::services::map_rpc_error;
 use crate::api::{ApiError, AppState, RequestId, publish_audit_event};
 use crate::auth::Actor;
 use crate::db::{
-    AuditRepo, DomainRepo, NewAuditEntry, ProjectRepo, SecretRepo, UpsertDomain,
-    WebhookDeliveryRepo,
+    AuditRepo, DeploymentRepo, DomainRepo, NewAuditEntry, NewDeployment, NewJob, ProjectRepo,
+    SecretRepo, UpsertDomain, WebhookDeliveryRepo, new_id,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -269,6 +269,62 @@ pub async fn git_webhook(
         .and_then(|r| r.strip_prefix("refs/heads/"));
     let branch_matched = pushed_branch.map(|b| b == allowed_branch).unwrap_or(true);
 
+    let mut triggered_deployment_id: Option<String> = None;
+    let mut triggered_job_id: Option<String> = None;
+    if project.auto_deploy && branch_matched {
+        let prev = DeploymentRepo::latest_succeeded(&state.db.reader, &project.id)
+            .await
+            .ok()
+            .flatten()
+            .map(|d| d.release_id);
+        let release_id = format!(
+            "rel-{}",
+            new_id()
+                .replace('-', "")
+                .chars()
+                .take(12)
+                .collect::<String>()
+        );
+        if let Ok(dep) = DeploymentRepo::create(
+            &state.db.writer,
+            NewDeployment {
+                project_id: project.id.clone(),
+                release_id: release_id.clone(),
+                commit_sha: push.after.clone(),
+                previous_release_id: prev.clone(),
+                created_by: "webhook".to_owned(),
+            },
+        )
+        .await
+            && let Ok(job) = state
+                .jobs
+                .enqueue_and_wake(NewJob {
+                    kind: "project.deploy".to_owned(),
+                    target_type: Some("project".to_owned()),
+                    target_id: Some(project.id.clone()),
+                    idempotency_key: Some(format!("webhook:{delivery_id}")),
+                    payload_json: json!({
+                        "deployment_id": dep.id,
+                        "project_id": project.id,
+                        "release_id": release_id,
+                        "previous_release_id": prev,
+                        "run_on_host_build": false,
+                        "compose_file": project.compose_file,
+                        "systemd_unit": null,
+                        "healthcheck_kind": null,
+                        "healthcheck_target": null,
+                        "rollback_on_failure": true,
+                    }),
+                    max_attempts: 1,
+                    created_by: "webhook".to_owned(),
+                })
+                .await
+        {
+            triggered_deployment_id = Some(dep.id);
+            triggered_job_id = Some(job.id);
+        }
+    }
+
     if let Ok(audit) = AuditRepo::record(
         &state.db.writer,
         NewAuditEntry {
@@ -284,7 +340,9 @@ pub async fn git_webhook(
                 "branch": pushed_branch,
                 "branch_matched": branch_matched,
                 "commit": push.after,
-                "auto_deploy": false,
+                "auto_deploy": project.auto_deploy,
+                "deployment_id": triggered_deployment_id,
+                "job_id": triggered_job_id,
             }),
         },
     )
@@ -297,7 +355,9 @@ pub async fn git_webhook(
         "accepted": true,
         "delivery_id": delivery_id,
         "branch_matched": branch_matched,
-        "auto_deploy": false,
+        "auto_deploy": project.auto_deploy,
+        "deployment_id": triggered_deployment_id,
+        "job_id": triggered_job_id,
     })))
 }
 

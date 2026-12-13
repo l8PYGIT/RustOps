@@ -101,8 +101,15 @@ async fn run_serve(config_path: Option<&Path>) -> Result<(), String> {
     })?;
     let agent: Arc<dyn AgentClient> = Arc::new(UnixAgentClient::new(&config.agent_socket));
     let events = Arc::new(EventBus::new());
+    let staging_root = config
+        .db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/var/lib/rustops"))
+        .join("staging");
     let jobs = JobRunner::new(db.clone(), Arc::clone(&agent), (*events).clone())
-        .with_cipher(cipher.clone());
+        .with_cipher(cipher.clone())
+        .with_staging_root(staging_root);
 
     let report = jobs
         .reconcile_on_startup()

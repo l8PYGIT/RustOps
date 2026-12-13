@@ -22,10 +22,12 @@
   import Jobs from './routes/Jobs.svelte';
   import Login from './routes/Login.svelte';
   import Overview from './routes/Overview.svelte';
+  import Projects from './routes/Projects.svelte';
   import Services from './routes/Services.svelte';
 
   type Route =
     | 'overview'
+    | 'projects'
     | 'discovery'
     | 'services'
     | 'deployments'
@@ -37,6 +39,7 @@
 
   const ROUTE_PATHS: Record<Route, string> = {
     overview: '/',
+    projects: '/projects',
     discovery: '/discovery',
     services: '/services',
     deployments: '/deployments',
@@ -47,6 +50,7 @@
   };
 
   function routeFromPath(pathname: string): Route {
+    if (pathname.startsWith('/projects')) return 'projects';
     if (pathname.startsWith('/discovery')) return 'discovery';
     if (pathname.startsWith('/services')) return 'services';
     if (pathname.startsWith('/deployments')) return 'deployments';
@@ -278,7 +282,7 @@
             </span>
             <div class="min-w-0">
               <div class="text-sm font-semibold leading-tight truncate">RustOps</div>
-              <div class="text-[11px] tabular-nums" style="color: var(--muted);">v1.0 Production</div>
+              <div class="text-[11px] tabular-nums" style="color: var(--muted);">v1.1 Git PaaS</div>
             </div>
           </div>
         </div>
@@ -294,6 +298,17 @@
             class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
           >
             Overview
+          </a>
+          <a
+            href="/projects"
+            onclick={(e) => {
+              e.preventDefault();
+              navigate('projects');
+            }}
+            aria-current={activeRoute === 'projects' ? 'page' : undefined}
+            class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
+          >
+            Projects
           </a>
           <a
             href="/discovery"
@@ -410,6 +425,8 @@
     <main class="flex-1 min-w-0 p-5 md:p-8 max-w-6xl w-full mx-auto">
       {#if activeRoute === 'overview'}
         <Overview onNavigate={navigate} {subscribeSse} />
+      {:else if activeRoute === 'projects'}
+        <Projects {subscribeSse} />
       {:else if activeRoute === 'discovery'}
         <Discovery {subscribeSse} />
       {:else if activeRoute === 'services'}
