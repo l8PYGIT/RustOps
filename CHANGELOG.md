@@ -2,6 +2,15 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [1.9.0] - 2026-12-14 — Databases & Network Manager, 5-Mode Database Wizard, Persistent SQLite, Multi-Part Stacks & Migrations
+
+### Added
+- **Databases & Shared Network UI (`/databases` + `/api/v1/infra/*`):** Dedicated Infrastructure dashboard inspecting `rustops-postgres` (shared), `rustops-pg-*` (dedicated), database sizes & active connections, online `pg_dump -Fc` backups, direct `.dump` downloads, `<dialog>`-confirmed `pg_restore`, and a live visual map of `rustops-shared` container IPs and DNS aliases.
+- **3-Step Database Wizard (`DatabaseWizardModal.svelte` + `POST /api/v1/projects/{id}/database/apply`):** Per-project wizard supporting 5 database modes — **Shared PostgreSQL**, **Dedicated PostgreSQL** (`rustops-pg-<slug>` with its own named volume), **Persistent SQLite** (auto-mounted `rustops_sqlite_<slug>` volume across immutable releases + Prisma/SQLAlchemy/raw path presets), **External Database URL**, and **No Database** — plus internal DNS alias config, migration presets, live `rustops.toml` preview, and immediate provisioning.
+- **Multi-Part / Multi-Service Projects (`[[components]]` + `StackBuilderPanel.svelte`):** Define Docker Compose-like multi-part stacks (`api`, `worker`, `web`, `redis`, etc.) visually in **Project → Database & Stack** or in `rustops.toml`, with repo builds or prebuilt images, loopback ports, custom commands, named volumes (host binds blocked), `depends_on`, and primary DNS alias selection.
+- **Schema Migrations (`[deployment].migrate_command` + `POST /api/v1/projects/{id}/migrate`):** Runs automatically inside the primary app container post-activate (with redacted logs) and on-demand via **Run Migration Now**.
+- **Comprehensive `rustops-ready` Skill (`skills/rustops-ready/SKILL.md`):** Updated with a full decision matrix and ready-to-use `rustops.toml` templates covering every database, networking, migration, and multi-part stack scenario.
+
 ## [1.8.0] - 2026-12-14 — Shared Docker Networking & Managed PostgreSQL via `rustops.toml`
 
 ### Added
