@@ -1446,6 +1446,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustops-cli"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustops-agent",
+ "rustops-protocol",
+ "rustops-server",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tower",
+]
+
+[[package]]
 name = "rustops-protocol"
 version = "0.1.0"
 dependencies = [

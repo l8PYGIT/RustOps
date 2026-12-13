@@ -1,0 +1,29 @@
+[package]
+name = "rustops-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustops"
+path = "src/main.rs"
+
+[dependencies]
+rustops-protocol = { workspace = true }
+
+clap = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+axum = { workspace = true }
+rustops-agent = { path = "../rustops-agent" }
+rustops-server = { path = "../rustops-server" }
+tempfile = { workspace = true }
+tokio-util = { workspace = true }
+tower = { workspace = true, features = ["util"] }

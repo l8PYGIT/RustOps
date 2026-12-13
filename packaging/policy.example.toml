@@ -1,0 +1,37 @@
+# RustOps Privileged Agent Policy (/etc/rustops/policy.toml)
+# Must be owned by root:root (0644) so unprivileged processes cannot alter boundaries.
+
+schema_version = 1
+
+[rpc]
+allowed_peer_user = "rustops"
+max_frame_bytes = 1048576
+default_timeout_secs = 30
+
+[protected]
+# Built-in immutable deny-list always blocks ssh/sshd, systemd-*, dbus*, ufw,
+# nftables, iptables*, docker, containerd, rustops, rustops-agent, and networking.
+# Add any host-specific units or container prefixes that must never be touched:
+extra_deny_systemd = []
+extra_deny_docker_prefixes = []
+
+[adopt_boundaries]
+# Restrict managed systemd units, compose roots, docker names, and supervisor programs:
+allow_systemd_patterns = []
+allow_compose_roots = ["/srv/rustops/stacks"]
+allow_docker_names = []
+allow_supervisor_programs = []
+
+[discovery]
+allow_scan_roots = ["/srv/rustops"]
+max_depth = 4
+max_entries = 5000
+follow_symlinks = false
+scan_timeout_secs = 20
+
+[build]
+enabled_on_host = false
+memory_max = "1024M"
+cpu_quota = "100%"
+tasks_max = 128
+timeout_secs = 600

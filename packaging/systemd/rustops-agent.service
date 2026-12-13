@@ -1,0 +1,23 @@
+[Unit]
+Description=RustOps Privileged Host Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=rustops
+ExecStart=/usr/local/bin/rustops-agent --socket /run/rustops-agent/agent.sock --policy /etc/rustops/policy.toml
+ExecReload=/bin/kill -HUP $MAINPID
+RuntimeDirectory=rustops-agent
+RuntimeDirectoryMode=0750
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/rustops-agent /srv/rustops
+
+[Install]
+WantedBy=multi-user.target

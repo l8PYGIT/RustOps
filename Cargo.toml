@@ -4,6 +4,7 @@ members = [
     "crates/rustops-protocol",
     "crates/rustops-agent",
     "crates/rustops-server",
+    "crates/rustops-cli",
 ]
 
 [workspace.package]

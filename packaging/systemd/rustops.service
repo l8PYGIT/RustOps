@@ -1,0 +1,25 @@
+[Unit]
+Description=RustOps Control Plane Server
+After=network-online.target rustops-agent.service
+Wants=network-online.target rustops-agent.service
+
+[Service]
+Type=simple
+User=rustops
+Group=rustops
+ExecStart=/usr/local/bin/rustops-server serve --config /etc/rustops/config.toml
+RuntimeDirectory=rustops
+RuntimeDirectoryMode=0750
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/rustops /run/rustops /run/rustops-agent
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

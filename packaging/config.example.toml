@@ -1,0 +1,24 @@
+# RustOps Server Configuration (/etc/rustops/config.toml)
+# Recommended permissions: root:rustops 0640
+
+# Loopback-only by default; access remotely via SSH port-forwarding or a trusted reverse proxy.
+bind_addr = "127.0.0.1:8440"
+
+# Guardrails: non-loopback binds refuse to start unless explicitly enabled.
+allow_non_loopback_bind = false
+cookie_secure = false
+allow_insecure_http_on_vpn = false
+
+# Only direct peer IPs in trusted_proxies may supply X-Forwarded-For / X-Forwarded-Proto.
+trusted_proxies = []
+
+# SQLite WAL database path (owned by rustops:rustops).
+db_path = "/var/lib/rustops/rustops.db"
+
+# Unix domain sockets for agent RPC and local operator CLI.
+agent_socket = "/run/rustops-agent/agent.sock"
+cli_socket = "/run/rustops/cli.sock"
+
+# Session lifetimes.
+session_idle_hours = 24
+session_max_days = 7
