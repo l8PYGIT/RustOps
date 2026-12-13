@@ -67,15 +67,15 @@
   }
 </script>
 
-<div class="min-h-screen flex flex-col items-center justify-center px-4 py-10 relative">
-  <div class="absolute top-4 right-4">
+<div class="min-h-screen flex flex-col items-center justify-center px-4 py-8">
+  <div class="w-full max-w-sm flex justify-end mb-3">
     <button
       type="button"
-      class="btn-secondary px-3 py-1.5 rounded-md text-xs font-medium"
+      class="btn-secondary px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap"
       onclick={onToggleTheme}
       aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
     >
-      {theme === 'dark' ? 'Light mode' : 'Dark mode'}
+      {theme === 'dark' ? 'Light theme' : 'Dark theme'}
     </button>
   </div>
 
@@ -128,7 +128,7 @@
           required
           disabled={submitting}
           bind:value={username}
-          class="w-full rounded-md border px-3 py-2 text-sm transition-colors"
+          class="w-full rounded-md border px-3 py-2 text-base sm:text-sm transition-colors"
           style="background-color: var(--bg); color: var(--text);"
           placeholder="admin"
         />
@@ -146,7 +146,7 @@
           required
           disabled={submitting}
           bind:value={password}
-          class="w-full rounded-md border px-3 py-2 text-sm transition-colors"
+          class="w-full rounded-md border px-3 py-2 text-base sm:text-sm transition-colors"
           style="background-color: var(--bg); color: var(--text);"
           placeholder="••••••••••••"
         />

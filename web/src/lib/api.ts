@@ -273,8 +273,18 @@ export async function logout(): Promise<void> {
   }
 }
 
-export async function getSystemInfo(): Promise<SystemInfoResponse> {
-  return apiFetch<SystemInfoResponse>('/api/v1/system/info');
+export type SseStatus = 'connected' | 'reconnecting' | 'disconnected';
+export type SseEventType = 'host.metrics' | 'job.updated' | 'audit.created';
+export type SseSubscribe = (eventType: SseEventType, listener: (data: string) => void) => () => void;
+
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException
+    ? err.name === 'AbortError'
+    : err instanceof Error && err.name === 'AbortError';
+}
+
+export async function getSystemInfo(signal?: AbortSignal): Promise<SystemInfoResponse> {
+  return apiFetch<SystemInfoResponse>('/api/v1/system/info', { signal });
 }
 
 export async function runSystemCheck(idempotencyKey?: string): Promise<SystemCheckResponse> {
@@ -284,12 +294,16 @@ export async function runSystemCheck(idempotencyKey?: string): Promise<SystemChe
   });
 }
 
-export async function listJobs(limit = 50, offset = 0): Promise<JobsListResponse> {
+export async function listJobs(
+  limit = 50,
+  offset = 0,
+  signal?: AbortSignal,
+): Promise<JobsListResponse> {
   const params = new URLSearchParams({
     limit: String(limit),
     offset: String(offset),
   });
-  return apiFetch<JobsListResponse>(`/api/v1/jobs?${params.toString()}`);
+  return apiFetch<JobsListResponse>(`/api/v1/jobs?${params.toString()}`, { signal });
 }
 
 export async function cancelJob(jobId: string): Promise<JobResponse> {
@@ -299,12 +313,16 @@ export async function cancelJob(jobId: string): Promise<JobResponse> {
   });
 }
 
-export async function listAudit(limit = 50, offset = 0): Promise<AuditListResponse> {
+export async function listAudit(
+  limit = 50,
+  offset = 0,
+  signal?: AbortSignal,
+): Promise<AuditListResponse> {
   const params = new URLSearchParams({
     limit: String(limit),
     offset: String(offset),
   });
-  return apiFetch<AuditListResponse>(`/api/v1/audit?${params.toString()}`);
+  return apiFetch<AuditListResponse>(`/api/v1/audit?${params.toString()}`, { signal });
 }
 
 export function openEventsStream(): EventSource {

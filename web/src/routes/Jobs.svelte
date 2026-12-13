@@ -4,15 +4,23 @@
     ApiClientError,
     cancelJob,
     formatTimestamp,
+    isAbortError,
     listJobs,
-    openEventsStream,
     runSystemCheck,
     type JobRecord,
     type JobState,
+    type SseStatus,
+    type SseSubscribe,
   } from '../lib/api';
 
+  interface Props {
+    sseStatus: SseStatus;
+    subscribeSse: SseSubscribe;
+  }
+
+  let { sseStatus, subscribeSse }: Props = $props();
+
   type ViewState = 'loading' | 'error' | 'empty' | 'synced';
-  type SseStatus = 'connected' | 'reconnecting' | 'disconnected';
 
   const LIMIT = 50;
 
@@ -22,29 +30,46 @@
   let offset = $state(0);
   let errorMessage = $state<string | null>(null);
   let actionError = $state<string | null>(null);
-  let sseStatus = $state<SseStatus>('reconnecting');
   let cancellingIds = $state<Record<string, boolean>>({});
+  let expandedSummaryIds = $state<Record<string, boolean>>({});
   let triggeringCheck = $state(false);
 
+  let activeController: AbortController | null = null;
+  let loadSeq = 0;
+
   async function loadJobs(nextOffset = offset, silent = false) {
+    activeController?.abort();
+    const controller = new AbortController();
+    activeController = controller;
+    const seq = ++loadSeq;
+
     if (!silent) {
       viewState = 'loading';
       errorMessage = null;
     }
 
     try {
-      const data = await listJobs(LIMIT, nextOffset);
+      const data = await listJobs(LIMIT, nextOffset, controller.signal);
+      if (seq !== loadSeq) return;
       jobs = data.jobs;
       total = data.total;
       offset = nextOffset;
       viewState = data.jobs.length === 0 ? 'empty' : 'synced';
     } catch (err) {
+      if (isAbortError(err) || seq !== loadSeq) return;
       if (err instanceof ApiClientError && err.status === 401) {
         return;
       }
       errorMessage = err instanceof Error ? err.message : 'Failed to load jobs.';
       viewState = 'error';
     }
+  }
+
+  function toggleSummary(jobId: string) {
+    expandedSummaryIds = {
+      ...expandedSummaryIds,
+      [jobId]: !expandedSummaryIds[jobId],
+    };
   }
 
   function isCancellable(state: JobState): boolean {
@@ -154,21 +179,9 @@
   onMount(() => {
     void loadJobs(0);
 
-    const es = openEventsStream();
-    sseStatus = 'reconnecting';
-
-    es.onopen = () => {
-      sseStatus = 'connected';
-    };
-
-    es.onerror = () => {
-      sseStatus = es.readyState === EventSource.CLOSED ? 'disconnected' : 'reconnecting';
-    };
-
-    es.addEventListener('job.updated', (event) => {
-      sseStatus = 'connected';
+    const unsubJobs = subscribeSse('job.updated', (rawData) => {
       try {
-        const parsed = JSON.parse((event as MessageEvent<string>).data) as
+        const parsed = JSON.parse(rawData) as
           | JobRecord
           | { job?: JobRecord; id?: string; job_id?: string };
         const candidate = 'job' in parsed && parsed.job ? parsed.job : (parsed as JobRecord);
@@ -183,7 +196,8 @@
     });
 
     return () => {
-      es.close();
+      activeController?.abort();
+      unsubJobs();
     };
   });
 </script>
@@ -195,7 +209,7 @@
         <h1 id="jobs-heading" class="text-xl font-semibold tracking-tight">Jobs</h1>
         <span
           data-testid="sse-status"
-          class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium"
+          class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap shrink-0"
           style={sseStatus === 'connected'
             ? 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);'
             : sseStatus === 'reconnecting'
@@ -303,14 +317,16 @@
           </thead>
           <tbody class="divide-y">
             {#each jobs as job (job.id)}
-              <tr class="hover:bg-white/[0.02]">
+              {@const summary = formatSummary(job)}
+              {@const isExpanded = Boolean(expandedSummaryIds[job.id])}
+              <tr class="table-row">
                 <td class="py-3 px-4 whitespace-nowrap">
                   <div class="mono-tabular font-medium text-xs">{job.kind}</div>
                   <div class="mono-tabular text-[11px]" style="color: var(--muted);">{job.id}</div>
                 </td>
                 <td class="py-3 px-4 whitespace-nowrap">
                   <span
-                    class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium"
+                    class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap shrink-0"
                     style={badgeStyle(job.state)}
                   >
                     {job.state}
@@ -326,8 +342,20 @@
                 <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs" style="color: var(--muted);">
                   {formatTimestamp(job.finished_at)}
                 </td>
-                <td class="py-3 px-4 text-xs max-w-xs truncate" title={formatSummary(job)}>
-                  {formatSummary(job)}
+                <td class="py-3 px-4 text-xs max-w-xs">
+                  {#if summary.length > 48}
+                    <button
+                      type="button"
+                      class={`text-left w-full rounded-sm ${isExpanded ? 'wrap-anywhere whitespace-normal' : 'truncate'}`}
+                      aria-expanded={isExpanded}
+                      title={summary}
+                      onclick={() => toggleSummary(job.id)}
+                    >
+                      {summary}
+                    </button>
+                  {:else}
+                    <span class="block truncate" title={summary}>{summary}</span>
+                  {/if}
                 </td>
                 <td class="py-3 px-4 whitespace-nowrap text-right">
                   {#if isCancellable(job.state)}

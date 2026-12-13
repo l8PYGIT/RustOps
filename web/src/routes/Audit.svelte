@@ -3,10 +3,17 @@
   import {
     ApiClientError,
     formatTimestamp,
+    isAbortError,
     listAudit,
-    openEventsStream,
     type AuditEntry,
+    type SseSubscribe,
   } from '../lib/api';
+
+  interface Props {
+    subscribeSse: SseSubscribe;
+  }
+
+  let { subscribeSse }: Props = $props();
 
   type ViewState = 'loading' | 'error' | 'empty' | 'synced';
 
@@ -18,19 +25,29 @@
   let offset = $state(0);
   let errorMessage = $state<string | null>(null);
 
+  let activeController: AbortController | null = null;
+  let loadSeq = 0;
+
   async function loadAudit(nextOffset = offset, silent = false) {
+    activeController?.abort();
+    const controller = new AbortController();
+    activeController = controller;
+    const seq = ++loadSeq;
+
     if (!silent) {
       viewState = 'loading';
       errorMessage = null;
     }
 
     try {
-      const data = await listAudit(LIMIT, nextOffset);
+      const data = await listAudit(LIMIT, nextOffset, controller.signal);
+      if (seq !== loadSeq) return;
       entries = data.entries;
       total = data.total;
       offset = nextOffset;
       viewState = data.entries.length === 0 ? 'empty' : 'synced';
     } catch (err) {
+      if (isAbortError(err) || seq !== loadSeq) return;
       if (err instanceof ApiClientError && err.status === 401) {
         return;
       }
@@ -59,15 +76,15 @@
   onMount(() => {
     void loadAudit(0);
 
-    const es = openEventsStream();
-    es.addEventListener('audit.created', () => {
+    const unsubAudit = subscribeSse('audit.created', () => {
       if (offset === 0) {
         void loadAudit(0, true);
       }
     });
 
     return () => {
-      es.close();
+      activeController?.abort();
+      unsubAudit();
     };
   });
 </script>
@@ -136,14 +153,14 @@
           </thead>
           <tbody class="divide-y">
             {#each entries as entry (entry.id)}
-              <tr class="hover:bg-white/[0.02]">
+              <tr class="table-row">
                 <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs" style="color: var(--muted);">
                   {formatTimestamp(entry.created_at)}
                 </td>
                 <td class="py-3 px-4 whitespace-nowrap text-xs">
                   <span class="font-medium">{entry.actor}</span>
                   <span
-                    class="ml-1.5 rounded px-1.5 py-0.5 text-[11px] border"
+                    class="ml-1.5 rounded px-1.5 py-0.5 text-[11px] border whitespace-nowrap shrink-0"
                     style="background-color: var(--surface-elevated); color: var(--muted);"
                   >
                     {entry.actor_type}
@@ -157,7 +174,7 @@
                 </td>
                 <td class="py-3 px-4 whitespace-nowrap">
                   <span
-                    class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium"
+                    class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap shrink-0"
                     style={resultBadgeStyle(entry.result)}
                   >
                     {entry.result}

@@ -2,6 +2,7 @@
 
 :root {
   color-scheme: dark;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --bg: #09090b;
   --surface: #111114;
   --surface-elevated: #18181c;
@@ -11,6 +12,8 @@
   --accent: #3b82f6;
   --accent-hover: #2563eb;
   --accent-text: #ffffff;
+  --row-hover: rgba(255, 255, 255, 0.03);
+  --nav-hover: rgba(255, 255, 255, 0.045);
   --ok: #22c55e;
   --ok-bg: rgba(34, 197, 94, 0.12);
   --ok-border: rgba(34, 197, 94, 0.35);
@@ -33,6 +36,8 @@
   --accent: #2563eb;
   --accent-hover: #1d4ed8;
   --accent-text: #ffffff;
+  --row-hover: rgba(15, 23, 42, 0.04);
+  --nav-hover: rgba(15, 23, 42, 0.05);
   --ok: #15803d;
   --ok-bg: rgba(21, 128, 61, 0.1);
   --ok-border: rgba(21, 128, 61, 0.32);
@@ -87,6 +92,10 @@
   font-variant-numeric: tabular-nums;
 }
 
+.wrap-anywhere {
+  overflow-wrap: anywhere;
+}
+
 .panel-card {
   background-color: var(--surface);
   border: 1px solid var(--border);
@@ -96,30 +105,79 @@
 .btn-primary {
   background-color: var(--accent);
   color: var(--accent-text);
-  transition: background-color 140ms ease, transform 100ms ease, opacity 140ms ease;
-}
-
-.btn-primary:hover:not(:disabled) {
-  background-color: var(--accent-hover);
+  transition:
+    background-color 150ms ease,
+    transform 160ms var(--ease-out),
+    opacity 150ms ease;
 }
 
 .btn-primary:active:not(:disabled) {
-  transform: scale(0.985);
+  transform: scale(0.97);
 }
 
 .btn-secondary {
   background-color: var(--surface-elevated);
   color: var(--text);
   border: 1px solid var(--border);
-  transition: background-color 140ms ease, border-color 140ms ease, transform 100ms ease;
-}
-
-.btn-secondary:hover:not(:disabled) {
-  border-color: var(--muted);
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    transform 160ms var(--ease-out),
+    opacity 150ms ease;
 }
 
 .btn-secondary:active:not(:disabled) {
-  transform: scale(0.985);
+  transform: scale(0.97);
+}
+
+.nav-link {
+  color: var(--muted);
+  border: 1px solid transparent;
+  transition:
+    background-color 150ms ease,
+    color 150ms ease,
+    border-color 150ms ease,
+    transform 160ms var(--ease-out);
+}
+
+.nav-link[aria-current="page"] {
+  background-color: var(--surface-elevated);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.nav-link:active {
+  transform: scale(0.98);
+}
+
+.table-row {
+  transition: background-color 120ms ease;
+}
+
+.meter-fill {
+  transform-origin: left center;
+  transition:
+    transform 220ms var(--ease-out),
+    background-color 180ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn-primary:hover:not(:disabled) {
+    background-color: var(--accent-hover);
+  }
+
+  .btn-secondary:hover:not(:disabled) {
+    border-color: var(--muted);
+  }
+
+  .nav-link:not([aria-current="page"]):hover {
+    background-color: var(--nav-hover);
+    color: var(--text);
+  }
+
+  .table-row:hover {
+    background-color: var(--row-hover);
+  }
 }
 
 .table-scroll-region {
@@ -128,11 +186,22 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+  .animate-pulse {
+    animation: none !important;
+  }
+
+  .btn-primary,
+  .btn-secondary,
+  .nav-link,
+  .meter-fill {
+    transition-property: background-color, border-color, color, opacity;
+    transition-duration: 120ms;
+    transition-timing-function: ease;
+  }
+
+  .btn-primary:active:not(:disabled),
+  .btn-secondary:active:not(:disabled),
+  .nav-link:active {
+    transform: none;
   }
 }

@@ -7,17 +7,19 @@
     formatTimestamp,
     formatUptime,
     getSystemInfo,
-    openEventsStream,
+    isAbortError,
     runSystemCheck,
     type HostInfoSnapshot,
+    type SseSubscribe,
     type SystemInfoResponse,
   } from '../lib/api';
 
   interface Props {
     onNavigate: (route: 'overview' | 'jobs' | 'audit') => void;
+    subscribeSse: SseSubscribe;
   }
 
-  let { onNavigate }: Props = $props();
+  let { onNavigate, subscribeSse }: Props = $props();
 
   type ViewState = 'loading' | 'error' | 'empty' | 'synced';
 
@@ -28,17 +30,27 @@
   let checking = $state(false);
   let checkMessage = $state<{ kind: 'ok' | 'err'; text: string; jobId?: string } | null>(null);
 
+  let activeController: AbortController | null = null;
+  let loadSeq = 0;
+
   async function loadSystemInfo(silent = false) {
+    activeController?.abort();
+    const controller = new AbortController();
+    activeController = controller;
+    const seq = ++loadSeq;
+
     if (!silent) {
       viewState = 'loading';
       errorMessage = null;
     }
 
     try {
-      const data = await getSystemInfo();
+      const data = await getSystemInfo(controller.signal);
+      if (seq !== loadSeq) return;
       info = data;
       viewState = data.host === null && !data.agent.connected ? 'empty' : 'synced';
     } catch (err) {
+      if (isAbortError(err) || seq !== loadSeq) return;
       if (err instanceof ApiClientError && err.status === 401) {
         return;
       }
@@ -75,11 +87,9 @@
   onMount(() => {
     void loadSystemInfo();
 
-    const es = openEventsStream();
-
-    es.addEventListener('host.metrics', (event) => {
+    const unsubMetrics = subscribeSse('host.metrics', (rawData) => {
       try {
-        const parsed = JSON.parse((event as MessageEvent<string>).data) as {
+        const parsed = JSON.parse(rawData) as {
           host?: (Partial<HostInfoSnapshot> & { snapshot?: Partial<HostInfoSnapshot> }) | null;
           last_seen_at?: string | null;
         } & Partial<HostInfoSnapshot>;
@@ -107,9 +117,9 @@
       }
     });
 
-    es.addEventListener('job.updated', (event) => {
+    const unsubJobs = subscribeSse('job.updated', (rawData) => {
       try {
-        const parsed = JSON.parse((event as MessageEvent<string>).data) as {
+        const parsed = JSON.parse(rawData) as {
           kind?: string;
           state?: string;
           job?: { kind?: string; state?: string };
@@ -125,7 +135,9 @@
     });
 
     return () => {
-      es.close();
+      activeController?.abort();
+      unsubMetrics();
+      unsubJobs();
     };
   });
 
@@ -220,18 +232,18 @@
           </h2>
           {#if info.agent.connected}
             <span
-              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium"
+              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap shrink-0"
               style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
             >
-              <span class="h-1.5 w-1.5 rounded-full" style="background-color: var(--ok);"></span>
+              <span class="h-1.5 w-1.5 rounded-full shrink-0" style="background-color: var(--ok);"></span>
               Agent Online
             </span>
           {:else}
             <span
-              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium"
+              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap shrink-0"
               style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
             >
-              <span class="h-1.5 w-1.5 rounded-full" style="background-color: var(--err);"></span>
+              <span class="h-1.5 w-1.5 rounded-full shrink-0" style="background-color: var(--err);"></span>
               Agent Offline
             </span>
           {/if}
@@ -270,14 +282,14 @@
           {#if info.policy}
             {#if info.policy.strict_deny_mode}
               <span
-                class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium"
+                class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap shrink-0"
                 style="background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);"
               >
                 Strict Deny
               </span>
             {:else}
               <span
-                class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium"
+                class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap shrink-0"
                 style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
               >
                 Policy-Bounded
@@ -285,7 +297,7 @@
             {/if}
           {:else}
             <span
-              class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium"
+              class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap shrink-0"
               style="background-color: var(--surface-elevated); color: var(--muted);"
             >
               Unavailable
@@ -307,7 +319,7 @@
             </div>
             <div class="col-span-2">
               <dt class="text-xs" style="color: var(--muted);">Loaded From</dt>
-              <dd class="mono-tabular mt-0.5 text-xs break-all">{info.policy.loaded_from}</dd>
+              <dd class="mono-tabular mt-0.5 text-xs wrap-anywhere">{info.policy.loaded_from}</dd>
             </div>
           </dl>
         {:else}
@@ -351,19 +363,19 @@
 
       <!-- Host Identity Banner -->
       <div class="panel-card px-5 py-3.5 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
-        <div>
+        <div class="min-w-0">
           <span style="color: var(--muted);">Host:</span>
-          <span class="mono-tabular font-medium ml-1">{host.hostname}</span>
+          <span class="mono-tabular font-medium ml-1 wrap-anywhere">{host.hostname}</span>
         </div>
-        <div>
+        <div class="min-w-0">
           <span style="color: var(--muted);">OS:</span>
-          <span class="font-medium ml-1">{host.os_pretty}</span>
+          <span class="font-medium ml-1 wrap-anywhere">{host.os_pretty}</span>
         </div>
-        <div>
+        <div class="min-w-0">
           <span style="color: var(--muted);">Kernel:</span>
-          <span class="mono-tabular font-medium ml-1">{host.kernel}</span>
+          <span class="mono-tabular font-medium ml-1 wrap-anywhere">{host.kernel}</span>
         </div>
-        <div>
+        <div class="min-w-0">
           <span style="color: var(--muted);">Arch:</span>
           <span class="mono-tabular font-medium ml-1">{host.arch}</span>
         </div>
@@ -394,8 +406,8 @@
           </div>
           <div class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--surface-elevated);">
             <div
-              class="h-full rounded-full transition-all"
-              style={`width: ${memPct}%; background-color: ${memPct >= 90 ? 'var(--err)' : memPct >= 75 ? 'var(--warn)' : 'var(--accent)'};`}
+              class="h-full w-full rounded-full meter-fill"
+              style={`transform: scaleX(${memPct / 100}); background-color: ${memPct >= 90 ? 'var(--err)' : memPct >= 75 ? 'var(--warn)' : 'var(--accent)'};`}
             ></div>
           </div>
           <div class="text-xs tabular-nums" style="color: var(--muted);">
@@ -419,8 +431,8 @@
             </div>
             <div class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--surface-elevated);">
               <div
-                class="h-full rounded-full transition-all"
-                style={`width: ${swapPct}%; background-color: ${swapPct >= 80 ? 'var(--warn)' : 'var(--accent)'};`}
+                class="h-full w-full rounded-full meter-fill"
+                style={`transform: scaleX(${swapPct / 100}); background-color: ${swapPct >= 80 ? 'var(--warn)' : 'var(--accent)'};`}
               ></div>
             </div>
           {:else}
@@ -442,8 +454,8 @@
           </div>
           <div class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--surface-elevated);">
             <div
-              class="h-full rounded-full transition-all"
-              style={`width: ${diskPct}%; background-color: ${diskPct >= 90 ? 'var(--err)' : diskPct >= 80 ? 'var(--warn)' : 'var(--accent)'};`}
+              class="h-full w-full rounded-full meter-fill"
+              style={`transform: scaleX(${diskPct / 100}); background-color: ${diskPct >= 90 ? 'var(--err)' : diskPct >= 80 ? 'var(--warn)' : 'var(--accent)'};`}
             ></div>
           </div>
           <div class="text-xs tabular-nums" style="color: var(--muted);">

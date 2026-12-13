@@ -2,11 +2,16 @@
   import { onMount } from 'svelte';
   import {
     ApiClientError,
+    closeAllEventStreams,
     getMe,
     logout,
+    openEventsStream,
     setCsrfToken,
     setUnauthorizedHandler,
     type AuthResponse,
+    type SseEventType,
+    type SseStatus,
+    type SseSubscribe,
     type User,
   } from './lib/api';
   import Audit from './routes/Audit.svelte';
@@ -44,6 +49,56 @@
   );
   let theme = $state<'dark' | 'light'>(initialTheme());
   let signingOut = $state(false);
+  let sseStatus = $state<SseStatus>('disconnected');
+
+  const sseListeners: Record<SseEventType, Set<(data: string) => void>> = {
+    'host.metrics': new Set(),
+    'job.updated': new Set(),
+    'audit.created': new Set(),
+  };
+
+  let sharedEventSource: EventSource | null = null;
+
+  const subscribeSse: SseSubscribe = (eventType, listener) => {
+    sseListeners[eventType].add(listener);
+    return () => {
+      sseListeners[eventType].delete(listener);
+    };
+  };
+
+  function stopSharedEvents() {
+    if (sharedEventSource) {
+      sharedEventSource.close();
+      sharedEventSource = null;
+    }
+    sseStatus = 'disconnected';
+  }
+
+  function startSharedEvents() {
+    if (sharedEventSource || typeof EventSource === 'undefined') return;
+    const es = openEventsStream();
+    sharedEventSource = es;
+    sseStatus = 'reconnecting';
+
+    es.onopen = () => {
+      sseStatus = 'connected';
+    };
+
+    es.onerror = () => {
+      sseStatus = es.readyState === EventSource.CLOSED ? 'disconnected' : 'reconnecting';
+    };
+
+    const eventTypes: SseEventType[] = ['host.metrics', 'job.updated', 'audit.created'];
+    for (const eventType of eventTypes) {
+      es.addEventListener(eventType, (event) => {
+        sseStatus = 'connected';
+        const data = (event as MessageEvent<string>).data;
+        for (const listener of sseListeners[eventType]) {
+          listener(data);
+        }
+      });
+    }
+  }
 
   function applyTheme(next: 'dark' | 'light') {
     theme = next;
@@ -80,8 +135,10 @@
       const me = await getMe();
       user = me.user;
       authPhase = 'authenticated';
+      startSharedEvents();
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 401) {
+        stopSharedEvents();
         user = null;
         setCsrfToken(null);
         authPhase = 'unauthenticated';
@@ -96,11 +153,13 @@
     user = auth.user;
     setCsrfToken(auth.csrf_token);
     authPhase = 'authenticated';
+    startSharedEvents();
   }
 
   async function handleSignOut() {
     if (signingOut) return;
     signingOut = true;
+    stopSharedEvents();
     try {
       await logout();
     } finally {
@@ -113,6 +172,7 @@
 
   onMount(() => {
     setUnauthorizedHandler(() => {
+      stopSharedEvents();
       user = null;
       setCsrfToken(null);
       authPhase = 'unauthenticated';
@@ -133,6 +193,8 @@
     void verifySession();
 
     return () => {
+      stopSharedEvents();
+      closeAllEventStreams();
       window.removeEventListener('popstate', onPopState);
       window.removeEventListener('storage', onStorage);
     };
@@ -173,22 +235,22 @@
     >
       <div class="space-y-6">
         <div class="flex items-center justify-between px-2">
-          <div class="flex items-center gap-2.5">
+          <div class="flex items-center gap-2.5 min-w-0">
             <span
-              class="inline-flex h-7 w-7 items-center justify-center rounded-md text-xs font-bold"
+              class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-xs font-bold"
               style="background-color: var(--accent); color: var(--accent-text);"
               aria-hidden="true"
             >
               RO
             </span>
-            <div>
-              <div class="text-sm font-semibold leading-tight">RustOps</div>
+            <div class="min-w-0">
+              <div class="text-sm font-semibold leading-tight truncate">RustOps</div>
               <div class="text-[11px] tabular-nums" style="color: var(--muted);">v0.1 Foundation</div>
             </div>
           </div>
         </div>
 
-        <nav aria-label="Primary" class="flex md:flex-col gap-1">
+        <nav aria-label="Primary" class="flex md:flex-col gap-1 overflow-x-auto md:overflow-visible p-1 -m-1">
           <a
             href="/"
             onclick={(e) => {
@@ -196,10 +258,7 @@
               navigate('overview');
             }}
             aria-current={activeRoute === 'overview' ? 'page' : undefined}
-            class="rounded-md px-3 py-2 text-sm font-medium transition-colors"
-            style={activeRoute === 'overview'
-              ? 'background-color: var(--surface-elevated); color: var(--text); border: 1px solid var(--border);'
-              : 'color: var(--muted); border: 1px solid transparent;'}
+            class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
           >
             Overview
           </a>
@@ -210,10 +269,7 @@
               navigate('jobs');
             }}
             aria-current={activeRoute === 'jobs' ? 'page' : undefined}
-            class="rounded-md px-3 py-2 text-sm font-medium transition-colors"
-            style={activeRoute === 'jobs'
-              ? 'background-color: var(--surface-elevated); color: var(--text); border: 1px solid var(--border);'
-              : 'color: var(--muted); border: 1px solid transparent;'}
+            class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
           >
             Jobs
           </a>
@@ -224,10 +280,7 @@
               navigate('audit');
             }}
             aria-current={activeRoute === 'audit' ? 'page' : undefined}
-            class="rounded-md px-3 py-2 text-sm font-medium transition-colors"
-            style={activeRoute === 'audit'
-              ? 'background-color: var(--surface-elevated); color: var(--text); border: 1px solid var(--border);'
-              : 'color: var(--muted); border: 1px solid transparent;'}
+            class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
           >
             Audit Log
           </a>
@@ -235,10 +288,10 @@
       </div>
 
       <div class="pt-4 mt-4 border-t space-y-3">
-        <div class="px-2 flex items-center justify-between text-xs">
-          <span class="font-medium truncate">{user.username}</span>
+        <div class="px-2 flex items-center justify-between gap-2 text-xs">
+          <span class="font-medium truncate min-w-0" title={user.username}>{user.username}</span>
           <span
-            class="rounded px-1.5 py-0.5 text-[11px] border"
+            class="rounded px-1.5 py-0.5 text-[11px] border whitespace-nowrap shrink-0"
             style="background-color: var(--surface-elevated); color: var(--muted);"
           >
             {user.role}
@@ -248,7 +301,7 @@
         <div class="flex items-center gap-2">
           <button
             type="button"
-            class="btn-secondary flex-1 rounded-md px-2.5 py-1.5 text-xs font-medium"
+            class="btn-secondary flex-1 rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap"
             onclick={toggleTheme}
             aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
           >
@@ -256,7 +309,7 @@
           </button>
           <button
             type="button"
-            class="btn-secondary flex-1 rounded-md px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
+            class="btn-secondary flex-1 rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap disabled:opacity-60"
             onclick={handleSignOut}
             disabled={signingOut}
           >
@@ -268,11 +321,11 @@
 
     <main class="flex-1 min-w-0 p-5 md:p-8 max-w-6xl w-full mx-auto">
       {#if activeRoute === 'overview'}
-        <Overview onNavigate={navigate} />
+        <Overview onNavigate={navigate} {subscribeSse} />
       {:else if activeRoute === 'jobs'}
-        <Jobs />
+        <Jobs {sseStatus} {subscribeSse} />
       {:else}
-        <Audit />
+        <Audit {subscribeSse} />
       {/if}
     </main>
   </div>
