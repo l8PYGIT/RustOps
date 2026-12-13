@@ -1,0 +1,38 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Frontend / Node
+node_modules/
+web/dist/
+web/.vite/
+dist/
+build/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Secrets & local runtime data
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*secret*
+*credential*
+id_rsa*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
