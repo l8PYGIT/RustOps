@@ -15,9 +15,9 @@ UMask=0077
 Restart=on-failure
 RestartSec=3s
 PrivateTmp=yes
-ProtectHome=yes
+ProtectHome=read-only
 ProtectSystem=strict
-ReadWritePaths=/run/rustops-agent /srv/rustops -/etc/nginx -/etc/letsencrypt -/var/lib/letsencrypt -/var/log/letsencrypt -/etc/systemd/system -/usr/local/bin
+ReadWritePaths=/run/rustops-agent /srv/rustops -/etc/nginx -/var/log/nginx -/var/lib/nginx -/etc/letsencrypt -/var/lib/letsencrypt -/var/log/letsencrypt -/etc/systemd/system -/usr/local/bin
 
 [Install]
 WantedBy=multi-user.target
