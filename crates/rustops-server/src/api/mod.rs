@@ -280,7 +280,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/supervisor/instances/{id}/action",
             post(supervisor::instance_action),
         )
-        .route("/api/v1/supervisor/bulk-action", post(supervisor::bulk_action))
+        .route(
+            "/api/v1/supervisor/bulk-action",
+            post(supervisor::bulk_action),
+        )
         .route(
             "/api/v1/supervisor/instances/{id}/processes/{name}/logs",
             get(supervisor::get_process_logs),

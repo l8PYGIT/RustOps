@@ -692,8 +692,7 @@ service = "api"
 enabled = true
 env = "PRIMARY_DB_URL"
 "#;
-        let m2 =
-            ProjectManifest::from_toml_str(table_form).expect("valid table postgres manifest");
+        let m2 = ProjectManifest::from_toml_str(table_form).expect("valid table postgres manifest");
         assert!(
             m2.uses_shared_network(),
             "enabling postgres must imply shared_network"

@@ -220,14 +220,12 @@ impl RemoteSupervisorClient {
             Ok::<Vec<u8>, RemoteSupervisorError>(raw)
         };
 
-        let raw = tokio::time::timeout(timeout, io_fut)
-            .await
-            .map_err(|_| {
-                RemoteSupervisorError::Transport(format!(
-                    "remote supervisor call '{method}' timed out after {}s",
-                    timeout.as_secs()
-                ))
-            })??;
+        let raw = tokio::time::timeout(timeout, io_fut).await.map_err(|_| {
+            RemoteSupervisorError::Transport(format!(
+                "remote supervisor call '{method}' timed out after {}s",
+                timeout.as_secs()
+            ))
+        })??;
 
         let (status, xml_body) =
             decode_http_response(&raw).map_err(RemoteSupervisorError::Transport)?;
@@ -324,9 +322,7 @@ impl RemoteSupervisorClient {
         }
 
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let (xml_body, status_line) = stdout
-            .rsplit_once('\n')
-            .unwrap_or((stdout.as_ref(), "200"));
+        let (xml_body, status_line) = stdout.rsplit_once('\n').unwrap_or((stdout.as_ref(), "200"));
         let status = status_line.trim().parse::<u16>().unwrap_or(0);
         if status == 401 || status == 403 {
             return Err(RemoteSupervisorError::Transport(format!(
@@ -657,8 +653,8 @@ impl RemoteSupervisorClient {
                 let val = self
                     .call_xmlrpc("supervisor.reloadConfig", &[], ACTION_TIMEOUT)
                     .await?;
-                let (added, changed, removed) = parse_reload_config_result(&val)
-                    .map_err(RemoteSupervisorError::Transport)?;
+                let (added, changed, removed) =
+                    parse_reload_config_result(&val).map_err(RemoteSupervisorError::Transport)?;
                 let message = if added.is_empty() && changed.is_empty() && removed.is_empty() {
                     "No config updates to processes".to_owned()
                 } else {
@@ -681,8 +677,8 @@ impl RemoteSupervisorClient {
                 let val = self
                     .call_xmlrpc("supervisor.reloadConfig", &[], ACTION_TIMEOUT)
                     .await?;
-                let (added, changed, removed) = parse_reload_config_result(&val)
-                    .map_err(RemoteSupervisorError::Transport)?;
+                let (added, changed, removed) =
+                    parse_reload_config_result(&val).map_err(RemoteSupervisorError::Transport)?;
                 for g in removed.iter().chain(changed.iter()) {
                     match self
                         .call_xmlrpc(

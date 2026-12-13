@@ -145,7 +145,8 @@ pub async fn execute_service_action(
                 ServiceActionKind::Stop => SupervisorActionKind::Stop,
                 ServiceActionKind::Restart => SupervisorActionKind::Restart,
             };
-            let res = supervisor::execute_action(policy, None, sup_action, Some(target), None).await?;
+            let res =
+                supervisor::execute_action(policy, None, sup_action, Some(target), None).await?;
             let status = query_service_status(policy, runtime, target)
                 .await
                 .unwrap_or(match action {

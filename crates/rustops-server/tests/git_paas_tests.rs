@@ -592,7 +592,8 @@ required = ["DATABASE_URL"]
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED);
-    let dep_self = wait_for_deployment(&app, dep_self_resp["deployment_id"].as_str().unwrap()).await;
+    let dep_self =
+        wait_for_deployment(&app, dep_self_resp["deployment_id"].as_str().unwrap()).await;
     assert_eq!(dep_self["state"], "succeeded", "self deploy: {dep_self}");
 
     let (st, dep_drive_resp) = cli_json(

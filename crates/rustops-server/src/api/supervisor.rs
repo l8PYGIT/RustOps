@@ -156,9 +156,7 @@ fn clean_tags(raw: &str) -> String {
 }
 
 enum ResolvedTarget {
-    Agent {
-        socket_path: Option<String>,
-    },
+    Agent { socket_path: Option<String> },
     Remote(RemoteSupervisorClient),
 }
 
@@ -193,13 +191,20 @@ async fn resolve_instance_target(
         ));
     }
 
-    let password = SupervisorInstanceRepo::decrypt_password(&state.db.reader, &state.cipher, &inst.id)
-        .await
-        .map_err(|err| ApiError::internal(request_id, format!("credential decrypt error: {err}")))?;
+    let password =
+        SupervisorInstanceRepo::decrypt_password(&state.db.reader, &state.cipher, &inst.id)
+            .await
+            .map_err(|err| {
+                ApiError::internal(request_id, format!("credential decrypt error: {err}"))
+            })?;
 
     Ok((
         inst.name,
-        ResolvedTarget::Remote(RemoteSupervisorClient::new(inst.url, inst.username, password)),
+        ResolvedTarget::Remote(RemoteSupervisorClient::new(
+            inst.url,
+            inst.username,
+            password,
+        )),
     ))
 }
 
@@ -228,9 +233,7 @@ async fn fetch_snapshot_for_target(
                 Ok(_) => SupervisorSnapshot {
                     daemon: SupervisorDaemonInfo {
                         available: false,
-                        endpoint: socket_path
-                            .clone()
-                            .unwrap_or_else(|| "local".to_owned()),
+                        endpoint: socket_path.clone().unwrap_or_else(|| "local".to_owned()),
                         error: Some("unexpected agent response for supervisor snapshot".to_owned()),
                         ..Default::default()
                     },
@@ -239,9 +242,7 @@ async fn fetch_snapshot_for_target(
                 Err(err) => SupervisorSnapshot {
                     daemon: SupervisorDaemonInfo {
                         available: false,
-                        endpoint: socket_path
-                            .clone()
-                            .unwrap_or_else(|| "local".to_owned()),
+                        endpoint: socket_path.clone().unwrap_or_else(|| "local".to_owned()),
                         error: Some(err.message),
                         ..Default::default()
                     },
@@ -298,9 +299,12 @@ async fn execute_action_for_target(
 fn map_remote_error(err: RemoteSupervisorError, request_id: &str) -> ApiError {
     match err {
         RemoteSupervisorError::Invalid(msg) => ApiError::bad_request(request_id, msg),
-        RemoteSupervisorError::Fault(f) => {
-            ApiError::new(StatusCode::BAD_GATEWAY, "supervisor_fault", f.to_string(), request_id)
-        }
+        RemoteSupervisorError::Fault(f) => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "supervisor_fault",
+            f.to_string(),
+            request_id,
+        ),
         RemoteSupervisorError::Transport(msg) => ApiError::new(
             StatusCode::BAD_GATEWAY,
             "supervisor_unreachable",
@@ -462,10 +466,10 @@ pub async fn create_instance(
     Extension(RequestId(request_id)): Extension<RequestId>,
     Json(req): Json<CreateInstanceRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let name = validate_instance_name(&req.name)
-        .map_err(|msg| ApiError::bad_request(&request_id, msg))?;
-    let url = validate_supervisor_url(&req.url)
-        .map_err(|msg| ApiError::bad_request(&request_id, msg))?;
+    let name =
+        validate_instance_name(&req.name).map_err(|msg| ApiError::bad_request(&request_id, msg))?;
+    let url =
+        validate_supervisor_url(&req.url).map_err(|msg| ApiError::bad_request(&request_id, msg))?;
     let username = req
         .username
         .as_deref()
@@ -496,7 +500,10 @@ pub async fn create_instance(
                 &request_id,
             )
         } else {
-            ApiError::internal(&request_id, format!("failed creating supervisor instance: {err}"))
+            ApiError::internal(
+                &request_id,
+                format!("failed creating supervisor instance: {err}"),
+            )
         }
     })?;
 
@@ -542,15 +549,13 @@ pub async fn update_instance(
 
     let name = match req.name {
         Some(raw) => Some(
-            validate_instance_name(&raw)
-                .map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+            validate_instance_name(&raw).map_err(|msg| ApiError::bad_request(&request_id, msg))?,
         ),
         None => None,
     };
     let url = match req.url {
         Some(raw) => Some(
-            validate_supervisor_url(&raw)
-                .map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+            validate_supervisor_url(&raw).map_err(|msg| ApiError::bad_request(&request_id, msg))?,
         ),
         None => None,
     };
@@ -575,9 +580,7 @@ pub async fn update_instance(
         UpdateSupervisorInstance {
             name: name.as_deref(),
             url: url.as_deref(),
-            username: username_owned
-                .as_ref()
-                .map(|opt| opt.as_deref()),
+            username: username_owned.as_ref().map(|opt| opt.as_deref()),
             password: req.password.as_deref(),
             clear_password: req.clear_password,
             tags: tags.as_deref(),
@@ -594,7 +597,10 @@ pub async fn update_instance(
                 &request_id,
             )
         } else {
-            ApiError::internal(&request_id, format!("failed updating supervisor instance: {err}"))
+            ApiError::internal(
+                &request_id,
+                format!("failed updating supervisor instance: {err}"),
+            )
         }
     })?
     .ok_or_else(|| {
@@ -698,8 +704,8 @@ pub async fn test_draft_instance(
     Extension(RequestId(request_id)): Extension<RequestId>,
     Json(req): Json<TestDraftInstanceRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let url = validate_supervisor_url(&req.url)
-        .map_err(|msg| ApiError::bad_request(&request_id, msg))?;
+    let url =
+        validate_supervisor_url(&req.url).map_err(|msg| ApiError::bad_request(&request_id, msg))?;
     let target = if let Some(sock) = url.strip_prefix("unix://") {
         ResolvedTarget::Agent {
             socket_path: Some(sock.to_owned()),
@@ -898,9 +904,7 @@ pub async fn get_process_logs(
     Query(query): Query<SupervisorLogsQuery>,
 ) -> Result<Json<SupervisorLogChunk>, ApiError> {
     let stream = SupervisorLogStream::parse(query.stream.as_deref().unwrap_or("stdout"))
-        .ok_or_else(|| {
-            ApiError::bad_request(&request_id, "stream must be 'stdout' or 'stderr'")
-        })?;
+        .ok_or_else(|| ApiError::bad_request(&request_id, "stream must be 'stdout' or 'stderr'"))?;
     let offset = query.offset.unwrap_or(0).max(0);
     let length = query.length.unwrap_or(32_768).clamp(1, 65_536);
 

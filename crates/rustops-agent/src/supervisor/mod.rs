@@ -29,10 +29,8 @@ const DEFAULT_SUPERVISOR_SOCKETS: &[&str] = &[
     "/var/run/supervisord.sock",
 ];
 
-const DEFAULT_SUPERVISOR_CONFS: &[&str] = &[
-    "/etc/supervisor/supervisord.conf",
-    "/etc/supervisord.conf",
-];
+const DEFAULT_SUPERVISOR_CONFS: &[&str] =
+    &["/etc/supervisor/supervisord.conf", "/etc/supervisord.conf"];
 
 const DEFAULT_CONF_DIRS: &[&str] = &["/etc/supervisor/conf.d", "/etc/supervisord.d"];
 
@@ -309,17 +307,14 @@ async fn call_xmlrpc(
         Ok::<Vec<u8>, SupervisorCallError>(resp)
     };
 
-    let raw = tokio::time::timeout(timeout, io_fut)
-        .await
-        .map_err(|_| {
-            SupervisorCallError::Transport(format!(
-                "supervisor XML-RPC call '{method}' timed out after {}s",
-                timeout.as_secs()
-            ))
-        })??;
+    let raw = tokio::time::timeout(timeout, io_fut).await.map_err(|_| {
+        SupervisorCallError::Transport(format!(
+            "supervisor XML-RPC call '{method}' timed out after {}s",
+            timeout.as_secs()
+        ))
+    })??;
 
-    let (status, xml_body) =
-        decode_http_response(&raw).map_err(SupervisorCallError::Transport)?;
+    let (status, xml_body) = decode_http_response(&raw).map_err(SupervisorCallError::Transport)?;
     if !(200..300).contains(&status) {
         return Err(SupervisorCallError::Transport(format!(
             "supervisord returned HTTP {status}"
@@ -443,15 +438,9 @@ pub async fn fetch_snapshot(socket_path: Option<&str>) -> SupervisorSnapshot {
         .ok()
         .and_then(|v| v.as_i64())
         .and_then(|p| u32::try_from(p).ok());
-    let supervisor_version = ver_res
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned));
-    let api_version = api_res
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned));
-    let identification = id_res
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned));
+    let supervisor_version = ver_res.ok().and_then(|v| v.as_str().map(str::to_owned));
+    let api_version = api_res.ok().and_then(|v| v.as_str().map(str::to_owned));
+    let identification = id_res.ok().and_then(|v| v.as_str().map(str::to_owned));
 
     SupervisorSnapshot {
         daemon: SupervisorDaemonInfo {
@@ -506,9 +495,9 @@ fn check_supervisor_allowlist(policy: &PolicyEngine, target: &str) -> Result<(),
         return Ok(());
     }
     let bare_name = target.split_once(':').map(|(_, n)| n).unwrap_or(target);
-    let allowed = patterns.iter().any(|pat| {
-        !pat.is_empty() && (glob_match(pat, target) || glob_match(pat, bare_name))
-    });
+    let allowed = patterns
+        .iter()
+        .any(|pat| !pat.is_empty() && (glob_match(pat, target) || glob_match(pat, bare_name)));
     if allowed {
         Ok(())
     } else {
@@ -542,7 +531,10 @@ pub async fn execute_action(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| RpcError {
                 code: RpcErrorCode::InvalidRequest,
-                message: format!("action '{}' requires a target process or group", action.as_str()),
+                message: format!(
+                    "action '{}' requires a target process or group",
+                    action.as_str()
+                ),
             })?;
         let clean = validate_supervisor_target_name(raw).map_err(|msg| RpcError {
             code: RpcErrorCode::InvalidRequest,
@@ -1185,11 +1177,7 @@ pub fn write_config_in_dir(
         }
     })?;
 
-    Ok((
-        clean.to_owned(),
-        target.display().to_string(),
-        backup_path,
-    ))
+    Ok((clean.to_owned(), target.display().to_string(), backup_path))
 }
 
 pub fn delete_config(policy: &PolicyEngine, filename: &str) -> Result<(String, String), RpcError> {
@@ -1247,8 +1235,8 @@ fn create_config_backup(dir: &Path, source: &Path, clean_name: &str) -> std::io:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
     use rustops_protocol::PolicyConfig;
+    use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
     use tokio::net::UnixListener;
 
@@ -1279,7 +1267,8 @@ mod tests {
                     calls_ref.lock().unwrap().push(method.clone());
 
                     let xml = match method.as_str() {
-                        "supervisor.getAllProcessInfo" => r#"<?xml version='1.0'?><methodResponse><params><param><value><array><data>
+                        "supervisor.getAllProcessInfo" => {
+                            r#"<?xml version='1.0'?><methodResponse><params><param><value><array><data>
                           <value><struct>
                             <member><name>name</name><value><string>bot-a</string></value></member>
                             <member><name>group</name><value><string>bots</string></value></member>
@@ -1295,24 +1284,43 @@ mod tests {
                             <member><name>stdout_logfile</name><value><string>/var/log/bot-a.log</string></value></member>
                             <member><name>stderr_logfile</name><value><string>/var/log/bot-a.err</string></value></member>
                           </struct></value>
-                        </data></array></value></param></params></methodResponse>"#,
-                        "supervisor.getState" => r#"<methodResponse><params><param><value><struct><member><name>statecode</name><value><int>1</int></value></member><member><name>statename</name><value><string>RUNNING</string></value></member></struct></value></param></params></methodResponse>"#,
-                        "supervisor.getPID" => r#"<methodResponse><params><param><value><int>123</int></value></param></params></methodResponse>"#,
-                        "supervisor.getSupervisorVersion" => r#"<methodResponse><params><param><value><string>4.2.5</string></value></param></params></methodResponse>"#,
-                        "supervisor.getAPIVersion" => r#"<methodResponse><params><param><value><string>3.0</string></value></param></params></methodResponse>"#,
-                        "supervisor.getIdentification" => r#"<methodResponse><params><param><value><string>supervisor</string></value></param></params></methodResponse>"#,
-                        "supervisor.stopProcess" if req.contains("stopped-proc") => r#"<methodResponse><fault><value><struct><member><name>faultCode</name><value><int>70</int></value></member><member><name>faultString</name><value><string>NOT_RUNNING</string></value></member></struct></value></fault></methodResponse>"#,
-                        "supervisor.reloadConfig" => r#"<methodResponse><params><param><value><array><data><value><array><data>
+                        </data></array></value></param></params></methodResponse>"#
+                        }
+                        "supervisor.getState" => {
+                            r#"<methodResponse><params><param><value><struct><member><name>statecode</name><value><int>1</int></value></member><member><name>statename</name><value><string>RUNNING</string></value></member></struct></value></param></params></methodResponse>"#
+                        }
+                        "supervisor.getPID" => {
+                            r#"<methodResponse><params><param><value><int>123</int></value></param></params></methodResponse>"#
+                        }
+                        "supervisor.getSupervisorVersion" => {
+                            r#"<methodResponse><params><param><value><string>4.2.5</string></value></param></params></methodResponse>"#
+                        }
+                        "supervisor.getAPIVersion" => {
+                            r#"<methodResponse><params><param><value><string>3.0</string></value></param></params></methodResponse>"#
+                        }
+                        "supervisor.getIdentification" => {
+                            r#"<methodResponse><params><param><value><string>supervisor</string></value></param></params></methodResponse>"#
+                        }
+                        "supervisor.stopProcess" if req.contains("stopped-proc") => {
+                            r#"<methodResponse><fault><value><struct><member><name>faultCode</name><value><int>70</int></value></member><member><name>faultString</name><value><string>NOT_RUNNING</string></value></member></struct></value></fault></methodResponse>"#
+                        }
+                        "supervisor.reloadConfig" => {
+                            r#"<methodResponse><params><param><value><array><data><value><array><data>
                           <value><array><data><value><string>newgrp</string></value></data></array></value>
                           <value><array><data><value><string>bots</string></value></data></array></value>
                           <value><array><data><value><string>oldgrp</string></value></data></array></value>
-                        </data></array></value></data></array></value></param></params></methodResponse>"#,
-                        "supervisor.tailProcessStdoutLog" => r#"<methodResponse><params><param><value><array><data>
+                        </data></array></value></data></array></value></param></params></methodResponse>"#
+                        }
+                        "supervisor.tailProcessStdoutLog" => {
+                            r#"<methodResponse><params><param><value><array><data>
                           <value><string>hello from bot-a&#10;second line</string></value>
                           <value><int>27</int></value>
                           <value><boolean>0</boolean></value>
-                        </data></array></value></param></params></methodResponse>"#,
-                        _ => r#"<methodResponse><params><param><value><boolean>1</boolean></value></param></params></methodResponse>"#,
+                        </data></array></value></param></params></methodResponse>"#
+                        }
+                        _ => {
+                            r#"<methodResponse><params><param><value><boolean>1</boolean></value></param></params></methodResponse>"#
+                        }
                     };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1392,7 +1400,11 @@ mod tests {
         assert_eq!(upd_res.removed, vec!["oldgrp"]);
 
         let recorded = calls.lock().unwrap().clone();
-        assert!(recorded.iter().any(|m| m == "supervisor.removeProcessGroup"));
+        assert!(
+            recorded
+                .iter()
+                .any(|m| m == "supervisor.removeProcessGroup")
+        );
         assert!(recorded.iter().any(|m| m == "supervisor.addProcessGroup"));
 
         // Tail log works with entity decoding.

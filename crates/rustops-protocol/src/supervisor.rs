@@ -264,7 +264,9 @@ pub fn validate_supervisor_target_name(raw: &str) -> Result<&str, String> {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '@' | '-'))
     {
-        return Err(format!("supervisor target name '{s}' contains invalid characters"));
+        return Err(format!(
+            "supervisor target name '{s}' contains invalid characters"
+        ));
     }
     Ok(s)
 }
@@ -867,11 +869,16 @@ pub fn decode_http_response(raw: &[u8]) -> Result<(u16, String), String> {
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|i| (i, 4usize))
-        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2usize)));
+        .or_else(|| {
+            raw.windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|i| (i, 2usize))
+        });
 
     let Some((header_end, sep_len)) = split else {
         let text = String::from_utf8_lossy(raw).into_owned();
-        if text.trim_start().starts_with("<?xml") || text.trim_start().starts_with("<methodResponse")
+        if text.trim_start().starts_with("<?xml")
+            || text.trim_start().starts_with("<methodResponse")
         {
             return Ok((200, text));
         }

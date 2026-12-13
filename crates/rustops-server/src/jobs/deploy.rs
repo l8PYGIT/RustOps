@@ -314,9 +314,8 @@ pub async fn execute_deploy(
                                             env_vars.push((env_key.to_owned(), final_url));
                                         }
                                     }
-                                    combined_logs.push(format!(
-                                        "[services] {detail} -> {env_key} ready"
-                                    ));
+                                    combined_logs
+                                        .push(format!("[services] {detail} -> {env_key} ready"));
                                 }
                                 Ok(other) => {
                                     let msg = redact_log_line(
@@ -525,14 +524,7 @@ pub async fn execute_deploy(
             Err(msg) => {
                 combined_logs.push(format!("[manifest] ERROR: {msg}"));
                 let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
-                return fail_deploy(
-                    db,
-                    events,
-                    &payload.deployment_id,
-                    msg,
-                    Some(&safe_log),
-                )
-                .await;
+                return fail_deploy(db, events, &payload.deployment_id, msg, Some(&safe_log)).await;
             }
         }
     } else {
@@ -1229,7 +1221,10 @@ mod tests {
 
         let dash = derive_managed_pg_ident("my-app");
         let under = derive_managed_pg_ident("my_app");
-        assert_ne!(dash, under, "hash suffix must prevent dash/underscore collisions");
+        assert_ne!(
+            dash, under,
+            "hash suffix must prevent dash/underscore collisions"
+        );
 
         let long = derive_managed_pg_ident(&"a".repeat(90));
         assert!(long.len() <= 63);

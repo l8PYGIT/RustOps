@@ -104,7 +104,8 @@ async fn spawn_remote_supervisor_http(expected_user: &str, expected_pass: &str) 
                     .unwrap_or_default();
 
                 let xml = match method.as_str() {
-                    "supervisor.getAllProcessInfo" => r#"<?xml version='1.0'?><methodResponse><params><param><value><array><data>
+                    "supervisor.getAllProcessInfo" => {
+                        r#"<?xml version='1.0'?><methodResponse><params><param><value><array><data>
                       <value><struct>
                         <member><name>name</name><value><string>remote-api</string></value></member>
                         <member><name>group</name><value><string>edge</string></value></member>
@@ -120,16 +121,27 @@ async fn spawn_remote_supervisor_http(expected_user: &str, expected_pass: &str) 
                         <member><name>stdout_logfile</name><value><string>/var/log/remote-api.log</string></value></member>
                         <member><name>stderr_logfile</name><value><string>/var/log/remote-api.err</string></value></member>
                       </struct></value>
-                    </data></array></value></param></params></methodResponse>"#,
-                    "supervisor.getState" => r#"<methodResponse><params><param><value><struct><member><name>statecode</name><value><int>1</int></value></member><member><name>statename</name><value><string>RUNNING</string></value></member></struct></value></param></params></methodResponse>"#,
-                    "supervisor.getPID" => r#"<methodResponse><params><param><value><int>888</int></value></param></params></methodResponse>"#,
-                    "supervisor.getSupervisorVersion" => r#"<methodResponse><params><param><value><string>4.2.4</string></value></param></params></methodResponse>"#,
-                    "supervisor.tailProcessStderrLog" => r#"<methodResponse><params><param><value><array><data>
+                    </data></array></value></param></params></methodResponse>"#
+                    }
+                    "supervisor.getState" => {
+                        r#"<methodResponse><params><param><value><struct><member><name>statecode</name><value><int>1</int></value></member><member><name>statename</name><value><string>RUNNING</string></value></member></struct></value></param></params></methodResponse>"#
+                    }
+                    "supervisor.getPID" => {
+                        r#"<methodResponse><params><param><value><int>888</int></value></param></params></methodResponse>"#
+                    }
+                    "supervisor.getSupervisorVersion" => {
+                        r#"<methodResponse><params><param><value><string>4.2.4</string></value></param></params></methodResponse>"#
+                    }
+                    "supervisor.tailProcessStderrLog" => {
+                        r#"<methodResponse><params><param><value><array><data>
                       <value><string>fatal: PASSWORD=supersecret42 failed&#10;</string></value>
                       <value><int>37</int></value>
                       <value><boolean>0</boolean></value>
-                    </data></array></value></param></params></methodResponse>"#,
-                    _ => r#"<methodResponse><params><param><value><boolean>1</boolean></value></param></params></methodResponse>"#,
+                    </data></array></value></param></params></methodResponse>"#
+                    }
+                    _ => {
+                        r#"<methodResponse><params><param><value><boolean>1</boolean></value></param></params></methodResponse>"#
+                    }
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -149,7 +161,14 @@ async fn supervisor_requires_auth_and_manages_local_remote_bulk_logs_and_configs
     let (_dir, state, app) = setup_app().await;
 
     // 1. Unauthenticated access rejected with 401.
-    let (status, _) = send_json(&app, Method::GET, "/api/v1/supervisor/overview", None, false).await;
+    let (status, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/supervisor/overview",
+        None,
+        false,
+    )
+    .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // 2. Local overview returns seeded FakeAgent processes & summary.
@@ -271,7 +290,12 @@ async fn supervisor_requires_auth_and_manages_local_remote_bulk_logs_and_configs
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(remote_logs["data"].as_str().unwrap().contains("[REDACTED]"));
-    assert!(!remote_logs["data"].as_str().unwrap().contains("supersecret42"));
+    assert!(
+        !remote_logs["data"]
+            .as_str()
+            .unwrap()
+            .contains("supersecret42")
+    );
 
     // Bulk action across local + remote instances.
     let (status, bulk) = send_json(
@@ -353,7 +377,11 @@ async fn supervisor_requires_auth_and_manages_local_remote_bulk_logs_and_configs
     // Audit log recorded our mutations.
     let (audits, _total) = AuditRepo::list(&state.db.reader, 50, 0).await.unwrap();
     assert!(audits.iter().any(|a| a.action == "supervisor.start"));
-    assert!(audits.iter().any(|a| a.action == "supervisor.instance.create"));
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.action == "supervisor.instance.create")
+    );
     assert!(audits.iter().any(|a| a.action == "supervisor.bulk_restart"));
     assert!(audits.iter().any(|a| a.action == "supervisor.config.write"));
 }

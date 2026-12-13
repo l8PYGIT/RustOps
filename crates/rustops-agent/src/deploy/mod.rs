@@ -170,7 +170,10 @@ pub async fn stage_release(
     }
 
     let effective_alias = if req.shared_network {
-        Some(resolve_effective_alias(req.project_slug, req.network_alias)?)
+        Some(resolve_effective_alias(
+            req.project_slug,
+            req.network_alias,
+        )?)
     } else {
         None
     };
@@ -208,8 +211,7 @@ pub async fn stage_release(
                     });
                 }
                 let primary = select_primary_service(&services, req.compose_service)?;
-                let override_yaml =
-                    generate_compose_network_override(&services, &primary, alias);
+                let override_yaml = generate_compose_network_override(&services, &primary, alias);
                 validate_compose_security(&override_yaml)?;
                 fs::write(
                     release_dir.join(GENERATED_NETWORK_OVERRIDE_FILE),
@@ -678,10 +680,7 @@ fn generate_compose_for_dockerfile(
     )
 }
 
-fn resolve_effective_alias(
-    project_slug: &str,
-    explicit: Option<&str>,
-) -> Result<String, RpcError> {
+fn resolve_effective_alias(project_slug: &str, explicit: Option<&str>) -> Result<String, RpcError> {
     let candidate = explicit
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -928,7 +927,11 @@ networks:
         let override_yaml = generate_compose_network_override(&services, &primary, "drive");
         assert!(validate_compose_security(&override_yaml).is_ok());
         assert!(override_yaml.contains("  api:\n    networks:\n      default: {}\n      rustops-shared:\n        aliases:\n          - drive\n"));
-        assert!(override_yaml.contains("  worker:\n    networks:\n      default: {}\n      rustops-shared: {}\n"));
+        assert!(
+            override_yaml.contains(
+                "  worker:\n    networks:\n      default: {}\n      rustops-shared: {}\n"
+            )
+        );
         assert!(override_yaml.contains("networks:\n  rustops-shared:\n    external: true\n"));
 
         // 4-space indentation check

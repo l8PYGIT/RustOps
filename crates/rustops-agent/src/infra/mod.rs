@@ -115,10 +115,7 @@ pub fn validate_pg_ident(val: &str, field: &str) -> Result<(), RpcError> {
 
 /// Validates a managed PostgreSQL role password (alphanumeric only so SQL and URLs require no escaping).
 pub fn validate_pg_password(val: &str) -> Result<(), RpcError> {
-    if val.len() < 16
-        || val.len() > 128
-        || !val.chars().all(|c| c.is_ascii_alphanumeric())
-    {
+    if val.len() < 16 || val.len() > 128 || !val.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err(RpcError {
             code: RpcErrorCode::InvalidRequest,
             message: "db_password must be 16..=128 ASCII alphanumeric characters".to_owned(),
@@ -327,9 +324,7 @@ async fn is_container_running(name: &str) -> bool {
         .output()
         .await
     {
-        Ok(out) if out.status.success() => {
-            String::from_utf8_lossy(&out.stdout).trim() == "true"
-        }
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() == "true",
         _ => false,
     }
 }
@@ -466,7 +461,10 @@ mod tests {
         assert!(yaml.contains("container_name: rustops-postgres"));
         assert!(yaml.contains("rustops-shared"));
         assert!(yaml.contains("rustops_shared_pgdata"));
-        assert!(!yaml.contains("ports:"), "shared postgres must not bind host port 5432");
+        assert!(
+            !yaml.contains("ports:"),
+            "shared postgres must not bind host port 5432"
+        );
     }
 
     #[tokio::test]
@@ -494,6 +492,9 @@ mod tests {
         assert!(pw1.chars().all(|c| c.is_ascii_alphanumeric()));
 
         let pw2 = ensure_superuser_password(tmp.path()).expect("read existing pw");
-        assert_eq!(pw1, pw2, "existing superuser password must never be overwritten");
+        assert_eq!(
+            pw1, pw2,
+            "existing superuser password must never be overwritten"
+        );
     }
 }

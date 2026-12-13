@@ -232,7 +232,9 @@ async fn process_request(
         | AgentOperation::IssueCertbotCert { .. }
         | AgentOperation::MigrateLegacyNginxFile { .. }
         | AgentOperation::OptimizeSystem(_)
-        | AgentOperation::SupervisorAction { .. } => policy_build_timeout.max(policy_default_timeout),
+        | AgentOperation::SupervisorAction { .. } => {
+            policy_build_timeout.max(policy_default_timeout)
+        }
         _ => policy_default_timeout,
     };
     let timeout_secs = req
@@ -638,12 +640,13 @@ async fn dispatch_operation(
             Ok(AgentResponse::SupervisorLogChunk(chunk))
         }
         AgentOperation::SupervisorListConfigs => {
-            let (conf_dir, available, files) = tokio::task::spawn_blocking(supervisor::list_configs)
-                .await
-                .map_err(|err| RpcError {
-                    code: RpcErrorCode::RuntimeError,
-                    message: format!("supervisor config list task failed: {err}"),
-                })?;
+            let (conf_dir, available, files) =
+                tokio::task::spawn_blocking(supervisor::list_configs)
+                    .await
+                    .map_err(|err| RpcError {
+                        code: RpcErrorCode::RuntimeError,
+                        message: format!("supervisor config list task failed: {err}"),
+                    })?;
             Ok(AgentResponse::SupervisorConfigList {
                 conf_dir,
                 available,
@@ -683,14 +686,13 @@ async fn dispatch_operation(
                 let guard = policy.read().expect("policy lock poisoned");
                 guard.clone()
             };
-            let (filename, path) = tokio::task::spawn_blocking(move || {
-                supervisor::delete_config(&engine, &filename)
-            })
-            .await
-            .map_err(|err| RpcError {
-                code: RpcErrorCode::RuntimeError,
-                message: format!("supervisor config delete task failed: {err}"),
-            })??;
+            let (filename, path) =
+                tokio::task::spawn_blocking(move || supervisor::delete_config(&engine, &filename))
+                    .await
+                    .map_err(|err| RpcError {
+                        code: RpcErrorCode::RuntimeError,
+                        message: format!("supervisor config delete task failed: {err}"),
+                    })??;
             Ok(AgentResponse::SupervisorConfigDeleted { filename, path })
         }
     }

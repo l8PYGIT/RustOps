@@ -11,10 +11,10 @@ use rustops_protocol::{
     AgentOperation, AgentResponse, DiscoverySnapshot, FramingError, HostInfoSnapshot, LogEntry,
     MAX_FRAME_BYTES, OperationState, OperationStatusView, PROTOCOL_VERSION, PolicySummaryView,
     ProjectDirSummary, RpcError, RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope, Runtime,
-    SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, ServiceActionKind, ServiceLogsPage,
-    ServiceMetrics, ServiceStatus, SupervisorActionKind, SupervisorActionResult,
-    SupervisorConfigFile, SupervisorConfigFileSummary, SupervisorDaemonInfo, SupervisorLogChunk,
-    SupervisorLogStream, SupervisorProcessInfo, SupervisorSnapshot, read_frame, write_frame,
+    SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, ServiceActionKind, ServiceLogsPage, ServiceMetrics,
+    ServiceStatus, SupervisorActionKind, SupervisorActionResult, SupervisorConfigFile,
+    SupervisorConfigFileSummary, SupervisorDaemonInfo, SupervisorLogChunk, SupervisorLogStream,
+    SupervisorProcessInfo, SupervisorSnapshot, read_frame, write_frame,
 };
 use tokio::net::UnixStream;
 
@@ -636,10 +636,7 @@ impl AgentClient for FakeAgentClient {
                         Ok(AgentResponse::SupervisorActionResult(
                             SupervisorActionResult {
                                 ok: true,
-                                message: format!(
-                                    "{} {target_str} succeeded",
-                                    action.as_str()
-                                ),
+                                message: format!("{} {target_str} succeeded", action.as_str()),
                                 ..Default::default()
                             },
                         ))
@@ -726,15 +723,13 @@ impl AgentClient for FakeAgentClient {
                             },
                         ))
                     }
-                    SupervisorActionKind::ClearLog | SupervisorActionKind::ClearAllLogs => {
-                        Ok(AgentResponse::SupervisorActionResult(
-                            SupervisorActionResult {
-                                ok: true,
-                                message: "Cleared supervisor logs".to_owned(),
-                                ..Default::default()
-                            },
-                        ))
-                    }
+                    SupervisorActionKind::ClearLog | SupervisorActionKind::ClearAllLogs => Ok(
+                        AgentResponse::SupervisorActionResult(SupervisorActionResult {
+                            ok: true,
+                            message: "Cleared supervisor logs".to_owned(),
+                            ..Default::default()
+                        }),
+                    ),
                     SupervisorActionKind::Signal => {
                         let sig = validate_supervisor_signal(signal.as_deref().unwrap_or(""))
                             .map_err(|msg| RpcError {
@@ -767,15 +762,13 @@ impl AgentClient for FakeAgentClient {
                             removed: vec![],
                         },
                     )),
-                    SupervisorActionKind::RestartDaemon => {
-                        Ok(AgentResponse::SupervisorActionResult(
-                            SupervisorActionResult {
-                                ok: true,
-                                message: "Requested supervisord daemon restart".to_owned(),
-                                ..Default::default()
-                            },
-                        ))
-                    }
+                    SupervisorActionKind::RestartDaemon => Ok(
+                        AgentResponse::SupervisorActionResult(SupervisorActionResult {
+                            ok: true,
+                            message: "Requested supervisord daemon restart".to_owned(),
+                            ..Default::default()
+                        }),
+                    ),
                 }
             }
             AgentOperation::SupervisorTailLog {
@@ -824,12 +817,11 @@ impl AgentClient for FakeAgentClient {
                 })
             }
             AgentOperation::SupervisorReadConfig { filename } => {
-                let clean = validate_supervisor_config_filename(&filename).map_err(|msg| {
-                    RpcError {
+                let clean =
+                    validate_supervisor_config_filename(&filename).map_err(|msg| RpcError {
                         code: RpcErrorCode::InvalidRequest,
                         message: msg,
-                    }
-                })?;
+                    })?;
                 let content = guard
                     .supervisor_configs
                     .get(clean)
@@ -846,12 +838,11 @@ impl AgentClient for FakeAgentClient {
                 }))
             }
             AgentOperation::SupervisorWriteConfig { filename, content } => {
-                let clean = validate_supervisor_config_filename(&filename).map_err(|msg| {
-                    RpcError {
+                let clean =
+                    validate_supervisor_config_filename(&filename).map_err(|msg| RpcError {
                         code: RpcErrorCode::InvalidRequest,
                         message: msg,
-                    }
-                })?;
+                    })?;
                 let existed = guard
                     .supervisor_configs
                     .insert(clean.to_owned(), content)
@@ -864,12 +855,11 @@ impl AgentClient for FakeAgentClient {
                 })
             }
             AgentOperation::SupervisorDeleteConfig { filename } => {
-                let clean = validate_supervisor_config_filename(&filename).map_err(|msg| {
-                    RpcError {
+                let clean =
+                    validate_supervisor_config_filename(&filename).map_err(|msg| RpcError {
                         code: RpcErrorCode::InvalidRequest,
                         message: msg,
-                    }
-                })?;
+                    })?;
                 if guard.supervisor_configs.remove(clean).is_none() {
                     return Err(RpcError {
                         code: RpcErrorCode::NotFound,
