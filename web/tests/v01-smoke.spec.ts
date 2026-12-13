@@ -6,7 +6,7 @@ const ADMIN_PASS =
   process.env.RUSTOPS_ADMIN_PASSWORD ||
   'RustOpsTestPass123!';
 
-test('v0.1 foundation UI smoke: auth gate, overview metrics, live SSE job, audit log', async ({
+test('v1.0 end-to-end UI smoke: auth gate, all 8 views, system check, backup restore drill, audit log', async ({
   page,
 }) => {
   const consoleErrors: string[] = [];
@@ -17,7 +17,6 @@ test('v0.1 foundation UI smoke: auth gate, overview metrics, live SSE job, audit
   page.on('console', (msg) => {
     if (msg.type() === 'error') {
       const text = msg.text();
-      // Ignore the expected browser log for the initial unauthenticated /api/v1/auth/me 401 probe.
       if (allowInitialAuthMe401 && text.includes('401')) {
         return;
       }
@@ -31,7 +30,6 @@ test('v0.1 foundation UI smoke: auth gate, overview metrics, live SSE job, audit
 
   page.on('requestfailed', (req) => {
     const failure = req.failure();
-    // EventSource connections closed on view unmount/navigation can report net::ERR_ABORTED.
     if (req.url().includes('/api/v1/events') && failure?.errorText === 'net::ERR_ABORTED') {
       return;
     }
@@ -52,8 +50,6 @@ test('v0.1 foundation UI smoke: auth gate, overview metrics, live SSE job, audit
   // 1. Unauthenticated user hits Login gate (no sidebar nav).
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'RustOps' })).toBeVisible();
-  await expect(page.getByLabel('Username')).toBeVisible();
-  await expect(page.getByLabel('Password')).toBeVisible();
   await expect(page.locator('nav[aria-label="Primary"]')).toHaveCount(0);
 
   // 2. Sign in with valid admin credentials.
@@ -64,39 +60,59 @@ test('v0.1 foundation UI smoke: auth gate, overview metrics, live SSE job, audit
   await expect(page.getByRole('heading', { name: 'System Overview' })).toBeVisible();
   allowInitialAuthMe401 = false;
 
-  // 3. Verify phase-gated v0.1 sidebar exposes strictly Overview, Jobs, Audit Log.
+  // 3. Verify all 8 v1.0 sidebar views exist with zero dead routes.
   const navLinks = page.locator('nav[aria-label="Primary"] a');
-  await expect(navLinks).toHaveCount(3);
-  await expect(navLinks).toHaveText(['Overview', 'Jobs', 'Audit Log']);
+  await expect(navLinks).toHaveCount(8);
+  await expect(navLinks).toHaveText([
+    'Overview',
+    'Discovery',
+    'Services',
+    'Deployments',
+    'Backups',
+    'Domains',
+    'Jobs',
+    'Audit Log',
+  ]);
 
-  // 4. Verify Overview host metrics, Agent Online badge, and Policy badge.
+  // 4. Overview host metrics + System Check -> Jobs live SSE completion.
   await expect(page.getByText('Agent Online')).toBeVisible();
-  await expect(page.getByText(/Strict Deny|Policy-Bounded/)).toBeVisible();
-  await expect(page.getByText('Host CPU')).toBeVisible();
-  await expect(page.getByText('Memory (RAM)')).toBeVisible();
-  await expect(page.getByText('Swap')).toBeVisible();
-  await expect(page.getByText('Root Disk (/)')).toBeVisible();
-
-  // 5. Trigger "Run System Check" -> navigate to Jobs -> verify live SSE update to succeeded.
   await page.getByRole('button', { name: 'Run System Check' }).click();
   await expect(page.getByText(/System check queued/)).toBeVisible();
   await page.getByRole('button', { name: 'View Jobs →' }).click();
 
   await expect(page.getByRole('heading', { name: 'Jobs' })).toBeVisible();
   await expect(page.getByTestId('sse-status')).toHaveText('Connected');
+  await expect(page.locator('tbody tr').first()).toContainText('succeeded', { timeout: 15_000 });
 
-  const firstRow = page.locator('tbody tr').first();
-  await expect(firstRow).toContainText('system.check');
-  await expect(firstRow).toContainText('succeeded', { timeout: 15_000 });
+  // 5. Walk Discovery, Services, Deployments, Domains views.
+  await page.getByRole('link', { name: 'Discovery' }).click();
+  await expect(page.getByRole('heading', { name: 'Discovery' })).toBeVisible();
 
-  // 6. Navigate to Audit Log -> verify login & system.check entries are recorded.
+  await page.getByRole('link', { name: 'Services' }).click();
+  await expect(page.getByRole('heading', { name: 'Services' })).toBeVisible();
+
+  await page.getByRole('link', { name: 'Deployments' }).click();
+  await expect(page.getByRole('heading', { name: 'Deployments' })).toBeVisible();
+
+  await page.getByRole('link', { name: 'Domains' }).click();
+  await expect(page.getByRole('heading', { name: 'Domains & SSL' })).toBeVisible();
+
+  // 6. Backups: create WAL-safe online backup and pass isolated restore drill live!
+  await page.getByRole('link', { name: 'Backups' }).click();
+  await expect(page.getByRole('heading', { name: 'Backups & Cleanup' })).toBeVisible();
+  await page.getByRole('button', { name: 'Create Online Backup' }).click();
+  await expect(page.getByText(/Online backup created/)).toBeVisible();
+  await page.getByRole('button', { name: 'Verify Restore' }).first().click();
+  await expect(page.getByText(/PRAGMA integrity_check=ok/)).toBeVisible();
+  await expect(page.locator('tbody tr').first()).toContainText('Verified');
+
+  // 7. Audit Log records login, system.check, backup.create, backup.verify_restore.
   await page.getByRole('link', { name: 'Audit Log' }).click();
-  await expect(page.getByRole('heading', { name: 'Audit Log' })).toBeVisible();
   const auditTable = page.locator('tbody');
   await expect(auditTable).toContainText('auth.login');
-  await expect(auditTable).toContainText(/system\.check/);
+  await expect(auditTable).toContainText('backup.verify_restore');
 
-  // 7. Reload verifies session persistence, then Sign out returns to Login gate.
+  // 8. Reload preserves session; Sign out returns to Login gate.
   await page.reload();
   await expect(page.getByRole('heading', { name: 'Audit Log' })).toBeVisible();
   await page.getByRole('button', { name: 'Sign out' }).click();

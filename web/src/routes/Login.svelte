@@ -94,7 +94,7 @@
           class="ml-auto text-[11px] font-medium px-2 py-0.5 rounded border tabular-nums"
           style="background-color: var(--surface-elevated); color: var(--muted);"
         >
-          v0.1
+          v1.0
         </span>
       </div>
       <p class="text-sm" style="color: var(--muted);">

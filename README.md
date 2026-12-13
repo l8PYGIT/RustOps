@@ -1,136 +1,87 @@
-# RustOps (v0.1 Foundation)
+# RustOps v1.0 — Local-First Linux Server Manager & Lightweight PaaS
 
-RustOps is a lightweight, privilege-separated Linux operations control plane written in Rust with an embedded Svelte 5 + Tailwind CSS v4 web UI.
+RustOps is a low-footprint, local-first Linux server manager and Git PaaS built in Rust with an embedded Svelte 5 + Tailwind CSS v4 web UI and a matching local operator CLI.
 
-> **Current Status:** v0.1 Foundation only. Discovery adapters, service adopt/control, Git deploy, backup/restore, and Nginx/SSL management are intentionally out of scope until v0.2+.
+## Architecture & Security Model
 
----
+```text
+Web Browser (SSH tunnel / VPN / Nginx) ──▶ rustops-server (unprivileged `rustops`, HTTP-only 127.0.0.1:8440)
+Local Operator (`rustops` CLI)         ──▶ /run/rustops/cli.sock (SO_PEERCRED: root or rustops)
+rustops-server                         ──▶ SQLite WAL (/var/lib/rustops/rustops.db, writer=1 / reader=4)
+rustops-server                         ──▶ /run/rustops-agent/agent.sock (SO_PEERCRED, 1 MiB JSON RPC v1)
+rustops-agent (root, systemd-hardened) ──▶ /etc/rustops/policy.toml (root:root 0644) + Bollard / zbus / Nginx
+```
 
-## Architecture & Security Boundary
+### Hard Invariants
+- **Compile-time privilege boundary (4 crates):**
+  - `rustops-protocol`: shared domain types, RPC v1 framing, `policy.toml` & `rustops.toml` schemas.
+  - `rustops-agent`: privileged daemon (`bollard`, `zbus`, Nginx, constrained builds); **never** depends on `sqlx`, `axum`, `rust-embed`, `argon2`, `chacha20poly1305`, or `hmac`.
+  - `rustops-server`: unprivileged web/API/job daemon; **never** depends on `bollard` or `zbus`.
+  - `rustops-cli`: thin local CLI over `/run/rustops/cli.sock` (`SO_PEERCRED`).
+- **Policy-Bounded Adopt:** Root-owned `/etc/rustops/policy.toml` merged with a compiled immutable deny-list (`ssh*`, `systemd-*`, `dbus*`, `ufw`, `nftables`, `iptables*`, `docker*`, `containerd`, `rustops*`, `networking*`). Unadopted (`discovered`) services cannot be started/stopped/restarted.
+- **Zero default credentials:** First admin must be created explicitly via `rustops init-admin --username <name>` (Argon2id, min 12 chars).
+- **Encrypted secrets & log redaction:** Project env secrets are encrypted at rest with `XChaCha20-Poly1305` (unique 24-byte nonces), decrypted only in memory for staging, and Bearer/env/PEM tokens are redacted from log streams.
+- **Safe defaults for constrained VPS hosts:** On-host builds default to `enabled_on_host = false` (and use `systemd-run` transient cgroup v2 slices when enabled), healthchecks enforce SSRF protection (loopback/private only), Nginx changes validate with `nginx -t` + atomic rollback, and cleanup refuses stale plans and active volumes/databases.
 
-RustOps enforces a strict four-crate workspace and compile-time privilege boundary:
+## Measured v1.0 Benchmarks (`--release`, Linux x86_64)
 
-| Crate | Role | Privilege | Boundary Invariant |
-| :--- | :--- | :--- | :--- |
-| `rustops-protocol` | Protocol v1 framing (4-byte BE, 1 MiB cap), domain enums, RPC envelopes, `PolicyConfig` | Shared library | Zero web/DB/runtime deps (`serde`, `toml`, `thiserror`, `tokio` `io-util` only) |
-| `rustops-agent` | Host telemetry & policy-bounded agent daemon | `root:rustops` | **Never** depends on `sqlx`, `axum`, `rust-embed`, or `argon2`; enforces `SO_PEERCRED` on `/run/rustops-agent/agent.sock` (`0660`) and immutable protected service deny-list |
-| `rustops-server` | Axum 0.8 HTTP API, SQLite WAL persistence, Argon2id/CSRF auth, durable job runner, embedded SPA | `rustops:rustops` (unprivileged) | **Never** depends on `bollard` or `zbus`; never opens Docker or D-Bus sockets; talks to host strictly via `AgentClient` |
-| `rustops-cli` | `rustops` operator CLI (`status`, `doctor`, `jobs list`, `init-admin`) | Local operator (`SO_PEERCRED`) | Speaks HTTP/1.1 over `/run/rustops/cli.sock` (`rustops:rustops 0660`) |
+| Metric | Measured Value | Target |
+| :--- | :--- | :--- |
+| `rustops-agent` idle `VmRSS` | **6.17 MiB** (6,320 KiB) | — |
+| `rustops-server` idle `VmRSS` | **10.34 MiB** (10,588 KiB) | — |
+| **Combined idle `VmRSS`** | **16.51 MiB** | 30–80 MiB |
+| Release binaries (`cli` / `agent` / `server`) | `2.8M` / `10M` / `13M` | Single self-contained binaries |
+| Embedded SPA bundle (`web/dist`) | `36.58 kB` gzip JS + `5.00 kB` gzip CSS | Zero Node runtime at deploy |
 
-Key security defaults:
-- **Zero default credentials:** No built-in password exists; an administrator must be created via `init-admin` (minimum 12 characters, Argon2id `m=19456 KiB, t=2, p=1`).
-- **Loopback-only by default:** `rustops-server` binds `127.0.0.1:8440` and refuses non-loopback binds unless `allow_non_loopback_bind = true` and cookie security flags are explicitly configured.
-- **CSRF & proxy-spoof protection:** Mutating web requests require `X-RustOps-CSRF` (constant-time checked) and same-origin verification; `X-Forwarded-For` / `X-Forwarded-Proto` are ignored unless the peer IP is in `trusted_proxies`.
-- **Immutable policy deny-list:** Even if `/etc/rustops/policy.toml` is misconfigured, `rustops-agent` blocks `ssh`/`sshd`, `systemd-*`, `dbus*`, `ufw`, `nftables`, `iptables*`, `docker`, `containerd`, `rustops`, `rustops-agent`, and networking units, and rejects symlinks escaping `allow_compose_roots`.
-
----
-
-## Prerequisites
-
-- **OS:** Linux (tested on Ubuntu 24.04 / Debian 12+ profile)
-- **Build toolchain:**
-  - Rust (`rustc 1.100+`, `cargo`, `rustfmt`, `clippy`)
-  - Node.js (`v22+` / `v26+`) & `pnpm` (`10+`) for building the embedded `web/dist` bundle
-  - SQLite 3 (bundled via `sqlx` / `libsqlite3`)
-
----
-
-## Build, Test & Verification
+## Build, Run & Test
 
 ```bash
-# 1. Build the embedded Svelte 5 + Tailwind v4 frontend bundle
+# 1. Build embedded Svelte 5 + Tailwind v4 UI
 pnpm --dir web install
-pnpm --dir web check
-pnpm --dir web build
+pnpm --dir web check && pnpm --dir web build
 
-# 2. Build all Rust workspace binaries
-cargo build --workspace
+# 2. Build Rust workspace (release)
+cargo build --release --workspace
 
-# 3. Run formatting, strict lints, and full workspace tests
+# 3. Full verification suite
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-
-# 4. Verify compile-time privilege boundary invariants (both must output nothing)
-cargo tree -p rustops-agent | grep -E '(^| )(sqlx|axum|rust-embed|argon2) ' || true
-cargo tree -p rustops-server | grep -E '(^| )(bollard|zbus) ' || true
+bash -n packaging/install.sh
 ```
 
----
-
-## Installation & Quickstart (Systemd)
-
-Build release binaries (after building `web/dist`):
+## Operator CLI Quick Reference
 
 ```bash
-pnpm --dir web build
-cargo build --release --workspace
+rustops init-admin --username admin
+rustops status [--json]
+rustops doctor [--async]
+rustops scan [--json]
+rustops projects list
+rustops service list
+rustops service adopt systemd:wiremanager.service
+rustops service restart systemd:wiremanager.service
+rustops logs systemd:wiremanager.service --limit 100
+rustops deploy ostavpn
+rustops rollback <deployment_id>
+rustops backup create --label nightly
+rustops backup verify <backup_id>
+rustops cleanup --dry-run
+rustops jobs list
 ```
 
-Run the idempotent installer as `root` (creates the `rustops` user/group, `/etc/rustops`, `/var/lib/rustops`, `/srv/rustops/{apps,releases,stacks,backups,archive}`, example configs if missing, `/etc/rustops/secrets.key`, and installs binaries + systemd units without modifying Nginx, firewall, or Docker):
+## Production VPS Installation & Migration Notes
 
-```bash
-sudo ./packaging/install.sh
-```
+1. **Back up the target server off-host first** and verify a restore drill before any service changes.
+2. Run the idempotent installer on Ubuntu 24.04 / Debian 12+: `sudo ./packaging/install.sh` (creates `rustops` user, `/etc/rustops`, `/var/lib/rustops`, `/srv/rustops/{apps,releases,stacks,backups,archive}` owned `root:rustops 0750`; does **not** alter existing Nginx, Docker, or firewall configs).
+3. Review `/etc/rustops/policy.toml` (explicitly configure `allow_systemd_patterns` / `allow_compose_roots` for services you want to adopt).
+4. Create your admin user (`sudo -u rustops rustops-server init-admin --username admin`) and access the UI over an SSH tunnel:
+   ```bash
+   ssh -L 8440:127.0.0.1:8440 user@your-server
+   ```
+5. Run read-only `rustops scan` first, compare inventory against the live host, and only adopt/migrate services or retire legacy tools (e.g., Webmin/Usermin) after verifying backups and endpoints.
 
-Create the initial admin account **as the `rustops` user** so the SQLite WAL database files remain owned by `rustops:rustops`:
-
-```bash
-sudo -u rustops /usr/local/bin/rustops init-admin --username admin
-```
-
-Enable and start the services:
-
-```bash
-sudo systemctl enable --now rustops-agent.service rustops.service
-```
-
-### Accessing the Web UI Safely
-
-`rustops-server` listens on `127.0.0.1:8440` by default. Open an SSH local tunnel from your workstation:
-
-```bash
-ssh -L 8440:127.0.0.1:8440 <user>@<server-host>
-```
-
-Then open `http://127.0.0.1:8440` in your browser and sign in with the admin account created via `init-admin`.
-
----
-
-## Operator CLI (`rustops`)
-
-Run as `root` or `sudo -u rustops` so `SO_PEERCRED` authorizes access to `/run/rustops/cli.sock`:
-
-```bash
-# Show server, agent, policy, and host summary
-sudo -u rustops rustops status
-sudo -u rustops rustops status --json
-
-# Check socket, server health, agent connectivity, and policy mode
-sudo -u rustops rustops doctor
-
-# Trigger a live `system.check` job and wait for completion
-sudo -u rustops rustops doctor --async
-
-# List recent jobs
-sudo -u rustops rustops jobs list --limit 20
-
-# Create an admin user (delegates to rustops-server init-admin)
-sudo -u rustops rustops init-admin --username admin
-```
-
----
-
-## v0.1 Foundation Scope & Limitations
-
-Included in v0.1:
-- Protocol v1 framing, `PolicyEngine` with immutable protected service deny-list & symlink-safe path validation, Linux host telemetry (`rustops-agent`)
-- SQLite WAL split-pool, Argon2id auth + CSRF + rate limiting, durable job state machine with startup crash reconciliation, SSE event stream (`rustops-server`)
-- Phase-gated embedded UI strictly exposing **Overview**, **Jobs**, and **Audit Log**
-- `rustops` CLI (`status`, `doctor`, `jobs list`, `init-admin`), hardened systemd units, example configs, and idempotent `packaging/install.sh`
-
-Not included in v0.1 (planned for v0.2–v0.6):
-- Read-only discovery adapters (Docker, Compose, Systemd, Supervisor, Ports, Nginx)
-- Service adopt / start / stop / restart & log tailing
-- Git staging import, secret scanning, and `systemd-run` builds
-- Backup/restore drills, cleanup planner, Nginx vhost / Certbot automation, and webhooks
+## Reference Docs
+- [Architecture Contract & Supplementary Spec (v2.0)](docs/superpowers/specs/2026-12-13-rustops-architecture-design.md)
+- [Original Master Plan (v1.0)](docs/master-plan-v1.md)
+- [ADRs](docs/adr/) · [Changelog](CHANGELOG.md)
