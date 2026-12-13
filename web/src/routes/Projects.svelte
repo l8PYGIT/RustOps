@@ -5,10 +5,12 @@
     bulkSetProjectSecrets,
     createDomain,
     createProject,
+    deleteDomain,
     deleteProject,
     deleteProjectSecret,
     formatTimestamp,
     generateWebhookSecret,
+    getNginxSettings,
     getProject,
     getProjectDotenv,
     isAbortError,
@@ -20,6 +22,8 @@
     triggerDeploy,
     updateProject,
     type CredentialView,
+    type NginxSettingsView,
+    type NginxSslMode,
     type ProjectDetailResponse,
     type ProjectView,
     type RemoteRepoView,
@@ -39,6 +43,7 @@
   let viewState = $state<ViewState>('loading');
   let projects = $state<ProjectView[]>([]);
   let credentials = $state<CredentialView[]>([]);
+  let nginxSettings = $state<NginxSettingsView | null>(null);
   let errorMessage = $state<string | null>(null);
   let feedback = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -121,8 +126,11 @@
   // Domain attach form state
   let domainName = $state('');
   let domainUpstream = $state('http://127.0.0.1:3000');
-  let domainSsl = $state(false);
+  let domainSslMode = $state<NginxSslMode>('http');
+  let domainCertPath = $state('');
+  let domainKeyPath = $state('');
   let applyingDomain = $state(false);
+  let deletingDomainId = $state<string | null>(null);
 
   let listController: AbortController | null = null;
   let detailController: AbortController | null = null;
@@ -205,13 +213,20 @@
     }
 
     try {
-      const [projRes, credRes] = await Promise.all([
+      const [projRes, credRes, nginxRes] = await Promise.all([
         listProjects(controller.signal),
         listCredentials(controller.signal).catch(() => ({ credentials: [], total: 0 })),
+        getNginxSettings(controller.signal).catch(() => null),
       ]);
       if (seq !== listSeq) return;
       projects = projRes.projects;
       credentials = credRes.credentials;
+      if (nginxRes) {
+        nginxSettings = nginxRes.settings;
+        domainSslMode = nginxRes.settings.default_ssl_mode;
+        domainCertPath = nginxRes.settings.default_ssl_cert_path ?? '';
+        domainKeyPath = nginxRes.settings.default_ssl_key_path ?? '';
+      }
       viewState = projRes.projects.length === 0 ? 'empty' : 'synced';
     } catch (err) {
       if (isAbortError(err) || seq !== listSeq) return;
@@ -523,11 +538,19 @@
         project_id: detail.project.id,
         domain: domainName.trim(),
         upstream: domainUpstream.trim(),
-        ssl_enabled: domainSsl,
+        ssl_enabled: domainSslMode !== 'http',
+        ssl_mode: domainSslMode,
+        ssl_cert_path: domainSslMode === 'custom' ? domainCertPath.trim() : null,
+        ssl_key_path: domainSslMode === 'custom' ? domainKeyPath.trim() : null,
+        force_https: nginxSettings?.default_force_https ?? true,
+        websocket: nginxSettings?.default_websocket ?? true,
+        proxy_buffering: nginxSettings?.default_proxy_buffering ?? false,
+        client_max_body_size: nginxSettings?.default_client_max_body_size ?? '20m',
+        proxy_read_timeout_secs: nginxSettings?.default_proxy_read_timeout_secs ?? 120,
       });
       feedback = {
         kind: 'ok',
-        text: `Domain ${res.domain.domain} linked to ${res.domain.upstream}.`,
+        text: `Domain ${res.domain.domain} linked to ${res.domain.upstream} (${res.domain.ssl_mode.toUpperCase()}).`,
       };
       domainName = '';
       await openProject(detail.project.slug, true);
@@ -538,6 +561,24 @@
       };
     } finally {
       applyingDomain = false;
+    }
+  }
+
+  async function handleRemoveProjectDomain(domainId: string) {
+    if (!detail || deletingDomainId) return;
+    deletingDomainId = domainId;
+    feedback = null;
+    try {
+      const res = await deleteDomain(domainId);
+      feedback = { kind: 'ok', text: `Removed domain ${res.domain}.` };
+      await openProject(detail.project.slug, true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to remove domain.',
+      };
+    } finally {
+      deletingDomainId = null;
     }
   }
 
@@ -1217,41 +1258,97 @@
         </div>
       {:else}
         <div class="space-y-4">
-          <form class="panel-card p-5 grid grid-cols-1 md:grid-cols-4 gap-3 items-end" onsubmit={handleAttachDomain}>
-            <div>
-              <label for="proj-domain" class="block text-xs font-medium mb-1" style="color: var(--muted);">Domain</label>
-              <input
-                id="proj-domain"
-                type="text"
-                required
-                placeholder="app.example.com"
-                bind:value={domainName}
-                class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
-                style="background-color: var(--bg); color: var(--text);"
-              />
+          {#if nginxSettings?.auto_subdomain_enabled && nginxSettings.base_domain}
+            <div class="panel-card px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Auto-subdomain active: deployments with a port automatically provision
+                <code class="mono-tabular font-medium">
+                  {detail.project.slug.replace(/_/g, '-')}.{nginxSettings.base_domain}
+                </code>
+                ({nginxSettings.default_ssl_mode.toUpperCase()}).
+              </span>
+              <button
+                type="button"
+                class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
+                onclick={() => {
+                  if (!detail || !nginxSettings?.base_domain) return;
+                  domainName = `${detail.project.slug.replace(/_/g, '-')}.${nginxSettings.base_domain}`;
+                }}
+              >
+                Fill Subdomain
+              </button>
             </div>
-            <div>
-              <label for="proj-upstream" class="block text-xs font-medium mb-1" style="color: var(--muted);">Loopback Upstream</label>
-              <input
-                id="proj-upstream"
-                type="text"
-                required
-                bind:value={domainUpstream}
-                class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
-                style="background-color: var(--bg); color: var(--text);"
-              />
+          {/if}
+
+          <form class="panel-card p-5 space-y-3" onsubmit={handleAttachDomain}>
+            <div class="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+              <div>
+                <label for="proj-domain" class="block text-xs font-medium mb-1" style="color: var(--muted);">Domain</label>
+                <input
+                  id="proj-domain"
+                  type="text"
+                  required
+                  placeholder={nginxSettings?.base_domain ? `${detail.project.slug}.${nginxSettings.base_domain}` : 'app.example.com'}
+                  bind:value={domainName}
+                  class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
+                  style="background-color: var(--bg); color: var(--text);"
+                />
+              </div>
+              <div>
+                <label for="proj-upstream" class="block text-xs font-medium mb-1" style="color: var(--muted);">Loopback Upstream</label>
+                <input
+                  id="proj-upstream"
+                  type="text"
+                  required
+                  bind:value={domainUpstream}
+                  class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                  style="background-color: var(--bg); color: var(--text);"
+                />
+              </div>
+              <div>
+                <label for="proj-ssl-mode" class="block text-xs font-medium mb-1" style="color: var(--muted);">SSL Mode</label>
+                <select
+                  id="proj-ssl-mode"
+                  bind:value={domainSslMode}
+                  class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
+                  style="background-color: var(--bg); color: var(--text);"
+                >
+                  <option value="http">HTTP Only</option>
+                  <option value="custom">Custom / Wildcard Cert</option>
+                  <option value="certbot">Certbot SSL</option>
+                </select>
+              </div>
+              <button
+                type="submit"
+                class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium disabled:opacity-60"
+                disabled={applyingDomain}
+              >
+                {applyingDomain ? 'Applying…' : 'Attach Domain'}
+              </button>
             </div>
-            <label class="inline-flex items-center gap-2 text-xs py-2 cursor-pointer">
-              <input type="checkbox" bind:checked={domainSsl} />
-              <span>Enable Certbot SSL</span>
-            </label>
-            <button
-              type="submit"
-              class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium disabled:opacity-60"
-              disabled={applyingDomain}
-            >
-              {applyingDomain ? 'Applying…' : 'Attach Domain'}
-            </button>
+
+            {#if domainSslMode === 'custom'}
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  required
+                  placeholder="/etc/ssl/certs/l8py.crt"
+                  bind:value={domainCertPath}
+                  aria-label="SSL Certificate Path"
+                  class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                  style="background-color: var(--bg); color: var(--text);"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="/etc/ssl/private/l8py.key"
+                  bind:value={domainKeyPath}
+                  aria-label="SSL Private Key Path"
+                  class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                  style="background-color: var(--bg); color: var(--text);"
+                />
+              </div>
+            {/if}
           </form>
 
           {#if detail.domains.length === 0}
@@ -1267,15 +1364,41 @@
                     <th class="py-2.5 px-4 font-medium">Upstream</th>
                     <th class="py-2.5 px-4 font-medium">SSL</th>
                     <th class="py-2.5 px-4 font-medium">Nginx Config</th>
+                    <th class="py-2.5 px-4 font-medium text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y">
                   {#each detail.domains as d (d.id)}
                     <tr class="table-row">
-                      <td class="py-2.5 px-4 text-xs font-medium">{d.domain}</td>
+                      <td class="py-2.5 px-4 text-xs font-medium">
+                        <a
+                          href={`${d.ssl_enabled ? 'https' : 'http'}://${d.domain}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="hover:underline"
+                        >
+                          {d.domain}
+                        </a>
+                        {#if d.auto_managed}
+                          <span class="ml-1.5 rounded-full border px-1.5 py-0.5 text-[10px]" style="color: var(--muted);">
+                            Auto
+                          </span>
+                        {/if}
+                      </td>
                       <td class="py-2.5 px-4 mono-tabular text-xs">{d.upstream}</td>
-                      <td class="py-2.5 px-4 text-xs">{d.ssl_enabled ? 'TLS' : 'HTTP'}</td>
+                      <td class="py-2.5 px-4 text-xs uppercase">{d.ssl_mode}</td>
                       <td class="py-2.5 px-4 mono-tabular text-xs wrap-anywhere" style="color: var(--muted);">{d.config_path}</td>
+                      <td class="py-2.5 px-4 text-right">
+                        <button
+                          type="button"
+                          class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                          style="color: var(--err);"
+                          disabled={deletingDomainId === d.id}
+                          onclick={() => handleRemoveProjectDomain(d.id)}
+                        >
+                          {deletingDomainId === d.id ? 'Removing…' : 'Remove'}
+                        </button>
+                      </td>
                     </tr>
                   {/each}
                 </tbody>

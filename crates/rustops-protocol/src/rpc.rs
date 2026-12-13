@@ -141,11 +141,125 @@ pub enum AgentOperation {
         domain: String,
         upstream: String,
         ssl_enabled: bool,
+        #[serde(default)]
+        spec: Option<NginxSiteSpec>,
+    },
+    DeleteNginxSite {
+        domain: String,
+        #[serde(default)]
+        config_path: Option<String>,
+    },
+    IssueCertbotCert {
+        domain: String,
+        #[serde(default)]
+        email: Option<String>,
+    },
+    ScanLegacyNginx,
+    MigrateLegacyNginxFile {
+        source_path: String,
+        sites: Vec<NginxSiteSpec>,
+        #[serde(default = "default_true")]
+        disable_source: bool,
     },
     CheckSslRenewal,
     SelfUpdate {
         target_tag: String,
     },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_proxy_read_timeout() -> u32 {
+    120
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NginxSslMode {
+    #[default]
+    Http,
+    Certbot,
+    Custom,
+}
+
+impl NginxSslMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Certbot => "certbot",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "http" | "none" | "" => Some(Self::Http),
+            "certbot" | "letsencrypt" => Some(Self::Certbot),
+            "custom" | "wildcard" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NginxSiteSpec {
+    pub domain: String,
+    pub upstream: String,
+    #[serde(default)]
+    pub ssl_mode: NginxSslMode,
+    #[serde(default)]
+    pub ssl_cert_path: Option<String>,
+    #[serde(default)]
+    pub ssl_key_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub force_https: bool,
+    #[serde(default = "default_true")]
+    pub websocket: bool,
+    #[serde(default)]
+    pub proxy_buffering: bool,
+    #[serde(default)]
+    pub client_max_body_size: Option<String>,
+    #[serde(default = "default_proxy_read_timeout")]
+    pub proxy_read_timeout_secs: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertbotCertInfo {
+    pub name: String,
+    pub domains: Vec<String>,
+    pub expiry: Option<String>,
+    pub expired: bool,
+    pub cert_path: Option<String>,
+    pub key_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyNginxSite {
+    pub domain: String,
+    pub upstream: Option<String>,
+    pub listen_ports: Vec<u16>,
+    pub ssl_mode: NginxSslMode,
+    pub ssl_cert_path: Option<String>,
+    pub ssl_key_path: Option<String>,
+    pub client_max_body_size: Option<String>,
+    pub proxy_buffering: bool,
+    pub websocket: bool,
+    pub proxy_read_timeout_secs: u32,
+    pub cert_expired: Option<bool>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyNginxFile {
+    pub path: String,
+    pub canonical_path: String,
+    pub is_symlink: bool,
+    pub is_rustops_managed: bool,
+    pub has_stream_or_unsupported: bool,
+    pub sites: Vec<LegacyNginxSite>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -241,6 +355,30 @@ pub enum AgentResponse {
     },
     NginxApplied {
         config_path: String,
+        reloaded: bool,
+    },
+    NginxDeleted {
+        domain: String,
+        removed_path: String,
+        reloaded: bool,
+    },
+    CertbotIssued {
+        domain: String,
+        cert_path: String,
+        key_path: String,
+        detail: String,
+    },
+    LegacyNginxScan {
+        nginx_available: bool,
+        conf_d_dir: String,
+        files: Vec<LegacyNginxFile>,
+        certbot_certs: Vec<CertbotCertInfo>,
+    },
+    LegacyNginxMigrated {
+        source_path: String,
+        backup_path: String,
+        source_disabled: bool,
+        applied_configs: Vec<(String, String)>,
         reloaded: bool,
     },
     SslRenewalStatus {

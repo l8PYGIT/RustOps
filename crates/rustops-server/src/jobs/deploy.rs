@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustops_protocol::{
-    AgentOperation, AgentResponse, HealthcheckKind, PROTOCOL_VERSION, ProjectManifest, RpcError,
-    RpcErrorCode, RpcRequestEnvelope,
+    AgentOperation, AgentResponse, HealthcheckKind, NginxSiteSpec, NginxSslMode, PROTOCOL_VERSION,
+    ProjectManifest, RpcError, RpcErrorCode, RpcRequestEnvelope,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 use crate::agent_client::AgentClient;
 use crate::crypto::SecretsCipher;
 use crate::db::{
-    AuditRepo, CredentialRepo, DbPools, DeploymentProgress, DeploymentRepo, JobRecord,
-    NewAuditEntry, ProjectRepo, SecretRepo, new_id,
+    AuditRepo, CredentialRepo, DbPools, DeploymentProgress, DeploymentRepo, DomainRepo, JobRecord,
+    NewAuditEntry, NginxSettingsRepo, ProjectRepo, SecretRepo, UpsertDomain, new_id,
 };
 use crate::deploy::{clone_repository, scan_directory_for_secrets};
 use crate::events::{EVENT_AUDIT_CREATED, EVENT_DEPLOYMENT_UPDATED, EventBus};
@@ -606,6 +606,148 @@ pub async fn execute_deploy(
                 Some(&final_log),
             )
             .await;
+        }
+    }
+
+    // 5. Optional automatic Nginx subdomain provisioning when globally configured and project has a port.
+    if let Some(port) = effective_port
+        && let Ok(settings) = NginxSettingsRepo::get(&db.reader).await
+        && settings.auto_subdomain_enabled
+        && let Some(base_domain) = settings.base_domain.as_deref().filter(|s| !s.is_empty())
+    {
+        let label = project.slug.replace('_', "-");
+        let auto_domain = format!("{label}.{base_domain}");
+        let existing = DomainRepo::get_by_domain(&db.reader, &auto_domain)
+            .await
+            .ok()
+            .flatten();
+        let owned_by_other = existing
+            .as_ref()
+            .and_then(|d| d.project_id.as_deref())
+            .is_some_and(|pid| pid != project.id);
+
+        if owned_by_other {
+            combined_logs.push(format!(
+                "[nginx] skipped auto-subdomain {auto_domain}: already owned by another project"
+            ));
+        } else if crate::api::paas::is_safe_domain(&auto_domain) {
+            let upstream = format!("http://127.0.0.1:{port}");
+            let mut ssl_mode =
+                NginxSslMode::parse(&settings.default_ssl_mode).unwrap_or(NginxSslMode::Http);
+            let mut ssl_cert_path = settings.default_ssl_cert_path.clone();
+            let mut ssl_key_path = settings.default_ssl_key_path.clone();
+
+            if ssl_mode == NginxSslMode::Certbot && existing.is_none() {
+                match agent
+                    .call(RpcRequestEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: job.id.clone(),
+                        actor: job.created_by.clone(),
+                        timeout_secs: Some(120),
+                        operation: AgentOperation::IssueCertbotCert {
+                            domain: auto_domain.clone(),
+                            email: settings.certbot_email.clone(),
+                        },
+                    })
+                    .await
+                {
+                    Ok(AgentResponse::CertbotIssued {
+                        cert_path,
+                        key_path,
+                        ..
+                    }) => {
+                        ssl_cert_path = Some(cert_path);
+                        ssl_key_path = Some(key_path);
+                        combined_logs.push(format!(
+                            "[nginx] issued Let's Encrypt cert for {auto_domain}"
+                        ));
+                    }
+                    Ok(_) | Err(_) => {
+                        ssl_mode = NginxSslMode::Http;
+                        ssl_cert_path = None;
+                        ssl_key_path = None;
+                        combined_logs.push(format!(
+                            "[nginx] warning: Certbot issuance failed for {auto_domain}; provisioning HTTP site (retry SSL from Domains)"
+                        ));
+                    }
+                }
+            } else if ssl_mode == NginxSslMode::Certbot {
+                ssl_cert_path = Some(format!("/etc/letsencrypt/live/{auto_domain}/fullchain.pem"));
+                ssl_key_path = Some(format!("/etc/letsencrypt/live/{auto_domain}/privkey.pem"));
+            }
+
+            let spec = NginxSiteSpec {
+                domain: auto_domain.clone(),
+                upstream: upstream.clone(),
+                ssl_mode,
+                ssl_cert_path: ssl_cert_path.clone(),
+                ssl_key_path: ssl_key_path.clone(),
+                force_https: settings.default_force_https,
+                websocket: settings.default_websocket,
+                proxy_buffering: settings.default_proxy_buffering,
+                client_max_body_size: settings.default_client_max_body_size.clone(),
+                proxy_read_timeout_secs: settings.default_proxy_read_timeout_secs,
+            };
+
+            match agent
+                .call(RpcRequestEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: job.id.clone(),
+                    actor: job.created_by.clone(),
+                    timeout_secs: Some(25),
+                    operation: AgentOperation::ApplyNginxSite {
+                        domain: auto_domain.clone(),
+                        upstream: upstream.clone(),
+                        ssl_enabled: ssl_mode != NginxSslMode::Http,
+                        spec: Some(spec),
+                    },
+                })
+                .await
+            {
+                Ok(AgentResponse::NginxApplied {
+                    config_path,
+                    reloaded,
+                }) => {
+                    let _ = DomainRepo::upsert(
+                        &db.writer,
+                        UpsertDomain {
+                            project_id: Some(project.id.clone()),
+                            domain: auto_domain.clone(),
+                            upstream: upstream.clone(),
+                            ssl_enabled: ssl_mode != NginxSslMode::Http,
+                            ssl_mode: ssl_mode.as_str().to_owned(),
+                            ssl_cert_path,
+                            ssl_key_path,
+                            force_https: settings.default_force_https,
+                            websocket: settings.default_websocket,
+                            proxy_buffering: settings.default_proxy_buffering,
+                            client_max_body_size: settings.default_client_max_body_size.clone(),
+                            proxy_read_timeout_secs: settings.default_proxy_read_timeout_secs,
+                            auto_managed: true,
+                            config_path,
+                        },
+                    )
+                    .await;
+                    let scheme = if ssl_mode != NginxSslMode::Http {
+                        "https"
+                    } else {
+                        "http"
+                    };
+                    combined_logs.push(format!(
+                        "[nginx] auto-provisioned {scheme}://{auto_domain} -> {upstream} (reloaded={reloaded})"
+                    ));
+                }
+                Ok(other) => {
+                    combined_logs.push(format!(
+                        "[nginx] warning: unexpected response provisioning {auto_domain}: {other:?}"
+                    ));
+                }
+                Err(err) => {
+                    combined_logs.push(format!(
+                        "[nginx] warning: failed auto-provisioning {auto_domain}: {err}"
+                    ));
+                }
+            }
         }
     }
 

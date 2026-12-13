@@ -21,7 +21,8 @@ pub use policy::{
     PolicyParseError, ProtectedPolicyConfig, RpcPolicyConfig,
 };
 pub use rpc::{
-    AgentOperation, AgentResponse, HostInfoSnapshot, LogEntry, OperationState, OperationStatusView,
+    AgentOperation, AgentResponse, CertbotCertInfo, HostInfoSnapshot, LegacyNginxFile,
+    LegacyNginxSite, LogEntry, NginxSiteSpec, NginxSslMode, OperationState, OperationStatusView,
     PolicySummaryView, RpcError, RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope,
     ServiceActionKind, ServiceLogsPage, ServiceMetrics,
 };

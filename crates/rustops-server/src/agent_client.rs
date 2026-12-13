@@ -471,7 +471,43 @@ impl AgentClient for FakeAgentClient {
                 })
             }
             AgentOperation::ApplyNginxSite { domain, .. } => Ok(AgentResponse::NginxApplied {
-                config_path: format!("/etc/nginx/rustops-sites/{domain}.conf"),
+                config_path: format!("/etc/nginx/conf.d/rustops-{domain}.conf"),
+                reloaded: true,
+            }),
+            AgentOperation::DeleteNginxSite { domain, .. } => Ok(AgentResponse::NginxDeleted {
+                domain: domain.clone(),
+                removed_path: format!("/etc/nginx/conf.d/rustops-{domain}.conf"),
+                reloaded: true,
+            }),
+            AgentOperation::IssueCertbotCert { domain, .. } => Ok(AgentResponse::CertbotIssued {
+                domain: domain.clone(),
+                cert_path: format!("/etc/letsencrypt/live/{domain}/fullchain.pem"),
+                key_path: format!("/etc/letsencrypt/live/{domain}/privkey.pem"),
+                detail: "fake certbot issued".to_owned(),
+            }),
+            AgentOperation::ScanLegacyNginx => Ok(AgentResponse::LegacyNginxScan {
+                nginx_available: true,
+                conf_d_dir: "/etc/nginx/conf.d".to_owned(),
+                files: vec![],
+                certbot_certs: vec![],
+            }),
+            AgentOperation::MigrateLegacyNginxFile {
+                source_path,
+                sites,
+                disable_source,
+            } => Ok(AgentResponse::LegacyNginxMigrated {
+                source_path: source_path.clone(),
+                backup_path: "/etc/nginx/rustops-backups/fake.bak".to_owned(),
+                source_disabled: disable_source,
+                applied_configs: sites
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.domain.clone(),
+                            format!("/etc/nginx/conf.d/rustops-{}.conf", s.domain),
+                        )
+                    })
+                    .collect(),
                 reloaded: true,
             }),
             AgentOperation::CheckSslRenewal => Ok(AgentResponse::SslRenewalStatus {

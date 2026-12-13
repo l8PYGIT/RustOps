@@ -31,7 +31,10 @@ pub use discovery::{
 };
 pub use hosts::{HostRecord, HostRepo};
 pub use jobs::{JobRecord, JobRepo, NewJob, ReconcileOutcome};
-pub use paas::{DomainRecord, DomainRepo, UpsertDomain, WebhookDeliveryRepo};
+pub use paas::{
+    DomainRecord, DomainRepo, NginxSettingsRecord, NginxSettingsRepo, UpsertDomain,
+    WebhookDeliveryRepo,
+};
 pub use services::{
     NewProject, ProjectRecord, ProjectRepo, ServiceRecord, ServiceRepo, UpdateProject,
 };

@@ -837,29 +837,182 @@ export async function executeCleanupPlan(
   );
 }
 
+export type NginxSslMode = 'http' | 'certbot' | 'custom';
+
 export interface DomainView {
   id: string;
   project_id: string | null;
   domain: string;
   upstream: string;
   ssl_enabled: boolean;
+  ssl_mode: NginxSslMode;
+  ssl_cert_path: string | null;
+  ssl_key_path: string | null;
+  force_https: boolean;
+  websocket: boolean;
+  proxy_buffering: boolean;
+  client_max_body_size: string | null;
+  proxy_read_timeout_secs: number;
+  auto_managed: boolean;
   config_path: string;
   owner: string;
   state: string;
   created_at: string;
+  updated_at?: string;
+}
+
+export interface CreateDomainPayload {
+  project_id?: string;
+  domain: string;
+  upstream: string;
+  ssl_enabled?: boolean;
+  ssl_mode?: NginxSslMode;
+  ssl_cert_path?: string | null;
+  ssl_key_path?: string | null;
+  force_https?: boolean;
+  websocket?: boolean;
+  proxy_buffering?: boolean;
+  client_max_body_size?: string | null;
+  proxy_read_timeout_secs?: number;
+  issue_cert?: boolean;
+}
+
+export interface NginxSettingsView {
+  base_domain: string | null;
+  auto_subdomain_enabled: boolean;
+  default_ssl_mode: NginxSslMode;
+  default_ssl_cert_path: string | null;
+  default_ssl_key_path: string | null;
+  default_force_https: boolean;
+  default_websocket: boolean;
+  default_proxy_buffering: boolean;
+  default_client_max_body_size: string | null;
+  default_proxy_read_timeout_secs: number;
+  certbot_email: string | null;
+  updated_at: string;
+}
+
+export interface CertbotCertView {
+  name: string;
+  domains: string[];
+  expiry: string | null;
+  expired: boolean;
+  cert_path: string | null;
+  key_path: string | null;
+}
+
+export interface LegacyNginxSiteView {
+  domain: string;
+  upstream: string | null;
+  listen_ports: number[];
+  ssl_mode: NginxSslMode;
+  ssl_cert_path: string | null;
+  ssl_key_path: string | null;
+  client_max_body_size: string | null;
+  proxy_buffering: boolean;
+  websocket: boolean;
+  proxy_read_timeout_secs: number;
+  cert_expired: boolean | null;
+  notes: string[];
+}
+
+export interface LegacyNginxFileView {
+  path: string;
+  canonical_path: string;
+  is_symlink: boolean;
+  is_rustops_managed: boolean;
+  has_stream_or_unsupported: boolean;
+  sites: LegacyNginxSiteView[];
+  warnings: string[];
+}
+
+export interface LegacyNginxScanResponse {
+  nginx_available: boolean;
+  conf_d_dir: string;
+  files: LegacyNginxFileView[];
+  certbot_certs: CertbotCertView[];
+}
+
+export interface MigrateSitePayload {
+  domain: string;
+  upstream: string;
+  ssl_mode: NginxSslMode;
+  ssl_cert_path?: string | null;
+  ssl_key_path?: string | null;
+  force_https: boolean;
+  websocket: boolean;
+  proxy_buffering: boolean;
+  client_max_body_size?: string | null;
+  proxy_read_timeout_secs: number;
+  project_id?: string | null;
 }
 
 export async function listDomains(signal?: AbortSignal): Promise<{ domains: DomainView[] }> {
   return apiFetch<{ domains: DomainView[] }>('/api/v1/domains', { signal });
 }
 
-export async function createDomain(payload: {
-  project_id?: string;
-  domain: string;
-  upstream: string;
-  ssl_enabled: boolean;
-}): Promise<{ domain: DomainView; reloaded: boolean }> {
+export async function createDomain(
+  payload: CreateDomainPayload,
+): Promise<{ domain: DomainView; reloaded: boolean }> {
   return apiFetch<{ domain: DomainView; reloaded: boolean }>('/api/v1/domains', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteDomain(
+  id: string,
+): Promise<{ deleted: boolean; domain: string; removed_path: string; reloaded: boolean }> {
+  return apiFetch<{ deleted: boolean; domain: string; removed_path: string; reloaded: boolean }>(
+    `/api/v1/domains/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function issueDomainSsl(
+  id: string,
+): Promise<{ domain: DomainView; reloaded: boolean; detail: string }> {
+  return apiFetch<{ domain: DomainView; reloaded: boolean; detail: string }>(
+    `/api/v1/domains/${encodeURIComponent(id)}/issue-ssl`,
+    { method: 'POST', body: JSON.stringify({}) },
+  );
+}
+
+export async function getNginxSettings(
+  signal?: AbortSignal,
+): Promise<{ settings: NginxSettingsView }> {
+  return apiFetch<{ settings: NginxSettingsView }>('/api/v1/nginx/settings', { signal });
+}
+
+export async function updateNginxSettings(
+  payload: Omit<NginxSettingsView, 'updated_at'>,
+): Promise<{ settings: NginxSettingsView }> {
+  return apiFetch<{ settings: NginxSettingsView }>('/api/v1/nginx/settings', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function scanLegacyNginx(signal?: AbortSignal): Promise<LegacyNginxScanResponse> {
+  return apiFetch<LegacyNginxScanResponse>('/api/v1/nginx/legacy', { signal });
+}
+
+export async function migrateLegacyNginx(payload: {
+  source_path: string;
+  sites: MigrateSitePayload[];
+  disable_source: boolean;
+}): Promise<{
+  migrated: DomainView[];
+  backup_path: string;
+  source_disabled: boolean;
+  reloaded: boolean;
+}> {
+  return apiFetch<{
+    migrated: DomainView[];
+    backup_path: string;
+    source_disabled: boolean;
+    reloaded: boolean;
+  }>('/api/v1/nginx/migrate', {
     method: 'POST',
     body: JSON.stringify(payload),
   });

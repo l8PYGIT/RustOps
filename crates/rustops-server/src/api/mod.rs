@@ -244,6 +244,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/domains",
             get(paas::list_domains).post(paas::create_domain),
         )
+        .route("/api/v1/domains/{id}", delete(paas::delete_domain))
+        .route(
+            "/api/v1/domains/{id}/issue-ssl",
+            post(paas::issue_domain_ssl),
+        )
+        .route(
+            "/api/v1/nginx/settings",
+            get(paas::get_nginx_settings).put(paas::update_nginx_settings),
+        )
+        .route("/api/v1/nginx/legacy", get(paas::scan_legacy_nginx))
+        .route("/api/v1/nginx/migrate", post(paas::migrate_legacy_nginx))
         .route("/api/v1/ssl/status", get(paas::ssl_status))
         .route("/api/v1/webhooks/git/{project}", post(paas::git_webhook))
         .route("/api/v1/jobs", get(jobs::list_jobs))

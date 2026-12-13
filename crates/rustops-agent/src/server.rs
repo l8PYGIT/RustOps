@@ -225,7 +225,11 @@ async fn process_request(
     let max_timeout = match &req.operation {
         AgentOperation::StageRelease { .. }
         | AgentOperation::ActivateRelease { .. }
-        | AgentOperation::SelfUpdate { .. } => policy_build_timeout.max(policy_default_timeout),
+        | AgentOperation::SelfUpdate { .. }
+        | AgentOperation::IssueCertbotCert { .. }
+        | AgentOperation::MigrateLegacyNginxFile { .. } => {
+            policy_build_timeout.max(policy_default_timeout)
+        }
         _ => policy_default_timeout,
     };
     let timeout_secs = req
@@ -453,15 +457,80 @@ async fn dispatch_operation(
             domain,
             upstream,
             ssl_enabled,
+            spec,
         } => {
             let engine = {
                 let guard = policy.read().expect("policy lock poisoned");
                 guard.clone()
             };
             let (config_path, reloaded) =
-                nginx::apply_nginx_site(&engine, &domain, &upstream, ssl_enabled).await?;
+                nginx::apply_nginx_site(&engine, &domain, &upstream, ssl_enabled, spec).await?;
             Ok(AgentResponse::NginxApplied {
                 config_path,
+                reloaded,
+            })
+        }
+        AgentOperation::DeleteNginxSite {
+            domain,
+            config_path,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (removed_path, reloaded) =
+                nginx::delete_nginx_site(&engine, &domain, config_path.as_deref()).await?;
+            Ok(AgentResponse::NginxDeleted {
+                domain,
+                removed_path,
+                reloaded,
+            })
+        }
+        AgentOperation::IssueCertbotCert { domain, email } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (cert_path, key_path, detail) =
+                nginx::issue_certbot_cert(&engine, &domain, email.as_deref()).await?;
+            Ok(AgentResponse::CertbotIssued {
+                domain,
+                cert_path,
+                key_path,
+                detail,
+            })
+        }
+        AgentOperation::ScanLegacyNginx => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (nginx_available, conf_d_dir, files, certbot_certs) =
+                nginx::scan_legacy_nginx(&engine).await;
+            Ok(AgentResponse::LegacyNginxScan {
+                nginx_available,
+                conf_d_dir,
+                files,
+                certbot_certs,
+            })
+        }
+        AgentOperation::MigrateLegacyNginxFile {
+            source_path,
+            sites,
+            disable_source,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (backup_path, source_disabled, applied_configs, reloaded) =
+                nginx::migrate_legacy_nginx_file(&engine, &source_path, &sites, disable_source)
+                    .await?;
+            Ok(AgentResponse::LegacyNginxMigrated {
+                source_path,
+                backup_path,
+                source_disabled,
+                applied_configs,
                 reloaded,
             })
         }

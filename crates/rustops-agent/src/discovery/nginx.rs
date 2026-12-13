@@ -34,14 +34,28 @@ pub fn discover_nginx_sites(policy: &PolicyEngine) -> (Vec<NginxSite>, Vec<Strin
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            // Never follow symlinks escaping roots; skip symlinks altogether in strict mode.
-            if meta.file_type().is_symlink() || !meta.is_file() {
+            let read_target = if meta.file_type().is_symlink() {
+                // Allow standard Debian/Ubuntu sites-enabled symlinks ONLY when their
+                // canonical target stays inside `/etc/nginx`.
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !canon.starts_with("/etc/nginx") || !canon.is_file() {
+                    continue;
+                }
+                canon
+            } else if meta.is_file() {
+                path.clone()
+            } else {
+                continue;
+            };
+            if fs::metadata(&read_target)
+                .map(|m| m.len() > 512 * 1024)
+                .unwrap_or(true)
+            {
                 continue;
             }
-            if meta.len() > 512 * 1024 {
-                continue;
-            }
-            if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(content) = fs::read_to_string(&read_target) {
                 sites.extend(parse_nginx_config(&content, &path.display().to_string()));
             }
         }

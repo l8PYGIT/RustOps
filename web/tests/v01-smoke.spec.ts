@@ -173,7 +173,24 @@ test('v1.2 end-to-end UI smoke: auth gate, all 10 views, reusable GitHub credent
   await expect(page.getByRole('heading', { name: 'Deployments', exact: true })).toBeVisible();
 
   await page.getByRole('link', { name: 'Domains' }).click();
-  await expect(page.getByRole('heading', { name: 'Domains & SSL' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Nginx Manager & Domains' })).toBeVisible();
+
+  // Save Auto-Subdomain Defaults (wildcard TLS) and verify persistence
+  await page.getByRole('tab', { name: 'Auto-Subdomain Defaults' }).click();
+  await page.getByLabel('Automatically assign a subdomain on every project deployment').check();
+  await page.getByLabel('Base Domain').fill('l8py.com');
+  await page.getByLabel('Default SSL Mode').selectOption('custom');
+  await page.getByLabel('Wildcard / Custom Certificate Path').fill('/etc/ssl/certs/l8py.crt');
+  await page.getByLabel('Wildcard / Custom Private Key Path').fill('/etc/ssl/private/l8py.key');
+  await page.getByRole('button', { name: 'Save Auto-Subdomain Settings' }).click();
+  await expect(page.getByText(/Auto-subdomain enabled for \*\.l8py\.com/)).toBeVisible();
+
+  // Open Migrate Legacy Nginx tab and verify scanner UI
+  await page.getByRole('tab', { name: /Migrate Legacy Nginx/ }).click();
+  await expect(page.getByRole('heading', { name: 'Legacy Nginx Config Migration' })).toBeVisible();
+  if (process.env.RUSTOPS_EXPECT_LEGACY_SITE) {
+    await expect(page.getByText(process.env.RUSTOPS_EXPECT_LEGACY_SITE)).toBeVisible();
+  }
 
   // 6. Backups: create WAL-safe online backup and pass isolated restore drill live!
   await page.getByRole('link', { name: 'Backups' }).click();
