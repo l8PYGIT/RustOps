@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  web:
+    name: Web UI (Svelte 5 + Tailwind v4)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install dependencies
+        run: pnpm --dir web install --frozen-lockfile
+      - name: Typecheck Svelte UI
+        run: pnpm --dir web check
+      - name: Build embedded UI bundle
+        run: pnpm --dir web build
+      - name: Upload web/dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+
+  rust:
+    name: Rust Workspace (fmt, clippy, tests, boundary)
+    runs-on: ubuntu-latest
+    needs: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace test suite
+        run: cargo test --workspace
+      - name: Enforce compile-time privilege boundary
+        run: |
+          ! cargo tree -p rustops-agent | grep -E '\b(sqlx|axum|rust-embed|argon2|chacha20poly1305|hmac)\b'
+          ! cargo tree -p rustops-server | grep -E '\b(bollard|zbus)\b'
+      - name: Validate installer shell syntax
+        run: bash -n packaging/install.sh
