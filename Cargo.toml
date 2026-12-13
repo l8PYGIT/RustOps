@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rustops-protocol",
     "crates/rustops-agent",
+    "crates/rustops-server",
 ]
 
 [workspace.package]
