@@ -615,23 +615,39 @@ pub async fn execute_deploy(
         && settings.auto_subdomain_enabled
         && let Some(base_domain) = settings.base_domain.as_deref().filter(|s| !s.is_empty())
     {
-        let label = project.slug.replace('_', "-");
+        let label = loaded_manifest
+            .as_ref()
+            .and_then(|m| m.network.subdomain.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| project.slug.replace('_', "-"));
         let auto_domain = format!("{label}.{base_domain}");
         let existing = DomainRepo::get_by_domain(&db.reader, &auto_domain)
             .await
             .ok()
             .flatten();
+        // Refuse to overwrite ANY existing domain unless it is already linked to this exact project.
         let owned_by_other = existing
             .as_ref()
-            .and_then(|d| d.project_id.as_deref())
-            .is_some_and(|pid| pid != project.id);
+            .is_some_and(|d| d.project_id.as_deref() != Some(project.id.as_str()));
 
         if owned_by_other {
             combined_logs.push(format!(
-                "[nginx] skipped auto-subdomain {auto_domain}: already owned by another project"
+                "[nginx] skipped auto-subdomain {auto_domain}: domain already exists and is not linked to this project"
             ));
         } else if crate::api::paas::is_safe_domain(&auto_domain) {
             let upstream = format!("http://127.0.0.1:{port}");
+            let effective_ws = loaded_manifest
+                .as_ref()
+                .and_then(|m| m.network.websocket)
+                .unwrap_or(settings.default_websocket);
+            let effective_max_body = loaded_manifest
+                .as_ref()
+                .and_then(|m| m.network.max_body_size.as_deref())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .or_else(|| settings.default_client_max_body_size.clone());
             let mut ssl_mode =
                 NginxSslMode::parse(&settings.default_ssl_mode).unwrap_or(NginxSslMode::Http);
             let mut ssl_cert_path = settings.default_ssl_cert_path.clone();
@@ -683,9 +699,9 @@ pub async fn execute_deploy(
                 ssl_cert_path: ssl_cert_path.clone(),
                 ssl_key_path: ssl_key_path.clone(),
                 force_https: settings.default_force_https,
-                websocket: settings.default_websocket,
+                websocket: effective_ws,
                 proxy_buffering: settings.default_proxy_buffering,
-                client_max_body_size: settings.default_client_max_body_size.clone(),
+                client_max_body_size: effective_max_body.clone(),
                 proxy_read_timeout_secs: settings.default_proxy_read_timeout_secs,
             };
 
@@ -719,9 +735,9 @@ pub async fn execute_deploy(
                             ssl_cert_path,
                             ssl_key_path,
                             force_https: settings.default_force_https,
-                            websocket: settings.default_websocket,
+                            websocket: effective_ws,
                             proxy_buffering: settings.default_proxy_buffering,
-                            client_max_body_size: settings.default_client_max_body_size.clone(),
+                            client_max_body_size: effective_max_body,
                             proxy_read_timeout_secs: settings.default_proxy_read_timeout_secs,
                             auto_managed: true,
                             config_path,

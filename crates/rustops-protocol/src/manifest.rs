@@ -63,6 +63,9 @@ fn default_branch() -> String {
 pub struct ManifestNetwork {
     pub port: Option<u16>,
     pub domain: Option<String>,
+    pub subdomain: Option<String>,
+    pub websocket: Option<bool>,
+    pub max_body_size: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +221,43 @@ impl ProjectManifest {
             return Err(ManifestError::Validation(
                 "network.port must be between 1 and 65535".to_owned(),
             ));
+        }
+        if let Some(sub) = self
+            .network
+            .subdomain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clean = sub.to_ascii_lowercase();
+            if clean.len() > 63
+                || clean.starts_with('-')
+                || clean.ends_with('-')
+                || !clean
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            {
+                return Err(ManifestError::Validation(format!(
+                    "network.subdomain '{sub}' must be a single DNS label (a-z, 0-9, '-')"
+                )));
+            }
+        }
+        if let Some(sz) = self
+            .network
+            .max_body_size
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let digits = match sz.chars().last() {
+                Some('k' | 'K' | 'm' | 'M' | 'g' | 'G') => &sz[..sz.len() - 1],
+                _ => sz,
+            };
+            if sz.len() > 8 || digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+                return Err(ManifestError::Validation(format!(
+                    "network.max_body_size '{sz}' must be a valid Nginx size (e.g. 20m, 100m)"
+                )));
+            }
         }
         if let Some(file) = &self.compose.file
             && (file.contains("..") || file.starts_with('/') || file.contains('\0'))
@@ -432,5 +472,42 @@ rollback_on_failure = true
             hc.resolve_target(m.network.port).unwrap(),
             "http://127.0.0.1:3000/health"
         );
+    }
+
+    #[test]
+    fn validates_network_subdomain_and_max_body_size() {
+        let valid = r#"
+schema_version = 1
+[project]
+name = "balepay"
+runtime = "compose"
+[network]
+port = 8065
+subdomain = "pay"
+websocket = true
+max_body_size = "50m"
+"#;
+        let m = ProjectManifest::from_toml_str(valid).expect("valid subdomain manifest");
+        assert_eq!(m.network.subdomain.as_deref(), Some("pay"));
+        assert_eq!(m.network.websocket, Some(true));
+        assert_eq!(m.network.max_body_size.as_deref(), Some("50m"));
+
+        let bad_sub = r#"
+schema_version = 1
+[project]
+name = "balepay"
+[network]
+subdomain = "evil.other.com"
+"#;
+        assert!(ProjectManifest::from_toml_str(bad_sub).is_err());
+
+        let bad_size = r#"
+schema_version = 1
+[project]
+name = "balepay"
+[network]
+max_body_size = "20m; return 200"
+"#;
+        assert!(ProjectManifest::from_toml_str(bad_size).is_err());
     }
 }

@@ -1,23 +1,26 @@
 ---
 name: rustops-ready
-description: Prepare, audit, and adapt any software project (Node.js, Vite/SPA, Next.js, Python/FastAPI/Bot, Go, Rust, Static, or Docker Compose) for clean, zero-friction Git deployment on RustOps, including generating a validated rustops.toml manifest. Use when the user asks to make a repo ready for RustOps, fix a failed RustOps deploy, add rustops.toml/Dockerfile/compose/healthcheck/env setup for RustOps, or prepare a project for self-hosted Git-to-Deploy on a Linux VPS.
+description: Prepare, audit, and adapt any software project (Node.js, Vite/SPA, Next.js, Python/FastAPI/Bot, Go, Rust, Static, or Docker Compose) for clean, zero-friction Git deployment on RustOps, including generating a validated rustops.toml manifest with port, default subdomain, proxy limits, healthcheck, and required secrets. Use when the user asks to make a repo ready for RustOps, fix a failed RustOps deploy, add rustops.toml/Dockerfile/compose/healthcheck/env setup for RustOps, or prepare a project for self-hosted Git-to-Deploy on a Linux VPS.
 ---
 
 # RustOps-Ready Project Adaptation
 
 ## Overview
 
-Prepare any repository so it passes every RustOps security gate, declares its port, healthcheck, runtime, and required secrets in **`rustops.toml`**, builds predictably on constrained Linux VPS hosts (e.g. 2 vCPU / 3.7 GiB RAM), persists state safely across immutable releases, and runs cleanly behind RustOps's loopback + Nginx proxy architecture.
+Prepare any repository so it passes every RustOps security gate, declares its port, default subdomain, proxy options, healthcheck, runtime, and required secrets in **`rustops.toml`**, builds predictably on constrained Linux VPS hosts (e.g. 2 vCPU / 3.7 GiB RAM), persists state safely across immutable releases, and automatically provisions HTTPS subdomains behind RustOps's loopback + Nginx Manager architecture (`v1.5+`).
 
-## How RustOps Deploys a Repository (`v1.3+`)
+## How RustOps Deploys a Repository (`v1.5+`)
 
 1. `rustops-server` shallow-clones the configured branch into `/var/lib/rustops/staging/<slug>/<release_id>` using the project's attached **Saved Credential** (GitHub/GitLab repos can be imported directly from the **Projects → + New Project** repo picker).
 2. `rustops-server` runs a **pre-deploy secret scan** on the cloned tree. Any leaked `.env`, private key, or API token **blocks the deploy**.
 3. If **`rustops.toml`** exists at the repo root (non-symlink), `rustops-server` parses and validates it:
    - Fails fast if any key in `[env].required` is missing from the project's encrypted **Environment** secrets.
-   - Auto-applies `project.runtime`, `network.port`, `compose.file`, `healthcheck` (`type`, `path` or `target`, `timeout_secs`), and `deployment.rollback_on_failure` (while never allowing untrusted manifests to weaken host policy or SSRF checks).
-4. `rustops-agent` copies files (skipping `.git`, `.venv`, `target`, `node_modules`, and symlinks) into an immutable release directory `/srv/rustops/stacks/<slug>/releases/<release_id>/`, writes project Environment secrets to `.env` (`0600`), validates Compose security policy, swaps the `current` symlink atomically, and runs `docker compose -p rustops-<slug> up -d --build --remove-orphans`.
+   - Auto-applies `project.runtime`, `network.port`, `network.subdomain`, `network.websocket`, `network.max_body_size`, `compose.file`, `healthcheck` (`type`, `path` or `target`, `timeout_secs`), and `deployment.rollback_on_failure` (while never allowing untrusted manifests to weaken host policy, hijack other projects' domains, or bypass SSRF checks).
+4. `rustops-agent` copies files (skipping `.git`, `.venv`, `target`, `node_modules`, and symlinks) into an immutable release directory `/srv/rustops/stacks/<slug>/releases/<release_id>/`, writes project Environment secrets to `.env` (`0600`), validates Compose security policy, swaps the `current` symlink atomically, and runs `docker compose -p rustops-<slug> up -d --build --remove-orphans` (with an isolated writable Docker home under `/run/rustops-agent/docker-home`).
 5. Optional SSRF-safe HTTP/TCP/Process healthcheck runs (from UI or `rustops.toml`). On failure, RustOps automatically rolls back to the previous release.
+6. **Auto-Subdomain Nginx Provisioning (`v1.5+`):** If the server has **Domains → Auto-Subdomain Defaults** enabled (e.g., `base_domain = "l8py.com"` with a Wildcard/Origin TLS cert or Certbot HTTP-01) and the project has a port (`[network].port` or project port), RustOps automatically writes `/etc/nginx/conf.d/rustops-<subdomain>.<base_domain>.conf`, runs `nginx -t` (with atomic rollback on error), reloads Nginx, and links the HTTPS domain to the project!
+   - The subdomain label uses **`rustops.toml` `[network].subdomain`** if set, otherwise falls back to `<project-slug>`.
+   - Existing domains belonging to another project or standalone migrated sites are never overwritten.
 
 ### Auto-Detection Order (`runtime = "auto"`)
 1. `rustops.toml` `[project].runtime` (if not `"auto"`)
@@ -35,6 +38,7 @@ Prepare any repository so it passes every RustOps security gate, declares its po
 Inspect the project root to identify:
 - Language/framework (Vite SPA, Next.js, Express/Fastify, FastAPI/Django, Telegram/Discord bot, Go, Rust, static HTML).
 - Required environment variables, databases, or persistent file storage (uploads, SQLite DBs, sessions).
+- Whether the app needs WebSockets, streaming/SSE, or large file uploads (sets `[network].websocket` and `[network].max_body_size`).
 - Existing `rustops.toml`, `Dockerfile`, `docker-compose.yml`, `.gitignore`, `.dockerignore`, and committed secrets.
 
 ### 2. Pass All Hard RustOps Security Gates (Non-Negotiable)
@@ -60,6 +64,9 @@ runtime = "compose"      # auto | compose | docker | static | python | files
 
 [network]
 port = 3000              # loopback port on host (127.0.0.1:<port>)
+subdomain = "my-app"     # optional single DNS label (a-z, 0-9, '-') -> my-app.<base_domain>
+websocket = true         # optional (defaults to server Nginx Settings)
+max_body_size = "20m"    # optional upload limit, e.g. "20m", "100m" (defaults to server Nginx Settings)
 
 [compose]
 file = "compose.yml"     # optional relative path (no '..' or leading '/')
@@ -77,8 +84,10 @@ timeout_secs = 5         # 1..30s
 rollback_on_failure = true
 ```
 
+- **Subdomain rule:** `[network].subdomain` MUST be a single lowercase DNS label (`a-z`, `0-9`, `-`, no dots like `evil.other.com`). RustOps automatically combines it with the server's configured `base_domain` (e.g. `subdomain = "pay"` + `base_domain = "l8py.com"` → `https://pay.l8py.com`). If omitted, RustOps uses the project's slug.
 - **For worker / Telegram bots without an HTTP server:** omit `[network]` and `[healthcheck]`, keep `[env].required = ["BOT_TOKEN"]`, and set `runtime = "compose"` with a persistent named volume for SQLite/state.
-- **For static SPAs:** set `runtime = "compose"` (with `Dockerfile` + `compose.yml`), `[network] port = 8080`, `[healthcheck] type = "http", path = "/"`, and omit `[env]` if none are needed.
+- **For bots with an HTTP admin panel / webhook server:** set `[network].port`, `[network].subdomain`, and `[healthcheck] type = "http", path = "/health"`.
+- **For static SPAs:** set `runtime = "compose"` (with `Dockerfile` + `compose.yml`), `[network] port = 8080, subdomain = "..."`, `[healthcheck] type = "http", path = "/"`, and omit `[env]` if none are needed.
 - **Never** put real secret values inside `rustops.toml` — only list key names under `[env].required`!
 
 ### 4. Choose & Add the Right Runtime Files
@@ -112,7 +121,7 @@ services:
 #### B. Node.js Backend / Full-Stack (Express, Fastify, Hono, Next.js standalone)
 - Read `process.env.PORT || 3000` and bind `0.0.0.0`.
 - Add a lightweight `GET /health` returning `200 OK` (`{ "status": "ok" }`).
-- Add a multi-stage `Dockerfile` running as `USER node` with `EXPOSE 3000` and `NODE_ENV=production`, plus `rustops.toml` declaring `[network] port = 3000`, `[healthcheck] type = "http", path = "/health"`, and `[env].required`.
+- Add a multi-stage `Dockerfile` running as `USER node` with `EXPOSE 3000` and `NODE_ENV=production`, plus `rustops.toml` declaring `[network] port = 3000, subdomain = "..."`, `[healthcheck] type = "http", path = "/health"`, and `[env].required`.
 
 #### C. Python Web API or Bot (FastAPI, Flask, aiogram, python-telegram-bot)
 Because host builds are off by default on RustOps (`enabled_on_host = false`), ship a lightweight `Dockerfile` + `compose.yml` + `rustops.toml`:
@@ -138,7 +147,7 @@ CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
 ### 5. Local Pre-Flight Verification (Before Handing Off)
 Run before declaring the project RustOps-ready:
 1. Verify no tracked secrets (`git ls-files` has no `.env`, `*.pem`, `*.key`, or hardcoded tokens).
-2. Verify `rustops.toml` has `schema_version = 1`, valid alphanumeric `project.name`, safe relative `compose.file`, `UPPER_SNAKE_CASE` keys in `[env].required`, and loopback/path-based `[healthcheck]`.
+2. Verify `rustops.toml` has `schema_version = 1`, valid alphanumeric `project.name`, single-label `network.subdomain` (if set), valid `network.max_body_size` (if set), safe relative `compose.file`, `UPPER_SNAKE_CASE` keys in `[env].required`, and loopback/path-based `[healthcheck]`.
 3. Verify Compose policy: zero `privileged`, `network_mode: host`, `pid: host`, or `docker.sock`.
 4. Verify container build & config locally if Docker is available (`docker compose config`, `docker build .`).
 
@@ -146,5 +155,6 @@ Run before declaring the project RustOps-ready:
 At the end of your work, always give the user the exact steps in RustOps:
 - **Projects → + New Project:** select their **Saved Git Credential** → click **Import** on the repository (or paste URL).
 - Leave Port/Healthcheck blank (auto-loaded from `rustops.toml`) or confirm the port shown.
-- Add the exact `[env].required` keys in **Project → Environment** before clicking **Deploy Now**.
-- Optionally attach a domain in **Project → Domains** (`http://127.0.0.1:<port>`) and enable **Git & Webhook** auto-deploy.
+- Paste the `.env` variables in **Project → Environment → Bulk .env Editor** (or click **Load Current .env** to edit existing values) matching `[env].required`.
+- Click **Deploy Now**: if **Domains → Auto-Subdomain Defaults** is enabled, RustOps will automatically provision `https://<subdomain-or-slug>.<base_domain>` with TLS!
+- Optional: enable **Git & Webhook** auto-deploy so every `git push` deploys automatically.

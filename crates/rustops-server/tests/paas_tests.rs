@@ -180,6 +180,20 @@ async fn nginx_settings_auto_subdomain_on_deploy_and_legacy_migration() {
     let app_src = dir.path().join("balepay-src");
     std::fs::create_dir_all(&app_src).unwrap();
     std::fs::write(app_src.join("main.py"), "print('ok')\n").unwrap();
+    std::fs::write(
+        app_src.join("rustops.toml"),
+        r#"
+schema_version = 1
+[project]
+name = "balepay"
+runtime = "auto"
+[network]
+port = 8065
+subdomain = "pay"
+max_body_size = "50m"
+"#,
+    )
+    .unwrap();
 
     let db = DbPools::connect(&dir.path().join("nginx_mgr.db"))
         .await
@@ -307,9 +321,10 @@ async fn nginx_settings_auto_subdomain_on_deploy_and_legacy_migration() {
         serde_json::from_slice(&dom_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let domains = dom_body["domains"].as_array().unwrap();
     assert_eq!(domains.len(), 1);
-    assert_eq!(domains[0]["domain"], "balepay.l8py.com");
+    assert_eq!(domains[0]["domain"], "pay.l8py.com");
     assert_eq!(domains[0]["upstream"], "http://127.0.0.1:8065");
     assert_eq!(domains[0]["ssl_mode"], "custom");
+    assert_eq!(domains[0]["client_max_body_size"], "50m");
     assert_eq!(domains[0]["auto_managed"], true);
     let dom_id = domains[0]["id"].as_str().unwrap().to_owned();
 
