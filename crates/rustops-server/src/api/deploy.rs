@@ -37,6 +37,8 @@ pub struct SetSecretRequest {
 #[derive(Debug, Deserialize)]
 pub struct BulkSecretsRequest {
     pub dotenv: String,
+    #[serde(default)]
+    pub replace_all: bool,
 }
 
 pub async fn trigger_deploy(
@@ -289,8 +291,71 @@ pub async fn set_project_secret(
     Ok(Json(json!({ "secret": meta })))
 }
 
+/// Returns the project's runtime environment variables formatted as `.env` text for explicit
+/// operator bulk editing. Excludes internal RustOps keys (`GIT_TOKEN`, `WEBHOOK_SECRET`) and
+/// records an audit event without logging any secret values.
+pub async fn get_project_dotenv(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    AxumPath(project_key): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let project = ProjectRepo::get_by_id_or_slug(&state.db.reader, &project_key)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| {
+            ApiError::not_found(&request_id, format!("project '{project_key}' not found"))
+        })?;
+
+    let all = SecretRepo::decrypt_all_for_project(&state.db.reader, &state.cipher, &project.id)
+        .await
+        .map_err(|err| {
+            ApiError::internal(&request_id, format!("failed decrypting secrets: {err}"))
+        })?;
+
+    let runtime_entries: Vec<(String, String)> = all
+        .into_iter()
+        .filter(|(k, _)| k != "GIT_TOKEN" && k != "WEBHOOK_SECRET")
+        .collect();
+
+    let mut lines = Vec::with_capacity(runtime_entries.len());
+    for (k, v) in &runtime_entries {
+        let formatted = if v.contains([' ', '\t', '#', '"', '\'']) {
+            let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("{k}=\"{escaped}\"")
+        } else {
+            format!("{k}={v}")
+        };
+        lines.push(formatted);
+    }
+
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "secret.reveal_dotenv".to_owned(),
+            target_type: Some("project".to_owned()),
+            target_id: Some(project.id.clone()),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({ "count": runtime_entries.len() }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok(Json(json!({
+        "dotenv": lines.join("\n"),
+        "count": runtime_entries.len(),
+    })))
+}
+
 /// Parses a standard `.env` text payload (`KEY=VALUE`, optional `export `, `# comments`,
-/// matching single/double quotes) and bulk-encrypts every entry at rest.
+/// matching single/double quotes) and bulk-encrypts every entry at rest. When `replace_all` is
+/// true, runtime keys omitted from the payload are deleted (preserving `GIT_TOKEN` & `WEBHOOK_SECRET`).
 pub async fn bulk_set_project_secrets(
     State(state): State<Arc<AppState>>,
     actor: Actor,
@@ -300,7 +365,7 @@ pub async fn bulk_set_project_secrets(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let parsed =
         parse_dotenv_entries(&req.dotenv).map_err(|msg| ApiError::bad_request(&request_id, msg))?;
-    if parsed.is_empty() {
+    if parsed.is_empty() && !req.replace_all {
         return Err(ApiError::bad_request(
             &request_id,
             "no environment variables found in input",
@@ -330,6 +395,22 @@ pub async fn bulk_set_project_secrets(
         imported_keys.push(key);
     }
 
+    let mut deleted_keys = Vec::new();
+    if req.replace_all {
+        let existing = SecretRepo::list_metadata(&state.db.reader, &project.id)
+            .await
+            .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+        for meta in existing {
+            if meta.key == "GIT_TOKEN" || meta.key == "WEBHOOK_SECRET" {
+                continue;
+            }
+            if !imported_keys.iter().any(|k| k == &meta.key) {
+                let _ = SecretRepo::delete(&state.db.writer, &project.id, &meta.key).await;
+                deleted_keys.push(meta.key);
+            }
+        }
+    }
+
     let secrets = SecretRepo::list_metadata(&state.db.reader, &project.id)
         .await
         .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
@@ -348,6 +429,8 @@ pub async fn bulk_set_project_secrets(
             details_json: json!({
                 "count": imported_keys.len(),
                 "keys": imported_keys,
+                "replace_all": req.replace_all,
+                "deleted_keys": deleted_keys,
             }),
         },
     )
@@ -358,7 +441,9 @@ pub async fn bulk_set_project_secrets(
 
     Ok(Json(json!({
         "imported": imported_keys.len(),
+        "deleted": deleted_keys.len(),
         "keys": imported_keys,
+        "deleted_keys": deleted_keys,
         "secrets": secrets,
     })))
 }

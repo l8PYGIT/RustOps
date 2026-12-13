@@ -110,13 +110,21 @@ test('v1.2 end-to-end UI smoke: auth gate, all 10 views, reusable GitHub credent
     await expect(page.locator('pre')).toContainText('[git] cloned');
     await expect(page.locator('pre')).toContainText('[manifest] loaded rustops.toml');
 
-    // Bulk .env import + Single Variable encrypted secret
+    // Bulk .env import -> Load Current .env -> edit & replace_all -> Single Variable encrypted secret
     await page.getByRole('tab', { name: /Environment/ }).click();
-    await page.getByLabel(/Paste \.env content/).fill('# Bulk test\nDATABASE_URL=postgres://u:p@db/app\nBOT_TOKEN="tok_secret_777"');
-    await page.getByRole('button', { name: /Import & Encrypt \(2\)/ }).click();
+    await page.getByLabel(/Paste or edit \.env content/).fill('# Bulk test\nDATABASE_URL=postgres://u:p@db/app\nBOT_TOKEN="tok_secret_777"');
+    await page.getByRole('button', { name: /Save \.env \(2\)/ }).click();
     await expect(page.getByRole('cell', { name: 'DATABASE_URL' })).toBeVisible();
     await expect(page.getByRole('cell', { name: 'BOT_TOKEN' })).toBeVisible();
     await expect(page.locator('body')).not.toContainText('tok_secret_777');
+
+    // Load existing .env into editor, modify & delete BOT_TOKEN via replace_all
+    await page.getByRole('button', { name: 'Load Current .env' }).click();
+    await expect(page.getByLabel(/Paste or edit \.env content/)).toHaveValue(/DATABASE_URL=postgres:\/\/u:p@db\/app/);
+    await page.getByLabel(/Paste or edit \.env content/).fill('DATABASE_URL=postgres://u:p@db/app_v2\n');
+    await page.getByRole('button', { name: /Save \.env \(1\)/ }).click();
+    await expect(page.getByRole('cell', { name: 'DATABASE_URL' })).toBeVisible();
+    await expect(page.getByRole('cell', { name: 'BOT_TOKEN' })).toHaveCount(0);
 
     await page.getByRole('button', { name: 'Single Variable' }).click();
     await page.getByLabel(/Key/).fill('APP_API_KEY');

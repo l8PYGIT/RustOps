@@ -659,17 +659,35 @@ export async function setProjectSecret(
   );
 }
 
+export async function getProjectDotenv(
+  idOrSlug: string,
+): Promise<{ dotenv: string; count: number }> {
+  return apiFetch<{ dotenv: string; count: number }>(
+    `/api/v1/projects/${encodeURIComponent(idOrSlug)}/secrets/dotenv`,
+  );
+}
+
 export async function bulkSetProjectSecrets(
   idOrSlug: string,
   dotenv: string,
-): Promise<{ imported: number; keys: string[]; secrets: SecretMetadataView[] }> {
-  return apiFetch<{ imported: number; keys: string[]; secrets: SecretMetadataView[] }>(
-    `/api/v1/projects/${encodeURIComponent(idOrSlug)}/secrets/bulk`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ dotenv }),
-    },
-  );
+  replaceAll = false,
+): Promise<{
+  imported: number;
+  deleted: number;
+  keys: string[];
+  deleted_keys: string[];
+  secrets: SecretMetadataView[];
+}> {
+  return apiFetch<{
+    imported: number;
+    deleted: number;
+    keys: string[];
+    deleted_keys: string[];
+    secrets: SecretMetadataView[];
+  }>(`/api/v1/projects/${encodeURIComponent(idOrSlug)}/secrets/bulk`, {
+    method: 'POST',
+    body: JSON.stringify({ dotenv, replace_all: replaceAll }),
+  });
 }
 
 export async function deleteProjectSecret(

@@ -10,6 +10,7 @@
     formatTimestamp,
     generateWebhookSecret,
     getProject,
+    getProjectDotenv,
     isAbortError,
     listCredentialRepos,
     listCredentials,
@@ -89,6 +90,8 @@
   // Env vars form state
   let envMode = $state<'bulk' | 'single'>('bulk');
   let bulkDotenv = $state('');
+  let bulkReplaceAll = $state(false);
+  let loadingDotenv = $state(false);
   let savingBulkEnv = $state(false);
   let envKey = $state('');
   let envValue = $state('');
@@ -382,23 +385,52 @@
     }
   }
 
+  async function handleLoadDotenv() {
+    if (!selectedSlug || loadingDotenv) return;
+    loadingDotenv = true;
+    feedback = null;
+    try {
+      const res = await getProjectDotenv(selectedSlug);
+      bulkDotenv = res.dotenv;
+      bulkReplaceAll = true;
+      envMode = 'bulk';
+      feedback = {
+        kind: 'ok',
+        text:
+          res.count > 0
+            ? `Loaded ${res.count} existing variable(s) into the editor. Edit freely and click Save .env.`
+            : 'No runtime variables stored yet — paste your .env content below.',
+      };
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed loading existing .env.',
+      };
+    } finally {
+      loadingDotenv = false;
+    }
+  }
+
   async function handleBulkEnv(event: SubmitEvent) {
     event.preventDefault();
-    if (!selectedSlug || savingBulkEnv || !bulkDotenv.trim()) return;
+    if (!selectedSlug || savingBulkEnv) return;
+    if (!bulkDotenv.trim() && !bulkReplaceAll) return;
     savingBulkEnv = true;
     feedback = null;
     try {
-      const res = await bulkSetProjectSecrets(selectedSlug, bulkDotenv);
+      const res = await bulkSetProjectSecrets(selectedSlug, bulkDotenv, bulkReplaceAll);
+      const delMsg = res.deleted > 0 ? `, removed ${res.deleted}` : '';
       feedback = {
         kind: 'ok',
-        text: `Imported ${res.imported} encrypted environment variable(s): ${res.keys.join(', ')}.`,
+        text: `Saved ${res.imported} encrypted variable(s)${delMsg}.`,
       };
       bulkDotenv = '';
+      bulkReplaceAll = false;
       await openProject(selectedSlug, true);
     } catch (err) {
       feedback = {
         kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to import .env variables.',
+        text: err instanceof Error ? err.message : 'Failed to save .env variables.',
       };
     } finally {
       savingBulkEnv = false;
@@ -856,44 +888,62 @@
                 </button>
               </div>
               {#if envMode === 'bulk'}
-                <span class="text-xs mono-tabular" style="color: var(--muted);">
-                  {bulkLineCount} variable{bulkLineCount === 1 ? '' : 's'} detected (# comments &amp; export supported)
-                </span>
+                <div class="flex flex-wrap items-center gap-2.5">
+                  <span class="text-xs mono-tabular" style="color: var(--muted);">
+                    {bulkLineCount} variable{bulkLineCount === 1 ? '' : 's'} detected
+                  </span>
+                  <button
+                    type="button"
+                    class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+                    onclick={handleLoadDotenv}
+                    disabled={loadingDotenv}
+                  >
+                    {loadingDotenv ? 'Loading…' : 'Load Current .env'}
+                  </button>
+                </div>
               {/if}
             </div>
 
             {#if envMode === 'bulk'}
               <form class="space-y-3" onsubmit={handleBulkEnv}>
                 <label for="bulk-dotenv" class="block text-xs font-medium" style="color: var(--muted);">
-                  Paste .env content (KEY=VALUE per line — existing keys are updated, values are encrypted &amp; cleared after import)
+                  Paste or edit .env content (KEY=VALUE per line — click <strong>Load Current .env</strong> to edit existing values)
                 </label>
                 <textarea
                   id="bulk-dotenv"
                   rows="8"
-                  required
                   spellcheck="false"
                   placeholder={'# Paste your .env file here\nDATABASE_URL=postgres://...\nBOT_TOKEN=123456:ABC...\nNODE_ENV=production'}
                   bind:value={bulkDotenv}
                   class="w-full rounded-md border px-3 py-2.5 text-base sm:text-xs mono-tabular leading-relaxed"
                   style="background-color: var(--bg); color: var(--text);"
                 ></textarea>
-                <div class="flex items-center justify-end gap-2">
-                  {#if bulkDotenv}
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                  <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
+                    <input type="checkbox" bind:checked={bulkReplaceAll} />
+                    <span>Replace all (delete runtime variables removed from editor)</span>
+                  </label>
+                  <div class="flex items-center gap-2">
+                    {#if bulkDotenv}
+                      <button
+                        type="button"
+                        class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
+                        onclick={() => {
+                          bulkDotenv = '';
+                          bulkReplaceAll = false;
+                        }}
+                      >
+                        Clear
+                      </button>
+                    {/if}
                     <button
-                      type="button"
-                      class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
-                      onclick={() => (bulkDotenv = '')}
+                      type="submit"
+                      class="btn-primary rounded-md px-4 py-2 text-xs font-medium disabled:opacity-60"
+                      disabled={savingBulkEnv || (bulkLineCount === 0 && !bulkReplaceAll)}
                     >
-                      Clear
+                      {savingBulkEnv ? 'Encrypting & Saving…' : `Save .env (${bulkLineCount})`}
                     </button>
-                  {/if}
-                  <button
-                    type="submit"
-                    class="btn-primary rounded-md px-4 py-2 text-xs font-medium disabled:opacity-60"
-                    disabled={savingBulkEnv || bulkLineCount === 0}
-                  >
-                    {savingBulkEnv ? 'Encrypting & Importing…' : `Import & Encrypt (${bulkLineCount})`}
-                  </button>
+                  </div>
                 </div>
               </form>
             {:else}

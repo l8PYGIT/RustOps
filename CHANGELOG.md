@@ -2,6 +2,11 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [1.3.2] - 2026-12-13 — Live `.env` Load, Edit & Sync
+
+### Added
+- **Load & Edit Existing `.env` (`GET /api/v1/projects/{id}/secrets/dotenv` + `replace_all` sync on `POST /api/v1/projects/{id}/secrets/bulk`):** Click **Load Current .env** inside **Project → Environment → Bulk .env Editor** to load decrypted runtime variables into the editor (audited without logging values, excluding `GIT_TOKEN`/`WEBHOOK_SECRET`), edit or remove lines freely, and click **Save .env** with optional **Replace all** sync.
+
 ## [1.3.1] - 2026-12-13 — Docker BuildKit `ProtectHome` Fix & Bulk `.env` Editor
 
 ### Fixed
