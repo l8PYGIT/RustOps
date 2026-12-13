@@ -1,0 +1,400 @@
+pub mod system_check;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use rustops_protocol::{JobState, RpcError};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::agent_client::AgentClient;
+use crate::db::{
+    AuditRecord, AuditRepo, DbError, DbPools, JobRecord, JobRepo, NewAuditEntry, NewJob,
+    ReconcileOutcome, new_id,
+};
+use crate::events::{EVENT_AUDIT_CREATED, EVENT_JOB_UPDATED, EventBus};
+
+pub const LEASE_TTL_SECS: u64 = 30;
+pub const HEARTBEAT_INTERVAL_SECS: u64 = 10;
+pub const POLL_INTERVAL_MS: u64 = 500;
+
+const RECONCILE_FAIL_MSG: &str =
+    "Server restarted while job was in progress; requires manual inspection";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileReport {
+    pub requeued: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Error)]
+pub enum JobRunnerError {
+    #[error("database error: {0}")]
+    Db(#[from] DbError),
+    #[error("agent error: {0}")]
+    Agent(#[from] RpcError),
+    #[error("job cancelled")]
+    Cancelled,
+    #[error("unsupported job kind: {0}")]
+    UnsupportedKind(String),
+}
+
+#[derive(Clone)]
+pub struct JobRunner {
+    db: DbPools,
+    agent: Arc<dyn AgentClient>,
+    events: EventBus,
+    lease_owner: String,
+    notify: Arc<Notify>,
+    active_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+}
+
+impl JobRunner {
+    pub fn new(db: DbPools, agent: Arc<dyn AgentClient>, events: EventBus) -> Self {
+        Self {
+            db,
+            agent,
+            events,
+            lease_owner: format!("server-{}", Uuid::now_v7()),
+            notify: Arc::new(Notify::new()),
+            active_tokens: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_lease_owner(mut self, lease_owner: impl Into<String>) -> Self {
+        self.lease_owner = lease_owner.into();
+        self
+    }
+
+    pub fn lease_owner(&self) -> &str {
+        &self.lease_owner
+    }
+
+    pub fn wake(&self) {
+        self.notify.notify_one();
+    }
+
+    pub async fn enqueue_and_wake(&self, new_job: NewJob) -> Result<JobRecord, JobRunnerError> {
+        let job = JobRepo::enqueue(&self.db.writer, new_job).await?;
+        if job.state == JobState::Queued {
+            self.publish_job_updated(&job);
+            self.wake();
+        }
+        Ok(job)
+    }
+
+    pub async fn reconcile_on_startup(&self) -> Result<ReconcileReport, JobRunnerError> {
+        let orphans =
+            JobRepo::find_orphaned_active(&self.db.reader, Utc::now(), &self.lease_owner).await?;
+        let mut report = ReconcileReport {
+            requeued: 0,
+            failed: 0,
+        };
+
+        for job in orphans {
+            if !JobRepo::mark_reconciling(&self.db.writer, &job.id).await? {
+                continue;
+            }
+
+            let mut reconciling_view = job.clone();
+            reconciling_view.state = JobState::Reconciling;
+            self.publish_job_updated(&reconciling_view);
+
+            let is_requeueable = job.kind == "system.check" && job.attempts < job.max_attempts;
+            let (outcome, outcome_label) = if is_requeueable {
+                (ReconcileOutcome::Queued, "requeued")
+            } else {
+                (
+                    ReconcileOutcome::Failed {
+                        error_message: RECONCILE_FAIL_MSG.to_owned(),
+                    },
+                    "failed",
+                )
+            };
+
+            let audit = AuditRepo::record(
+                &self.db.writer,
+                NewAuditEntry {
+                    actor: "system".to_owned(),
+                    actor_type: "system".to_owned(),
+                    action: "job.reconcile".to_owned(),
+                    target_type: Some("job".to_owned()),
+                    target_id: Some(job.id.clone()),
+                    result: outcome_label.to_owned(),
+                    request_id: new_id(),
+                    details_json: serde_json::json!({
+                        "kind": job.kind,
+                        "previous_state": job.state,
+                        "previous_lease_owner": job.lease_owner,
+                        "attempts": job.attempts,
+                        "max_attempts": job.max_attempts,
+                        "outcome": outcome_label,
+                    }),
+                },
+            )
+            .await?;
+            self.publish_audit_created(&audit);
+
+            if JobRepo::transition_reconcile(&self.db.writer, &job.id, outcome).await? {
+                if is_requeueable {
+                    report.requeued += 1;
+                } else {
+                    report.failed += 1;
+                }
+                if let Some(updated) = JobRepo::get_by_id(&self.db.reader, &job.id).await? {
+                    self.publish_job_updated(&updated);
+                }
+            }
+        }
+
+        if report.requeued > 0 {
+            self.wake();
+        }
+
+        Ok(report)
+    }
+
+    pub async fn cancel_job(&self, job_id: &str) -> Result<bool, JobRunnerError> {
+        let token = {
+            let guard = self
+                .active_tokens
+                .lock()
+                .expect("active_tokens mutex poisoned");
+            guard.get(job_id).cloned()
+        };
+        if let Some(tok) = token {
+            tok.cancel();
+        }
+
+        let cancelled = JobRepo::cancel(&self.db.writer, job_id).await?;
+        if cancelled && let Some(updated) = JobRepo::get_by_id(&self.db.reader, job_id).await? {
+            self.publish_job_updated(&updated);
+        }
+        Ok(cancelled)
+    }
+
+    pub fn spawn(self, shutdown: CancellationToken) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            self.run_loop(shutdown).await;
+        })
+    }
+
+    async fn run_loop(self, shutdown: CancellationToken) {
+        loop {
+            if shutdown.is_cancelled() {
+                break;
+            }
+
+            let mut claimed_any = false;
+            while !shutdown.is_cancelled() {
+                match JobRepo::claim_next(&self.db.writer, &self.lease_owner, LEASE_TTL_SECS).await
+                {
+                    Ok(Some(job)) => {
+                        claimed_any = true;
+                        self.publish_job_updated(&job);
+                        self.execute_claimed_job(job, &shutdown).await;
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to claim next job");
+                        break;
+                    }
+                }
+            }
+
+            if shutdown.is_cancelled() {
+                break;
+            }
+
+            if claimed_any {
+                continue;
+            }
+
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = self.notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)) => {}
+            }
+        }
+    }
+
+    async fn execute_claimed_job(&self, job: JobRecord, shutdown: &CancellationToken) {
+        let job_token = CancellationToken::new();
+        {
+            let mut guard = self
+                .active_tokens
+                .lock()
+                .expect("active_tokens mutex poisoned");
+            guard.insert(job.id.clone(), job_token.clone());
+        }
+
+        let running_job = match JobRepo::mark_running(
+            &self.db.writer,
+            &job.id,
+            &self.lease_owner,
+            LEASE_TTL_SECS,
+        )
+        .await
+        {
+            Ok(true) => {
+                let mut updated = job.clone();
+                updated.state = JobState::Running;
+                let fetched = JobRepo::get_by_id(&self.db.reader, &job.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(updated);
+                self.publish_job_updated(&fetched);
+                fetched
+            }
+            Ok(false) => {
+                self.remove_active_token(&job.id);
+                return;
+            }
+            Err(err) => {
+                tracing::error!(job_id = %job.id, error = %err, "failed to mark job running");
+                self.remove_active_token(&job.id);
+                let _ = JobRepo::fail(&self.db.writer, &job.id, &err.to_string()).await;
+                return;
+            }
+        };
+
+        let hb_stop = CancellationToken::new();
+        let hb_handle = self.spawn_heartbeat(&job.id, hb_stop.clone());
+
+        let outcome = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => None,
+            res = self.dispatch_job(&running_job, &job_token) => Some(res),
+        };
+
+        hb_stop.cancel();
+        let _ = hb_handle.await;
+        self.remove_active_token(&job.id);
+
+        let Some(res) = outcome else {
+            tracing::info!(job_id = %job.id, "server shutting down while job running; leaving for startup reconciliation");
+            return;
+        };
+
+        match res {
+            Ok(result_json) => {
+                match JobRepo::complete(&self.db.writer, &job.id, result_json).await {
+                    Ok(true) => {
+                        if let Ok(Some(updated)) =
+                            JobRepo::get_by_id(&self.db.reader, &job.id).await
+                        {
+                            self.publish_job_updated(&updated);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::error!(job_id = %job.id, error = %err, "failed to record job completion");
+                    }
+                }
+            }
+            Err(JobRunnerError::Cancelled) => {
+                match JobRepo::cancel(&self.db.writer, &job.id).await {
+                    Ok(true) => {
+                        if let Ok(Some(updated)) =
+                            JobRepo::get_by_id(&self.db.reader, &job.id).await
+                        {
+                            self.publish_job_updated(&updated);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::error!(job_id = %job.id, error = %err, "failed to record job cancellation");
+                    }
+                }
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                match JobRepo::fail(&self.db.writer, &job.id, &err_msg).await {
+                    Ok(true) => {
+                        if let Ok(Some(updated)) =
+                            JobRepo::get_by_id(&self.db.reader, &job.id).await
+                        {
+                            self.publish_job_updated(&updated);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(db_err) => {
+                        tracing::error!(job_id = %job.id, error = %db_err, "failed to record job failure");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn dispatch_job(
+        &self,
+        job: &JobRecord,
+        cancel: &CancellationToken,
+    ) -> Result<serde_json::Value, JobRunnerError> {
+        if cancel.is_cancelled() {
+            return Err(JobRunnerError::Cancelled);
+        }
+
+        match job.kind.as_str() {
+            "system.check" => {
+                system_check::execute(&self.db, self.agent.as_ref(), &self.events, job, cancel)
+                    .await
+            }
+            other => Err(JobRunnerError::UnsupportedKind(other.to_owned())),
+        }
+    }
+
+    fn spawn_heartbeat(&self, job_id: &str, stop: CancellationToken) -> JoinHandle<()> {
+        let db = self.db.clone();
+        let job_id = job_id.to_owned();
+        let lease_owner = self.lease_owner.clone();
+
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = interval.tick() => {
+                        match JobRepo::heartbeat(&db.writer, &job_id, &lease_owner, LEASE_TTL_SECS).await {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(err) => {
+                                tracing::warn!(job_id = %job_id, error = %err, "job heartbeat update failed");
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn remove_active_token(&self, job_id: &str) {
+        let mut guard = self
+            .active_tokens
+            .lock()
+            .expect("active_tokens mutex poisoned");
+        guard.remove(job_id);
+    }
+
+    fn publish_job_updated(&self, job: &JobRecord) {
+        if let Ok(payload) = serde_json::to_value(job) {
+            self.events.publish(EVENT_JOB_UPDATED, payload);
+        }
+    }
+
+    fn publish_audit_created(&self, audit: &AuditRecord) {
+        if let Ok(payload) = serde_json::to_value(audit) {
+            self.events.publish(EVENT_AUDIT_CREATED, payload);
+        }
+    }
+}
