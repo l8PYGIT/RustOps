@@ -1,0 +1,216 @@
+pub mod audit;
+pub mod auth;
+pub mod events;
+pub mod jobs;
+pub mod system;
+
+use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, Extension, FromRef, FromRequestParts, Request};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use serde_json::json;
+use tower_http::trace::TraceLayer;
+use uuid::Uuid;
+
+use crate::agent_client::AgentClient;
+use crate::auth::{AuthState, LoginRateLimiter, PeerInfo};
+use crate::config::ServerConfig;
+use crate::db::{AuditRecord, DbPools};
+use crate::events::{EVENT_AUDIT_CREATED, EventBus};
+use crate::jobs::JobRunner;
+use crate::ui;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: DbPools,
+    pub agent: Arc<dyn AgentClient>,
+    pub events: Arc<EventBus>,
+    pub jobs: JobRunner,
+    pub rate_limiter: Arc<LoginRateLimiter>,
+    pub config: ServerConfig,
+}
+
+impl FromRef<Arc<AppState>> for AuthState {
+    fn from_ref(state: &Arc<AppState>) -> Self {
+        Self {
+            db: state.db.clone(),
+            config: state.config.to_auth_config(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestId(pub String);
+
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+    pub request_id: String,
+    pub retry_after_secs: Option<u64>,
+}
+
+impl ApiError {
+    pub fn new(
+        status: StatusCode,
+        code: &'static str,
+        message: impl Into<String>,
+        request_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            request_id: request_id.into(),
+            retry_after_secs: None,
+        }
+    }
+
+    pub fn bad_request(request_id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_request", message, request_id)
+    }
+
+    pub fn unauthorized(request_id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            message,
+            request_id,
+        )
+    }
+
+    pub fn not_found(request_id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", message, request_id)
+    }
+
+    pub fn too_many_requests(
+        request_id: impl Into<String>,
+        message: impl Into<String>,
+        retry_after_secs: u64,
+    ) -> Self {
+        let mut err = Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            message,
+            request_id,
+        );
+        err.retry_after_secs = Some(retry_after_secs.max(1));
+        err
+    }
+
+    pub fn internal(request_id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            message,
+            request_id,
+        )
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = json!({
+            "error": {
+                "code": self.code,
+                "message": self.message,
+                "request_id": self.request_id,
+            }
+        });
+        let mut response = (self.status, Json(body)).into_response();
+        if let Some(secs) = self.retry_after_secs
+            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+        {
+            response.headers_mut().insert("retry-after", val);
+        }
+        response
+    }
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(system::health))
+        .route("/api/v1/auth/login", post(auth::login))
+        .route("/api/v1/auth/logout", post(auth::logout))
+        .route("/api/v1/auth/me", get(auth::me))
+        .route("/api/v1/system/info", get(system::system_info))
+        .route("/api/v1/system/check", post(system::system_check))
+        .route("/api/v1/jobs", get(jobs::list_jobs))
+        .route("/api/v1/jobs/{id}", get(jobs::get_job))
+        .route("/api/v1/jobs/{id}/cancel", post(jobs::cancel_job))
+        .route("/api/v1/audit", get(audit::list_audit))
+        .route("/api/v1/events", get(events::events_stream))
+        .route("/api", any(api_not_found))
+        .route("/api/", any(api_not_found))
+        .route("/api/{*rest}", any(api_not_found))
+        .fallback(ui::spa_fallback)
+        .layer(TraceLayer::new_for_http())
+        .layer(axum::middleware::from_fn(request_id_middleware))
+        .with_state(state)
+}
+
+async fn api_not_found(Extension(RequestId(request_id)): Extension<RequestId>) -> ApiError {
+    ApiError::not_found(request_id, "API endpoint not found")
+}
+
+async fn request_id_middleware(mut req: Request, next: Next) -> Response {
+    let request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| is_valid_request_id(s))
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
+
+    if let Ok(val) = HeaderValue::from_str(&request_id) {
+        req.headers_mut().insert("x-request-id", val);
+    }
+    req.extensions_mut().insert(RequestId(request_id.clone()));
+
+    let mut response = next.run(req).await;
+    if let Ok(val) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert("x-request-id", val);
+    }
+    response
+}
+
+fn is_valid_request_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+pub struct ClientPeer(pub IpAddr);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientPeer {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = match parts.extensions.get::<PeerInfo>().copied() {
+            Some(PeerInfo::Tcp(addr)) => addr.ip(),
+            Some(PeerInfo::UnixCli { .. }) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            None => parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0.ip())
+                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        };
+        Ok(Self(ip))
+    }
+}
+
+pub(crate) fn publish_audit_event(events: &EventBus, record: &AuditRecord) {
+    if let Ok(payload) = serde_json::to_value(record) {
+        events.publish(EVENT_AUDIT_CREATED, payload);
+    }
+}
