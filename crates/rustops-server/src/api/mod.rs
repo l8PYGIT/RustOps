@@ -5,6 +5,7 @@ pub mod credentials;
 pub mod deploy;
 pub mod discovery;
 pub mod events;
+pub mod infra;
 pub mod jobs;
 pub mod paas;
 pub mod services;
@@ -186,6 +187,31 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/projects/{id}/adopt", post(services::adopt_project))
         .route("/api/v1/projects/{id}/deploy", post(deploy::trigger_deploy))
+        .route(
+            "/api/v1/projects/{id}/database/apply",
+            post(infra::apply_project_database_wizard),
+        )
+        .route(
+            "/api/v1/projects/{id}/migrate",
+            post(infra::run_project_migration),
+        )
+        .route("/api/v1/infra/overview", get(infra::get_infra_overview))
+        .route(
+            "/api/v1/infra/postgres/ensure",
+            post(infra::ensure_shared_postgres),
+        )
+        .route(
+            "/api/v1/infra/postgres/backup",
+            post(infra::backup_postgres),
+        )
+        .route(
+            "/api/v1/infra/postgres/backups/{filename}",
+            get(infra::download_postgres_backup),
+        )
+        .route(
+            "/api/v1/infra/postgres/restore",
+            post(infra::restore_postgres),
+        )
         .route(
             "/api/v1/projects/{id}/secrets",
             get(deploy::list_project_secrets).post(deploy::set_project_secret),

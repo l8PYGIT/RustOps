@@ -1,4 +1,4 @@
-use rustops_protocol::{Ownership, Runtime, ServiceStatus};
+use rustops_protocol::{ManifestComponent, Ownership, Runtime, ServiceStatus};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
@@ -19,6 +19,12 @@ pub struct ProjectRecord {
     pub compose_file: Option<String>,
     pub healthcheck_path: Option<String>,
     pub credential_id: Option<String>,
+    pub db_mode: String,
+    pub db_env_key: Option<String>,
+    pub shared_network: bool,
+    pub network_alias: Option<String>,
+    pub migrate_command: Option<String>,
+    pub stack_services: Vec<ManifestComponent>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -37,6 +43,12 @@ pub struct NewProject {
     pub compose_file: Option<String>,
     pub healthcheck_path: Option<String>,
     pub credential_id: Option<String>,
+    pub db_mode: String,
+    pub db_env_key: Option<String>,
+    pub shared_network: bool,
+    pub network_alias: Option<String>,
+    pub migrate_command: Option<String>,
+    pub stack_services: Vec<ManifestComponent>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -50,6 +62,12 @@ pub struct UpdateProject {
     pub compose_file: Option<Option<String>>,
     pub healthcheck_path: Option<Option<String>>,
     pub credential_id: Option<Option<String>>,
+    pub db_mode: Option<String>,
+    pub db_env_key: Option<Option<String>>,
+    pub shared_network: Option<bool>,
+    pub network_alias: Option<Option<String>>,
+    pub migrate_command: Option<Option<String>>,
+    pub stack_services: Option<Vec<ManifestComponent>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,14 +132,25 @@ impl ProjectRepo {
         } else {
             new.runtime
         };
+        let db_mode = if new.db_mode.trim().is_empty() {
+            "auto".to_owned()
+        } else {
+            new.db_mode
+        };
+        let stack_json = if new.stack_services.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&new.stack_services)?)
+        };
         sqlx::query(
             r#"
             INSERT INTO projects (
                 id, slug, name, ownership, working_dir, repository_url, branch,
                 runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
+                db_mode, db_env_key, shared_network, network_alias, migrate_command, stack_services_json,
                 created_at, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20)
             "#,
         )
         .bind(&id)
@@ -137,6 +166,12 @@ impl ProjectRepo {
         .bind(&new.compose_file)
         .bind(&new.healthcheck_path)
         .bind(&new.credential_id)
+        .bind(&db_mode)
+        .bind(&new.db_env_key)
+        .bind(if new.shared_network { 1i64 } else { 0i64 })
+        .bind(&new.network_alias)
+        .bind(&new.migrate_command)
+        .bind(&stack_json)
         .bind(&now)
         .execute(pool)
         .await?;
@@ -155,6 +190,12 @@ impl ProjectRepo {
             compose_file: new.compose_file,
             healthcheck_path: new.healthcheck_path,
             credential_id: new.credential_id,
+            db_mode,
+            db_env_key: new.db_env_key,
+            shared_network: new.shared_network,
+            network_alias: new.network_alias,
+            migrate_command: new.migrate_command,
+            stack_services: new.stack_services,
             created_at: now.clone(),
             updated_at: now,
         })
@@ -165,6 +206,7 @@ impl ProjectRepo {
             r#"
             SELECT id, slug, name, ownership, working_dir, repository_url, branch,
                    runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
+                   db_mode, db_env_key, shared_network, network_alias, migrate_command, stack_services_json,
                    created_at, updated_at
             FROM projects
             ORDER BY name ASC
@@ -184,6 +226,7 @@ impl ProjectRepo {
             r#"
             SELECT id, slug, name, ownership, working_dir, repository_url, branch,
                    runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
+                   db_mode, db_env_key, shared_network, network_alias, migrate_command, stack_services_json,
                    created_at, updated_at
             FROM projects
             WHERE id = ?1 OR slug = ?1
@@ -214,6 +257,17 @@ impl ProjectRepo {
         let compose_file = patch.compose_file.unwrap_or(existing.compose_file);
         let healthcheck_path = patch.healthcheck_path.unwrap_or(existing.healthcheck_path);
         let credential_id = patch.credential_id.unwrap_or(existing.credential_id);
+        let db_mode = patch.db_mode.unwrap_or(existing.db_mode);
+        let db_env_key = patch.db_env_key.unwrap_or(existing.db_env_key);
+        let shared_network = patch.shared_network.unwrap_or(existing.shared_network);
+        let network_alias = patch.network_alias.unwrap_or(existing.network_alias);
+        let migrate_command = patch.migrate_command.unwrap_or(existing.migrate_command);
+        let stack_services = patch.stack_services.unwrap_or(existing.stack_services);
+        let stack_json = if stack_services.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&stack_services)?)
+        };
         let now = now_rfc3339();
 
         sqlx::query(
@@ -228,7 +282,13 @@ impl ProjectRepo {
                 compose_file = ?8,
                 healthcheck_path = ?9,
                 credential_id = ?10,
-                updated_at = ?11
+                db_mode = ?11,
+                db_env_key = ?12,
+                shared_network = ?13,
+                network_alias = ?14,
+                migrate_command = ?15,
+                stack_services_json = ?16,
+                updated_at = ?17
             WHERE id = ?1
             "#,
         )
@@ -242,6 +302,12 @@ impl ProjectRepo {
         .bind(&compose_file)
         .bind(&healthcheck_path)
         .bind(&credential_id)
+        .bind(&db_mode)
+        .bind(&db_env_key)
+        .bind(if shared_network { 1i64 } else { 0i64 })
+        .bind(&network_alias)
+        .bind(&migrate_command)
+        .bind(&stack_json)
         .bind(&now)
         .execute(pool)
         .await?;
@@ -368,6 +434,12 @@ fn row_to_project(row: sqlx::sqlite::SqliteRow) -> Result<ProjectRecord, DbError
     let own_str: String = row.try_get("ownership")?;
     let port_raw: Option<i64> = row.try_get("port")?;
     let auto_dep: i64 = row.try_get("auto_deploy")?;
+    let shared_net: i64 = row.try_get("shared_network")?;
+    let stack_raw: Option<String> = row.try_get("stack_services_json")?;
+    let stack_services: Vec<ManifestComponent> = match stack_raw {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => Vec::new(),
+    };
     Ok(ProjectRecord {
         id: row.try_get("id")?,
         slug: row.try_get("slug")?,
@@ -384,6 +456,12 @@ fn row_to_project(row: sqlx::sqlite::SqliteRow) -> Result<ProjectRecord, DbError
         compose_file: row.try_get("compose_file")?,
         healthcheck_path: row.try_get("healthcheck_path")?,
         credential_id: row.try_get("credential_id")?,
+        db_mode: row.try_get("db_mode")?,
+        db_env_key: row.try_get("db_env_key")?,
+        shared_network: shared_net != 0,
+        network_alias: row.try_get("network_alias")?,
+        migrate_command: row.try_get("migrate_command")?,
+        stack_services,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })

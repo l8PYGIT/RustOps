@@ -33,6 +33,8 @@ pub struct ProjectManifest {
     #[serde(default)]
     pub services: ManifestServices,
     #[serde(default)]
+    pub components: Vec<ManifestComponent>,
+    #[serde(default)]
     pub healthcheck: Option<ManifestHealthcheck>,
     #[serde(default)]
     pub deployment: ManifestDeployment,
@@ -98,6 +100,23 @@ pub struct ManifestEnv {
     pub required: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostgresMode {
+    #[default]
+    Shared,
+    Dedicated,
+}
+
+impl PostgresMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Dedicated => "dedicated",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestServices {
     #[serde(default)]
@@ -112,6 +131,8 @@ pub enum PostgresServiceSpec {
         #[serde(default = "default_true")]
         enabled: bool,
         #[serde(default)]
+        mode: PostgresMode,
+        #[serde(default)]
         env: Option<String>,
     },
 }
@@ -121,6 +142,13 @@ impl PostgresServiceSpec {
         match self {
             Self::Enabled(v) => *v,
             Self::Config { enabled, .. } => *enabled,
+        }
+    }
+
+    pub fn mode(&self) -> PostgresMode {
+        match self {
+            Self::Enabled(_) => PostgresMode::Shared,
+            Self::Config { mode, .. } => *mode,
         }
     }
 
@@ -134,6 +162,30 @@ impl PostgresServiceSpec {
                 .unwrap_or("DATABASE_URL"),
         }
     }
+}
+
+/// Multi-part / multi-service component definition (Compose-like stack inside a single project).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestComponent {
+    pub name: String,
+    #[serde(default)]
+    pub context: Option<String>,
+    #[serde(default)]
+    pub dockerfile: Option<String>,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub container_port: Option<u16>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub primary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +249,8 @@ pub struct ManifestDeployment {
     pub rollback_on_failure: bool,
     #[serde(default)]
     pub run_on_host_build: bool,
+    #[serde(default)]
+    pub migrate_command: Option<String>,
 }
 
 impl Default for ManifestDeployment {
@@ -205,6 +259,7 @@ impl Default for ManifestDeployment {
             keep_releases: default_keep_releases(),
             rollback_on_failure: true,
             run_on_host_build: false,
+            migrate_command: None,
         }
     }
 }
@@ -250,6 +305,15 @@ impl ProjectManifest {
             .as_ref()
             .filter(|pg| pg.is_enabled())
             .map(PostgresServiceSpec::env_key)
+    }
+
+    /// Returns `(mode, env_key)` when managed PostgreSQL is enabled in `rustops.toml`.
+    pub fn postgres_spec(&self) -> Option<(PostgresMode, &str)> {
+        self.services
+            .postgres
+            .as_ref()
+            .filter(|pg| pg.is_enabled())
+            .map(|pg| (pg.mode(), pg.env_key()))
     }
 
     pub fn validate(&self) -> Result<(), ManifestError> {
@@ -399,6 +463,23 @@ impl ProjectManifest {
                 ));
             }
         }
+        if let Some(cmd) = self
+            .deployment
+            .migrate_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && (cmd.len() > 512
+                || cmd.contains('\0')
+                || cmd.chars().any(|c| matches!(c, '\n' | '\r')))
+        {
+            return Err(ManifestError::Validation(
+                "deployment.migrate_command must be a single line (max 512 chars)".to_owned(),
+            ));
+        }
+        if !self.components.is_empty() {
+            validate_manifest_components(&self.components).map_err(ManifestError::Validation)?;
+        }
         if let Some(hc) = &self.healthcheck {
             if let Some(target) = hc
                 .target
@@ -428,6 +509,142 @@ impl ProjectManifest {
         }
         Ok(())
     }
+}
+
+/// Validates a list of multi-part stack components (Compose-like services inside one project).
+pub fn validate_manifest_components(components: &[ManifestComponent]) -> Result<(), String> {
+    if components.len() > 16 {
+        return Err("at most 16 stack components are allowed per project".to_owned());
+    }
+    let mut names: Vec<String> = Vec::with_capacity(components.len());
+    for comp in components {
+        let name = comp.name.trim();
+        if name.is_empty()
+            || name.len() > 63
+            || !name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+        {
+            return Err(format!(
+                "component name '{name}' must start with a-z/0-9 and use only lowercase a-z, 0-9, '-', '_'"
+            ));
+        }
+        if names.iter().any(|n| n == name) {
+            return Err(format!("duplicate component name '{name}'"));
+        }
+        names.push(name.to_owned());
+
+        if let Some(0) = comp.port {
+            return Err(format!("component '{name}' port must be 1..=65535"));
+        }
+        if let Some(0) = comp.container_port {
+            return Err(format!(
+                "component '{name}' container_port must be 1..=65535"
+            ));
+        }
+
+        if let Some(ctx) = comp
+            .context
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && (ctx.starts_with('/')
+                || ctx.contains("..")
+                || ctx.contains('\0')
+                || ctx.chars().any(|c| c.is_control()))
+        {
+            return Err(format!(
+                "component '{name}' context '{ctx}' must be a safe relative path"
+            ));
+        }
+
+        if let Some(df) = comp
+            .dockerfile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && (df.starts_with('/')
+                || df.contains("..")
+                || df.contains('\0')
+                || df.chars().any(|c| c.is_control()))
+        {
+            return Err(format!(
+                "component '{name}' dockerfile '{df}' must be a safe relative path"
+            ));
+        }
+
+        if let Some(img) = comp
+            .image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && (img.len() > 256
+                || !img.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':' | '@')
+                }))
+        {
+            return Err(format!(
+                "component '{name}' image '{img}' contains invalid characters"
+            ));
+        }
+
+        for arg in &comp.command {
+            if arg.contains('\0') || arg.chars().any(|c| matches!(c, '\n' | '\r')) {
+                return Err(format!(
+                    "component '{name}' command contains forbidden control characters"
+                ));
+            }
+        }
+
+        for vol in &comp.volumes {
+            let trimmed = vol.trim();
+            let Some((vol_name, target)) = trimmed.split_once(':') else {
+                return Err(format!(
+                    "component '{name}' volume '{vol}' must be formatted as '<volume_name>:/container/path'"
+                ));
+            };
+            if vol_name.is_empty()
+                || vol_name.len() > 63
+                || !vol_name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+            {
+                return Err(format!(
+                    "component '{name}' volume '{vol}' must use a named Docker volume (no host bind paths)"
+                ));
+            }
+            let mount_path = target.split(':').next().unwrap_or("");
+            if !mount_path.starts_with('/')
+                || mount_path.contains("..")
+                || mount_path.contains('\0')
+                || mount_path.contains("docker.sock")
+            {
+                return Err(format!(
+                    "component '{name}' volume target '{target}' must be a safe absolute container path"
+                ));
+            }
+        }
+    }
+
+    for comp in components {
+        for dep in &comp.depends_on {
+            let d = dep.trim();
+            if d == comp.name.trim() {
+                return Err(format!("component '{}' cannot depend on itself", comp.name));
+            }
+            if !names.iter().any(|n| n == d) {
+                return Err(format!(
+                    "component '{}' depends_on unknown component '{d}'",
+                    comp.name
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates a single DNS label alias for the shared internal Docker network (`rustops-shared`),
@@ -759,5 +976,81 @@ name = "app"
 service = "api; rm -rf /"
 "#;
         assert!(ProjectManifest::from_toml_str(bad_service).is_err());
+    }
+
+    #[test]
+    fn parses_dedicated_postgres_migrate_command_and_multi_part_components() {
+        let toml = r#"
+schema_version = 1
+[project]
+name = "drive"
+runtime = "auto"
+
+[network]
+port = 4000
+shared_network = true
+alias = "drive"
+
+[services.postgres]
+enabled = true
+mode = "dedicated"
+env = "DATABASE_URL"
+
+[deployment]
+migrate_command = "npx prisma migrate deploy"
+
+[[components]]
+name = "api"
+context = "./api"
+dockerfile = "Dockerfile"
+port = 4000
+container_port = 4000
+volumes = ["uploads:/data/uploads"]
+depends_on = ["redis"]
+primary = true
+
+[[components]]
+name = "worker"
+context = "./api"
+command = ["node", "dist/worker.js"]
+depends_on = ["redis"]
+
+[[components]]
+name = "redis"
+image = "redis:7-alpine"
+"#;
+        let m = ProjectManifest::from_toml_str(toml).expect("valid multi-part manifest");
+        assert_eq!(
+            m.postgres_spec(),
+            Some((PostgresMode::Dedicated, "DATABASE_URL"))
+        );
+        assert_eq!(
+            m.deployment.migrate_command.as_deref(),
+            Some("npx prisma migrate deploy")
+        );
+        assert_eq!(m.components.len(), 3);
+        assert!(m.components[0].primary);
+
+        // Reject host bind mount in component volumes
+        let bad_vol = r#"
+schema_version = 1
+[project]
+name = "drive"
+[[components]]
+name = "api"
+volumes = ["/etc/passwd:/etc/passwd"]
+"#;
+        assert!(ProjectManifest::from_toml_str(bad_vol).is_err());
+
+        // Reject unknown depends_on
+        let bad_dep = r#"
+schema_version = 1
+[project]
+name = "drive"
+[[components]]
+name = "api"
+depends_on = ["ghost"]
+"#;
+        assert!(ProjectManifest::from_toml_str(bad_dep).is_err());
     }
 }

@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use hmac::{Hmac, Mac};
 use http_body_util::BodyExt;
-use rustops_protocol::AgentOperation;
+use rustops_protocol::{AgentOperation, PostgresMode};
 use rustops_server::agent_client::FakeAgentClient;
 use rustops_server::api::{AppState, build_router};
 use rustops_server::auth::{LoginRateLimiter, PeerInfo};
@@ -822,6 +822,234 @@ alias = "self"
             .unwrap_or("")
             .contains("conflicts with existing project")
     );
+
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn database_wizard_dedicated_pg_multipart_stack_migrations_and_infra_api_work_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let db = DbPools::connect(&tmp.path().join("wizard_stack.db"))
+        .await
+        .unwrap();
+    let cipher = SecretsCipher::ephemeral();
+    let agent = Arc::new(FakeAgentClient::new());
+    let events = Arc::new(EventBus::new());
+    let jobs = JobRunner::new(db.clone(), agent.clone(), (*events).clone())
+        .with_cipher(cipher.clone())
+        .with_staging_root(tmp.path().join("staging"));
+    let shutdown = CancellationToken::new();
+    let handle = jobs.clone().spawn(shutdown.clone());
+
+    let state = Arc::new(AppState {
+        db: db.clone(),
+        agent: agent.clone(),
+        events,
+        jobs,
+        cipher: cipher.clone(),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        config: ServerConfig::default(),
+    });
+    let app = build_router(state);
+
+    let drive_repo = create_real_git_repo(&tmp.path().join("drive-multi")).await;
+    let (st, _) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "drive",
+            "name": "Drive Platform",
+            "repository_url": drive_repo,
+            "branch": "main",
+            "runtime": "auto"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 1. Run Database Wizard: choose Dedicated PostgreSQL + migrate_command + provision_now
+    let (st, wiz) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/drive/database/apply",
+        Some(json!({
+            "db_mode": "dedicated_postgres",
+            "db_env_key": "DATABASE_URL",
+            "shared_network": true,
+            "network_alias": "drive",
+            "migrate_command": "npx prisma migrate deploy",
+            "provision_now": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "wizard response: {wiz}");
+    assert_eq!(wiz["project"]["db_mode"], "dedicated_postgres");
+    assert_eq!(wiz["project"]["shared_network"], true);
+    assert_eq!(wiz["provisioned"]["mode"], "dedicated");
+    assert_eq!(wiz["provisioned"]["host"], "rustops-pg-drive");
+
+    let modes = agent.provisioned_postgres_with_modes();
+    assert_eq!(modes.len(), 1);
+    assert_eq!(modes[0].3, PostgresMode::Dedicated);
+
+    // Verify encrypted DATABASE_URL points to dedicated container rustops-pg-drive
+    let drive_proj = ProjectRepo::get_by_id_or_slug(&db.reader, "drive")
+        .await
+        .unwrap()
+        .unwrap();
+    let secrets = SecretRepo::decrypt_all_for_project(&db.reader, &cipher, &drive_proj.id)
+        .await
+        .unwrap();
+    let db_url = secrets
+        .iter()
+        .find(|(k, _)| k == "DATABASE_URL")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert!(db_url.contains("@rustops-pg-drive:5432/app_drive_"));
+
+    // 2. Save a 3-part Compose-like stack (api + worker + redis) via PATCH /projects/drive
+    let (st, upd) = cli_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/projects/drive",
+        Some(json!({
+            "stack_services": [
+                {
+                    "name": "api",
+                    "context": "./api",
+                    "dockerfile": "Dockerfile",
+                    "port": 4000,
+                    "container_port": 4000,
+                    "command": [],
+                    "volumes": ["uploads:/data/uploads"],
+                    "depends_on": ["redis"],
+                    "primary": true
+                },
+                {
+                    "name": "worker",
+                    "context": "./api",
+                    "dockerfile": "Dockerfile",
+                    "command": ["node", "dist/worker.js"],
+                    "volumes": [],
+                    "depends_on": ["redis"],
+                    "primary": false
+                },
+                {
+                    "name": "redis",
+                    "image": "redis:7-alpine",
+                    "command": [],
+                    "volumes": ["redis_data:/data"],
+                    "depends_on": [],
+                    "primary": false
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "stack update: {upd}");
+    assert_eq!(
+        upd["project"]["stack_services"].as_array().unwrap().len(),
+        3
+    );
+
+    // 3. Deploy -> StageRelease receives all 3 components & post-activate runs migrate_command!
+    let (st, dep_resp) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/drive/deploy",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let dep = wait_for_deployment(&app, dep_resp["deployment_id"].as_str().unwrap()).await;
+    assert_eq!(dep["state"], "succeeded", "drive deploy: {dep}");
+
+    let staged_component_counts: Vec<usize> = agent
+        .calls()
+        .into_iter()
+        .filter_map(|env| match env.operation {
+            AgentOperation::StageRelease { components, .. } => Some(components.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(staged_component_counts, vec![3]);
+
+    let cmd_runs = agent.command_runs();
+    assert_eq!(cmd_runs.len(), 1);
+    assert_eq!(cmd_runs[0].0, "drive");
+    assert_eq!(cmd_runs[0].1.as_deref(), Some("api"));
+    assert_eq!(cmd_runs[0].2, "npx prisma migrate deploy");
+
+    // 4. On-demand migration API works
+    let (st, mig) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/drive/migrate",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mig["ok"], true);
+
+    // 5. Infra Overview + Backup + Restore guardrails
+    let (st, overview) = cli_json(&app, Method::GET, "/api/v1/infra/overview", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(overview["infra"]["network"]["name"], "rustops-shared");
+    assert_eq!(
+        overview["infra"]["dedicated_postgres"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(overview["project_names"]["drive"], "Drive Platform");
+
+    let db_name = modes[0].1.clone();
+    let (st, bak) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/infra/postgres/backup",
+        Some(json!({
+            "container_name": "rustops-pg-drive",
+            "db_name": db_name
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "backup: {bak}");
+    let fname = bak["backup"]["filename"].as_str().unwrap().to_owned();
+
+    // Restore without confirm=true must be rejected (400)
+    let (st, _) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/infra/postgres/restore",
+        Some(json!({
+            "container_name": "rustops-pg-drive",
+            "db_name": db_name,
+            "backup_filename": fname,
+            "confirm": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Restore with confirm=true succeeds
+    let (st, rest) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/infra/postgres/restore",
+        Some(json!({
+            "container_name": "rustops-pg-drive",
+            "db_name": db_name,
+            "backup_filename": fname,
+            "confirm": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "restore: {rest}");
+    assert_eq!(rest["restored"], true);
 
     shutdown.cancel();
     let _ = handle.await;

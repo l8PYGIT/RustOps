@@ -8,13 +8,15 @@ use rustops_protocol::supervisor::{
     extract_conf_programs, validate_supervisor_config_filename, validate_supervisor_signal,
 };
 use rustops_protocol::{
-    AgentOperation, AgentResponse, DiscoverySnapshot, FramingError, HostInfoSnapshot, LogEntry,
-    MAX_FRAME_BYTES, OperationState, OperationStatusView, PROTOCOL_VERSION, PolicySummaryView,
-    ProjectDirSummary, RpcError, RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope, Runtime,
-    SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, ServiceActionKind, ServiceLogsPage, ServiceMetrics,
-    ServiceStatus, SupervisorActionKind, SupervisorActionResult, SupervisorConfigFile,
-    SupervisorConfigFileSummary, SupervisorDaemonInfo, SupervisorLogChunk, SupervisorLogStream,
-    SupervisorProcessInfo, SupervisorSnapshot, read_frame, write_frame,
+    AgentOperation, AgentResponse, DiscoverySnapshot, FramingError, HostInfoSnapshot,
+    InfraSnapshot, LogEntry, MAX_FRAME_BYTES, OperationState, OperationStatusView,
+    PROTOCOL_VERSION, PolicySummaryView, PostgresBackupInfo, PostgresDatabaseInfo, PostgresMode,
+    PostgresServerStatus, ProjectDirSummary, RpcError, RpcErrorCode, RpcRequestEnvelope,
+    RpcResponseEnvelope, Runtime, SHARED_DOCKER_NETWORK, SHARED_POSTGRES_HOST,
+    SHARED_POSTGRES_PORT, ServiceActionKind, ServiceLogsPage, ServiceMetrics, ServiceStatus,
+    SharedNetworkMember, SharedNetworkStatus, SupervisorActionKind, SupervisorActionResult,
+    SupervisorConfigFile, SupervisorConfigFileSummary, SupervisorDaemonInfo, SupervisorLogChunk,
+    SupervisorLogStream, SupervisorProcessInfo, SupervisorSnapshot, read_frame, write_frame,
 };
 use tokio::net::UnixStream;
 
@@ -153,7 +155,9 @@ struct FakeAgentState {
     service_logs: HashMap<(Runtime, String), Vec<LogEntry>>,
     healthcheck_healthy: bool,
     activated_releases: Vec<String>,
-    provisioned_postgres: Vec<(String, String, String)>,
+    provisioned_postgres: Vec<(String, String, String, PostgresMode)>,
+    postgres_backups: Vec<PostgresBackupInfo>,
+    command_runs: Vec<(String, Option<String>, String)>,
     supervisor_processes: Vec<SupervisorProcessInfo>,
     supervisor_configs: BTreeMap<String, String>,
     scripted: VecDeque<Result<AgentResponse, RpcError>>,
@@ -201,6 +205,8 @@ impl FakeAgentClient {
                 healthcheck_healthy: true,
                 activated_releases: Vec::new(),
                 provisioned_postgres: Vec::new(),
+                postgres_backups: Vec::new(),
+                command_runs: Vec::new(),
                 supervisor_processes: default_fake_supervisor_processes(),
                 supervisor_configs: default_fake_supervisor_configs(),
                 scripted: VecDeque::new(),
@@ -263,7 +269,21 @@ impl FakeAgentClient {
 
     pub fn provisioned_postgres(&self) -> Vec<(String, String, String)> {
         let guard = self.state.lock().expect("fake agent mutex poisoned");
+        guard
+            .provisioned_postgres
+            .iter()
+            .map(|(slug, db, user, _)| (slug.clone(), db.clone(), user.clone()))
+            .collect()
+    }
+
+    pub fn provisioned_postgres_with_modes(&self) -> Vec<(String, String, String, PostgresMode)> {
+        let guard = self.state.lock().expect("fake agent mutex poisoned");
         guard.provisioned_postgres.clone()
+    }
+
+    pub fn command_runs(&self) -> Vec<(String, Option<String>, String)> {
+        let guard = self.state.lock().expect("fake agent mutex poisoned");
+        guard.command_runs.clone()
     }
 
     pub fn push_scripted_result(&self, result: Result<AgentResponse, RpcError>) {
@@ -468,27 +488,164 @@ impl AgentClient for FakeAgentClient {
                 project_slug,
                 db_name,
                 db_user,
+                mode,
                 ..
             } => {
                 let already_exists = guard
                     .provisioned_postgres
                     .iter()
-                    .any(|(_, d, _)| d == &db_name);
+                    .any(|(_, d, _, m)| d == &db_name && *m == mode);
                 guard.provisioned_postgres.push((
                     project_slug.clone(),
                     db_name.clone(),
                     db_user.clone(),
+                    mode,
                 ));
+                let host = match mode {
+                    PostgresMode::Shared => SHARED_POSTGRES_HOST.to_owned(),
+                    PostgresMode::Dedicated => {
+                        format!("rustops-pg-{}", project_slug.replace('_', "-"))
+                    }
+                };
                 Ok(AgentResponse::PostgresProvisioned {
-                    host: SHARED_POSTGRES_HOST.to_owned(),
+                    host: host.clone(),
                     port: SHARED_POSTGRES_PORT,
                     database: db_name.clone(),
                     username: db_user.clone(),
                     created_server: guard.provisioned_postgres.len() == 1,
                     created_database: !already_exists,
                     detail: format!(
-                        "fake shared postgres ready (host={SHARED_POSTGRES_HOST}:{SHARED_POSTGRES_PORT}, db={db_name}, user={db_user})"
+                        "fake {} postgres ready (host={host}:{SHARED_POSTGRES_PORT}, db={db_name}, user={db_user})",
+                        mode.as_str()
                     ),
+                })
+            }
+            AgentOperation::InfraSnapshot | AgentOperation::EnsureSharedPostgres => {
+                let mut shared_dbs = Vec::new();
+                let mut dedicated_servers = Vec::new();
+                let mut members = vec![SharedNetworkMember {
+                    container_id: "fake00000001".to_owned(),
+                    container_name: SHARED_POSTGRES_HOST.to_owned(),
+                    ipv4: Some("172.24.0.2".to_owned()),
+                    aliases: vec![SHARED_POSTGRES_HOST.to_owned()],
+                    project_slug: None,
+                    status: "running".to_owned(),
+                }];
+                let mut seen_shared = std::collections::HashSet::new();
+                let mut seen_ded = std::collections::HashSet::new();
+                for (slug, db, user, mode) in &guard.provisioned_postgres {
+                    match mode {
+                        PostgresMode::Shared => {
+                            if seen_shared.insert(db.clone()) {
+                                shared_dbs.push(PostgresDatabaseInfo {
+                                    name: db.clone(),
+                                    owner: user.clone(),
+                                    size_bytes: 16 * 1024 * 1024,
+                                    active_connections: 1,
+                                    container_name: SHARED_POSTGRES_HOST.to_owned(),
+                                    mode: PostgresMode::Shared,
+                                    project_slug: Some(slug.clone()),
+                                });
+                            }
+                        }
+                        PostgresMode::Dedicated => {
+                            let cname = format!("rustops-pg-{}", slug.replace('_', "-"));
+                            if seen_ded.insert(cname.clone()) {
+                                dedicated_servers.push(PostgresServerStatus {
+                                    container_name: cname.clone(),
+                                    host: cname.clone(),
+                                    port: SHARED_POSTGRES_PORT,
+                                    mode: PostgresMode::Dedicated,
+                                    running: true,
+                                    image: Some("postgres:16-alpine".to_owned()),
+                                    volume: format!("rustops_pg_{}", slug.replace('-', "_")),
+                                    project_slug: Some(slug.clone()),
+                                    databases: vec![PostgresDatabaseInfo {
+                                        name: db.clone(),
+                                        owner: user.clone(),
+                                        size_bytes: 12 * 1024 * 1024,
+                                        active_connections: 1,
+                                        container_name: cname.clone(),
+                                        mode: PostgresMode::Dedicated,
+                                        project_slug: Some(slug.clone()),
+                                    }],
+                                });
+                                members.push(SharedNetworkMember {
+                                    container_id: format!("fakeded{:05}", members.len()),
+                                    container_name: cname.clone(),
+                                    ipv4: Some(format!("172.24.0.{}", 10 + members.len())),
+                                    aliases: vec![cname],
+                                    project_slug: Some(slug.clone()),
+                                    status: "running".to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(AgentResponse::InfraSnapshot(InfraSnapshot {
+                    network: SharedNetworkStatus {
+                        name: SHARED_DOCKER_NETWORK.to_owned(),
+                        exists: true,
+                        subnet: Some("172.24.0.0/16".to_owned()),
+                        gateway: Some("172.24.0.1".to_owned()),
+                        members,
+                    },
+                    shared_postgres: PostgresServerStatus {
+                        container_name: SHARED_POSTGRES_HOST.to_owned(),
+                        host: SHARED_POSTGRES_HOST.to_owned(),
+                        port: SHARED_POSTGRES_PORT,
+                        mode: PostgresMode::Shared,
+                        running: true,
+                        image: Some("postgres:16-alpine".to_owned()),
+                        volume: "rustops_shared_pgdata".to_owned(),
+                        project_slug: None,
+                        databases: shared_dbs,
+                    },
+                    dedicated_postgres: dedicated_servers,
+                    backups: guard.postgres_backups.clone(),
+                    backup_dir: "/tmp/rustops-fake-pg-backups".to_owned(),
+                }))
+            }
+            AgentOperation::BackupPostgresDatabase {
+                container_name,
+                db_name,
+            } => {
+                let info = PostgresBackupInfo {
+                    filename: format!("{container_name}__{db_name}__1700000000.dump"),
+                    db_name,
+                    container_name,
+                    size_bytes: 4096,
+                    sha256_hex: "deadbeef0123456789".to_owned(),
+                    created_at: "1700000000".to_owned(),
+                };
+                guard.postgres_backups.push(info.clone());
+                Ok(AgentResponse::PostgresBackupCreated(info))
+            }
+            AgentOperation::RestorePostgresDatabase {
+                container_name,
+                db_name,
+                backup_filename,
+            } => Ok(AgentResponse::PostgresRestored {
+                detail: format!("fake restored {backup_filename} into {container_name}/{db_name}"),
+                container_name,
+                db_name,
+                backup_filename,
+            }),
+            AgentOperation::RunProjectCommand {
+                project_slug,
+                service,
+                command,
+                ..
+            } => {
+                let svc = service.clone().unwrap_or_else(|| "app".to_owned());
+                guard
+                    .command_runs
+                    .push((project_slug.clone(), service, command.clone()));
+                Ok(AgentResponse::ProjectCommandResult {
+                    exit_code: 0,
+                    stdout: format!("fake ran '{command}' in {project_slug}/{svc}"),
+                    stderr: String::new(),
+                    service: svc,
                 })
             }
             AgentOperation::ActivateRelease {

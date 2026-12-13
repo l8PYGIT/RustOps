@@ -5,8 +5,8 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use rustops_protocol::{
-    AgentOperation, AgentResponse, Ownership, PROTOCOL_VERSION, RpcErrorCode, RpcRequestEnvelope,
-    ServiceActionKind,
+    AgentOperation, AgentResponse, ManifestComponent, Ownership, PROTOCOL_VERSION, RpcErrorCode,
+    RpcRequestEnvelope, ServiceActionKind, validate_manifest_components, validate_network_alias,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -50,6 +50,18 @@ pub struct CreateProjectRequest {
     pub healthcheck_path: Option<String>,
     pub credential_id: Option<String>,
     pub git_token: Option<String>,
+    #[serde(default)]
+    pub db_mode: Option<String>,
+    #[serde(default)]
+    pub db_env_key: Option<String>,
+    #[serde(default)]
+    pub shared_network: Option<bool>,
+    #[serde(default)]
+    pub network_alias: Option<String>,
+    #[serde(default)]
+    pub migrate_command: Option<String>,
+    #[serde(default)]
+    pub stack_services: Option<Vec<ManifestComponent>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -66,6 +78,12 @@ pub struct UpdateProjectRequest {
     pub credential_id: Option<String>,
     pub clear_credential: Option<bool>,
     pub git_token: Option<String>,
+    pub db_mode: Option<String>,
+    pub db_env_key: Option<String>,
+    pub shared_network: Option<bool>,
+    pub network_alias: Option<String>,
+    pub migrate_command: Option<String>,
+    pub stack_services: Option<Vec<ManifestComponent>>,
 }
 
 fn validate_runtime_mode(raw: &str) -> Result<String, &'static str> {
@@ -214,6 +232,54 @@ pub async fn create_project(
         None => None,
     };
 
+    let db_mode = match req.db_mode.as_deref() {
+        Some(m) => crate::api::infra::validate_db_mode(m)
+            .map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+        None => "auto".to_owned(),
+    };
+    let db_env_key = match req
+        .db_env_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(k) => Some(
+            crate::api::infra::validate_env_key(k)
+                .map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+        ),
+        None => None,
+    };
+    let network_alias = match req
+        .network_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(a) => {
+            Some(validate_network_alias(a).map_err(|msg| ApiError::bad_request(&request_id, msg))?)
+        }
+        None => None,
+    };
+    let migrate_command = match req
+        .migrate_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(c) => Some(
+            crate::api::infra::validate_migrate_command(c)
+                .map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+        ),
+        None => None,
+    };
+    let stack_services = req.stack_services.unwrap_or_default();
+    if !stack_services.is_empty() {
+        validate_manifest_components(&stack_services)
+            .map_err(|msg| ApiError::bad_request(&request_id, msg))?;
+    }
+    let shared_network = req.shared_network.unwrap_or(false)
+        || matches!(db_mode.as_str(), "shared_postgres" | "dedicated_postgres");
+
     let project = ProjectRepo::create(
         &state.db.writer,
         NewProject {
@@ -229,6 +295,12 @@ pub async fn create_project(
             compose_file,
             healthcheck_path,
             credential_id,
+            db_mode,
+            db_env_key,
+            shared_network,
+            network_alias,
+            migrate_command,
+            stack_services,
         },
     )
     .await
@@ -400,6 +472,43 @@ pub async fn update_project(
         None
     };
 
+    let db_mode = match req.db_mode.as_deref() {
+        Some(m) => Some(
+            crate::api::infra::validate_db_mode(m)
+                .map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+        ),
+        None => None,
+    };
+    let db_env_key = match req.db_env_key.as_deref() {
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => Some(Some(
+            crate::api::infra::validate_env_key(raw)
+                .map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+        )),
+        None => None,
+    };
+    let network_alias = match req.network_alias.as_deref() {
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => Some(Some(
+            validate_network_alias(raw).map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+        )),
+        None => None,
+    };
+    let migrate_command = match req.migrate_command.as_deref() {
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => Some(Some(
+            crate::api::infra::validate_migrate_command(raw)
+                .map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+        )),
+        None => None,
+    };
+    if let Some(ref comps) = req.stack_services
+        && !comps.is_empty()
+    {
+        validate_manifest_components(comps)
+            .map_err(|msg| ApiError::bad_request(&request_id, msg))?;
+    }
+
     let patch = UpdateProject {
         name: req
             .name
@@ -427,6 +536,12 @@ pub async fn update_project(
             }
         }),
         credential_id,
+        db_mode,
+        db_env_key,
+        shared_network: req.shared_network,
+        network_alias,
+        migrate_command,
+        stack_services: req.stack_services,
     };
 
     let updated = ProjectRepo::update(&state.db.writer, &existing.id, patch)

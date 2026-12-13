@@ -588,6 +588,26 @@ export async function deleteCredential(id: string): Promise<{ deleted: boolean }
   });
 }
 
+export type ProjectDbMode =
+  | 'auto'
+  | 'none'
+  | 'shared_postgres'
+  | 'dedicated_postgres'
+  | 'external';
+
+export interface StackComponent {
+  name: string;
+  context?: string | null;
+  dockerfile?: string | null;
+  image?: string | null;
+  port?: number | null;
+  container_port?: number | null;
+  command: string[];
+  volumes: string[];
+  depends_on: string[];
+  primary: boolean;
+}
+
 export interface ProjectView {
   id: string;
   slug: string;
@@ -602,6 +622,12 @@ export interface ProjectView {
   compose_file: string | null;
   healthcheck_path: string | null;
   credential_id: string | null;
+  db_mode: ProjectDbMode;
+  db_env_key: string | null;
+  shared_network: boolean;
+  network_alias: string | null;
+  migrate_command: string | null;
+  stack_services: StackComponent[];
   created_at?: string;
   updated_at?: string;
 }
@@ -638,6 +664,12 @@ export interface CreateProjectPayload {
   healthcheck_path?: string;
   credential_id?: string;
   git_token?: string;
+  db_mode?: ProjectDbMode;
+  db_env_key?: string;
+  shared_network?: boolean;
+  network_alias?: string;
+  migrate_command?: string;
+  stack_services?: StackComponent[];
 }
 
 export interface UpdateProjectPayload {
@@ -653,6 +685,12 @@ export interface UpdateProjectPayload {
   credential_id?: string;
   clear_credential?: boolean;
   git_token?: string;
+  db_mode?: ProjectDbMode;
+  db_env_key?: string;
+  shared_network?: boolean;
+  network_alias?: string;
+  migrate_command?: string;
+  stack_services?: StackComponent[];
 }
 
 export interface DeploymentView {
@@ -1377,6 +1415,166 @@ export async function deleteSupervisorConfig(
   return apiFetch<{ deleted: boolean; filename: string; path: string }>(
     `/api/v1/supervisor/configs/${encodeURIComponent(filename)}`,
     { method: 'DELETE' },
+  );
+}
+
+// ============================================================================
+// Shared Infrastructure: Managed PostgreSQL, Shared Network & Migrations
+// ============================================================================
+
+export type PostgresMode = 'shared' | 'dedicated';
+
+export interface SharedNetworkMember {
+  container_id: string;
+  container_name: string;
+  ipv4: string | null;
+  aliases: string[];
+  project_slug: string | null;
+  status: string;
+}
+
+export interface SharedNetworkStatus {
+  name: string;
+  exists: boolean;
+  subnet: string | null;
+  gateway: string | null;
+  members: SharedNetworkMember[];
+}
+
+export interface PostgresDatabaseInfo {
+  name: string;
+  owner: string;
+  size_bytes: number;
+  active_connections: number;
+  container_name: string;
+  mode: PostgresMode;
+  project_slug: string | null;
+}
+
+export interface PostgresServerStatus {
+  container_name: string;
+  host: string;
+  port: number;
+  mode: PostgresMode;
+  running: boolean;
+  image: string | null;
+  volume: string;
+  project_slug: string | null;
+  databases: PostgresDatabaseInfo[];
+}
+
+export interface PostgresBackupInfo {
+  filename: string;
+  db_name: string;
+  container_name: string;
+  size_bytes: number;
+  sha256_hex: string;
+  created_at: string;
+}
+
+export interface InfraSnapshot {
+  network: SharedNetworkStatus;
+  shared_postgres: PostgresServerStatus;
+  dedicated_postgres: PostgresServerStatus[];
+  backups: PostgresBackupInfo[];
+  backup_dir: string;
+}
+
+export interface InfraOverviewResponse {
+  infra: InfraSnapshot;
+  project_names: Record<string, string>;
+}
+
+export interface ApplyDatabaseWizardPayload {
+  db_mode: ProjectDbMode;
+  db_env_key?: string;
+  external_url?: string;
+  shared_network?: boolean;
+  network_alias?: string;
+  migrate_command?: string;
+  provision_now?: boolean;
+}
+
+export interface ApplyDatabaseWizardResponse {
+  project: ProjectView;
+  provisioned: {
+    mode: string;
+    host?: string;
+    port?: number;
+    database?: string;
+    username?: string;
+    env_key: string;
+    detail: string;
+  } | null;
+}
+
+export interface RunMigrationResponse {
+  ok: boolean;
+  exit_code: number;
+  service: string;
+  stdout: string;
+  stderr: string;
+}
+
+export async function getInfraOverview(signal?: AbortSignal): Promise<InfraOverviewResponse> {
+  return apiFetch<InfraOverviewResponse>('/api/v1/infra/overview', { signal });
+}
+
+export async function ensureSharedPostgres(): Promise<{ infra: InfraSnapshot }> {
+  return apiFetch<{ infra: InfraSnapshot }>('/api/v1/infra/postgres/ensure', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function backupPostgresDatabase(
+  container_name: string,
+  db_name: string,
+): Promise<{ backup: PostgresBackupInfo }> {
+  return apiFetch<{ backup: PostgresBackupInfo }>('/api/v1/infra/postgres/backup', {
+    method: 'POST',
+    body: JSON.stringify({ container_name, db_name }),
+  });
+}
+
+export function postgresBackupDownloadUrl(filename: string): string {
+  return `/api/v1/infra/postgres/backups/${encodeURIComponent(filename)}`;
+}
+
+export async function restorePostgresDatabase(
+  container_name: string,
+  db_name: string,
+  backup_filename: string,
+): Promise<{ restored: boolean; detail: string }> {
+  return apiFetch<{ restored: boolean; detail: string }>('/api/v1/infra/postgres/restore', {
+    method: 'POST',
+    body: JSON.stringify({ container_name, db_name, backup_filename, confirm: true }),
+  });
+}
+
+export async function applyProjectDatabaseWizard(
+  projectIdOrSlug: string,
+  payload: ApplyDatabaseWizardPayload,
+): Promise<ApplyDatabaseWizardResponse> {
+  return apiFetch<ApplyDatabaseWizardResponse>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/database/apply`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function runProjectMigration(
+  projectIdOrSlug: string,
+  payload: { command?: string; service?: string } = {},
+): Promise<RunMigrationResponse> {
+  return apiFetch<RunMigrationResponse>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/migrate`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
   );
 }
 

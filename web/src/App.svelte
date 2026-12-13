@@ -19,6 +19,7 @@
   import Audit from './routes/Audit.svelte';
   import Backups from './routes/Backups.svelte';
   import Credentials from './routes/Credentials.svelte';
+  import Databases from './routes/Databases.svelte';
   import Deployments from './routes/Deployments.svelte';
   import Discovery from './routes/Discovery.svelte';
   import Domains from './routes/Domains.svelte';
@@ -35,6 +36,7 @@
     | 'credentials'
     | 'discovery'
     | 'services'
+    | 'databases'
     | 'supervisor'
     | 'deployments'
     | 'backups'
@@ -61,6 +63,7 @@
     credentials: '/credentials',
     discovery: '/discovery',
     services: '/services',
+    databases: '/databases',
     supervisor: '/supervisor',
     deployments: '/deployments',
     backups: '/backups',
@@ -75,6 +78,7 @@
     credentials: 'Credentials',
     discovery: 'Discovery',
     services: 'Services',
+    databases: 'Databases & Network',
     supervisor: 'Supervisor',
     deployments: 'Deployments',
     backups: 'Backups',
@@ -129,6 +133,12 @@
           icon: 'M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2',
         },
         {
+          route: 'databases',
+          label: 'Databases',
+          href: '/databases',
+          icon: 'M4 7c0 2.21 3.58 4 8 4s8-1.79 8-4M4 7c0-2.21 3.58-4 8-4s8 1.79 8 4M4 7v5c0 2.21 3.58 4 8 4s8-1.79 8-4V7M4 12v5c0 2.21 3.58 4 8 4s8-1.79 8-4v-5',
+        },
+        {
           route: 'supervisor',
           label: 'Supervisor',
           href: '/supervisor',
@@ -172,6 +182,7 @@
     if (pathname.startsWith('/credentials')) return 'credentials';
     if (pathname.startsWith('/discovery')) return 'discovery';
     if (pathname.startsWith('/services')) return 'services';
+    if (pathname.startsWith('/databases')) return 'databases';
     if (pathname.startsWith('/supervisor')) return 'supervisor';
     if (pathname.startsWith('/deployments')) return 'deployments';
     if (pathname.startsWith('/backups')) return 'backups';
@@ -643,13 +654,19 @@
           onUpdateInfo={(next) => (updateInfo = next)}
         />
       {:else if activeRoute === 'projects'}
-        <Projects {subscribeSse} onOpenCredentials={() => navigate('credentials')} />
+        <Projects
+          {subscribeSse}
+          onOpenCredentials={() => navigate('credentials')}
+          onOpenDatabases={() => navigate('databases')}
+        />
       {:else if activeRoute === 'credentials'}
         <Credentials />
       {:else if activeRoute === 'discovery'}
         <Discovery {subscribeSse} />
       {:else if activeRoute === 'services'}
         <Services {subscribeSse} />
+      {:else if activeRoute === 'databases'}
+        <Databases />
       {:else if activeRoute === 'supervisor'}
         <Supervisor {subscribeSse} />
       {:else if activeRoute === 'deployments'}

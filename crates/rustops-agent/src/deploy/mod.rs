@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustops_protocol::{
-    HealthcheckKind, RpcError, RpcErrorCode, Runtime, SHARED_DOCKER_NETWORK, ServiceActionKind,
-    validate_network_alias, validate_ssrf_safe_healthcheck,
+    HealthcheckKind, ManifestComponent, RpcError, RpcErrorCode, Runtime, SHARED_DOCKER_NETWORK,
+    ServiceActionKind, validate_manifest_components, validate_network_alias,
+    validate_ssrf_safe_healthcheck,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -33,6 +34,7 @@ pub struct StageReleaseRequest<'a> {
     pub shared_network: bool,
     pub network_alias: Option<&'a str>,
     pub compose_service: Option<&'a str>,
+    pub components: &'a [ManifestComponent],
 }
 
 #[derive(Debug, Clone)]
@@ -179,155 +181,185 @@ pub async fn stage_release(
     };
 
     let mut logs = Vec::new();
-    let detected = detect_runtime(&release_dir, req.runtime_mode, req.compose_file)?;
+    let detected = if !req.components.is_empty() {
+        "compose".to_owned()
+    } else {
+        detect_runtime(&release_dir, req.runtime_mode, req.compose_file)?
+    };
     logs.push(format!(
         "[stage] copied release to {} (runtime={detected})",
         release_dir.display()
     ));
 
-    match detected.as_str() {
-        "compose" => {
-            let cf = find_compose_file(&release_dir, req.compose_file).ok_or_else(|| RpcError {
-                code: RpcErrorCode::NotFound,
-                message: "compose runtime selected but no docker-compose.yml / compose.yml found"
-                    .to_owned(),
-            })?;
-            let cf_path = safe_join_relative(&release_dir, &cf)?;
-            let content = fs::read_to_string(&cf_path).map_err(|err| RpcError {
-                code: RpcErrorCode::NotFound,
-                message: format!("failed reading compose file '{}': {err}", cf_path.display()),
-            })?;
-            validate_compose_security(&content)?;
-            logs.push(format!("[stage] validated compose policy for {cf}"));
+    if !req.components.is_empty() {
+        validate_manifest_components(req.components).map_err(|msg| RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: msg,
+        })?;
+        let compose = generate_compose_for_components(
+            req.project_slug,
+            req.components,
+            has_env_file,
+            effective_alias.as_deref(),
+        );
+        validate_compose_security(&compose)?;
+        fs::write(release_dir.join(GENERATED_COMPOSE_FILE), compose).map_err(io_err)?;
+        logs.push(format!(
+            "[stage] generated multi-part {GENERATED_COMPOSE_FILE} ({} component(s){})",
+            req.components.len(),
+            effective_alias
+                .as_deref()
+                .map(|a| format!(", network={SHARED_DOCKER_NETWORK}, alias={a}"))
+                .unwrap_or_default()
+        ));
+    } else {
+        match detected.as_str() {
+            "compose" => {
+                let cf =
+                    find_compose_file(&release_dir, req.compose_file).ok_or_else(|| RpcError {
+                        code: RpcErrorCode::NotFound,
+                        message:
+                            "compose runtime selected but no docker-compose.yml / compose.yml found"
+                                .to_owned(),
+                    })?;
+                let cf_path = safe_join_relative(&release_dir, &cf)?;
+                let content = fs::read_to_string(&cf_path).map_err(|err| RpcError {
+                    code: RpcErrorCode::NotFound,
+                    message: format!("failed reading compose file '{}': {err}", cf_path.display()),
+                })?;
+                validate_compose_security(&content)?;
+                logs.push(format!("[stage] validated compose policy for {cf}"));
 
-            if let Some(alias) = effective_alias.as_deref() {
-                let services = extract_compose_services(&content);
-                if services.is_empty() {
-                    return Err(RpcError {
-                        code: RpcErrorCode::InvalidRequest,
-                        message: format!(
-                            "shared_network enabled but no services were found in compose file '{cf}'"
-                        ),
-                    });
-                }
-                let primary = select_primary_service(&services, req.compose_service)?;
-                let override_yaml = generate_compose_network_override(&services, &primary, alias);
-                validate_compose_security(&override_yaml)?;
-                fs::write(
-                    release_dir.join(GENERATED_NETWORK_OVERRIDE_FILE),
-                    override_yaml,
-                )
-                .map_err(io_err)?;
-                logs.push(format!(
+                if let Some(alias) = effective_alias.as_deref() {
+                    let services = extract_compose_services(&content);
+                    if services.is_empty() {
+                        return Err(RpcError {
+                            code: RpcErrorCode::InvalidRequest,
+                            message: format!(
+                                "shared_network enabled but no services were found in compose file '{cf}'"
+                            ),
+                        });
+                    }
+                    let primary = select_primary_service(&services, req.compose_service)?;
+                    let override_yaml =
+                        generate_compose_network_override(&services, &primary, alias);
+                    validate_compose_security(&override_yaml)?;
+                    fs::write(
+                        release_dir.join(GENERATED_NETWORK_OVERRIDE_FILE),
+                        override_yaml,
+                    )
+                    .map_err(io_err)?;
+                    logs.push(format!(
                     "[stage] generated {GENERATED_NETWORK_OVERRIDE_FILE} (network={SHARED_DOCKER_NETWORK}, primary={primary}, alias={alias})"
                 ));
+                }
             }
-        }
-        "docker" => {
-            let dockerfile = if release_dir.join("Dockerfile").is_file() {
-                "Dockerfile".to_owned()
-            } else if release_dir.join("package.json").is_file() {
-                let df = generate_node_dockerfile(&release_dir, req.port.unwrap_or(3000));
-                fs::write(release_dir.join(GENERATED_DOCKERFILE), df).map_err(io_err)?;
+            "docker" => {
+                let dockerfile = if release_dir.join("Dockerfile").is_file() {
+                    "Dockerfile".to_owned()
+                } else if release_dir.join("package.json").is_file() {
+                    let df = generate_node_dockerfile(&release_dir, req.port.unwrap_or(3000));
+                    fs::write(release_dir.join(GENERATED_DOCKERFILE), df).map_err(io_err)?;
+                    logs.push(format!(
+                        "[stage] generated {GENERATED_DOCKERFILE} for Node.js project"
+                    ));
+                    GENERATED_DOCKERFILE.to_owned()
+                } else {
+                    return Err(RpcError {
+                        code: RpcErrorCode::NotFound,
+                        message:
+                            "docker runtime selected but neither Dockerfile nor package.json found"
+                                .to_owned(),
+                    });
+                };
+                let host_port = req.port.unwrap_or(3000);
+                let compose = generate_compose_for_dockerfile(
+                    req.project_slug,
+                    &dockerfile,
+                    host_port,
+                    host_port,
+                    has_env_file,
+                    true,
+                    effective_alias.as_deref(),
+                );
+                validate_compose_security(&compose)?;
+                fs::write(release_dir.join(GENERATED_COMPOSE_FILE), compose).map_err(io_err)?;
                 logs.push(format!(
-                    "[stage] generated {GENERATED_DOCKERFILE} for Node.js project"
-                ));
-                GENERATED_DOCKERFILE.to_owned()
-            } else {
-                return Err(RpcError {
-                    code: RpcErrorCode::NotFound,
-                    message:
-                        "docker runtime selected but neither Dockerfile nor package.json found"
-                            .to_owned(),
-                });
-            };
-            let host_port = req.port.unwrap_or(3000);
-            let compose = generate_compose_for_dockerfile(
-                req.project_slug,
-                &dockerfile,
-                host_port,
-                host_port,
-                has_env_file,
-                true,
-                effective_alias.as_deref(),
-            );
-            validate_compose_security(&compose)?;
-            fs::write(release_dir.join(GENERATED_COMPOSE_FILE), compose).map_err(io_err)?;
-            logs.push(format!(
                 "[stage] generated {GENERATED_COMPOSE_FILE} (127.0.0.1:{host_port} -> {host_port}{})",
                 effective_alias
                     .as_deref()
                     .map(|a| format!(", network={SHARED_DOCKER_NETWORK}, alias={a}"))
                     .unwrap_or_default()
             ));
-        }
-        "static" => {
-            let df = "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\n";
-            fs::write(release_dir.join(GENERATED_DOCKERFILE), df).map_err(io_err)?;
-            let host_port = req.port.unwrap_or(8080);
-            let compose = generate_compose_for_dockerfile(
-                req.project_slug,
-                GENERATED_DOCKERFILE,
-                host_port,
-                80,
-                false,
-                false,
-                effective_alias.as_deref(),
-            );
-            validate_compose_security(&compose)?;
-            fs::write(release_dir.join(GENERATED_COMPOSE_FILE), compose).map_err(io_err)?;
-            logs.push(format!(
-                "[stage] generated nginx:alpine static bundle (127.0.0.1:{host_port} -> 80{})",
-                effective_alias
-                    .as_deref()
-                    .map(|a| format!(", network={SHARED_DOCKER_NETWORK}, alias={a}"))
-                    .unwrap_or_default()
-            ));
-        }
-        "python" => {
-            if req.run_on_host_build && release_dir.join("pyproject.toml").is_file() {
-                let build_cfg = &policy.config().build;
-                let out = Command::new("systemd-run")
-                    .args([
-                        "--wait",
-                        "--pipe",
-                        "--collect",
-                        "-p",
-                        "DynamicUser=yes",
-                        "-p",
-                        &format!("MemoryMax={}", build_cfg.memory_max),
-                        "-p",
-                        &format!("CPUQuota={}", build_cfg.cpu_quota),
-                        "-p",
-                        &format!("TasksMax={}", build_cfg.tasks_max),
-                        &format!("--working-directory={}", release_dir.display()),
-                        "uv",
-                        "sync",
-                        "--locked",
-                    ])
-                    .output()
-                    .await
-                    .map_err(io_err)?;
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if !out.status.success() {
-                    return Err(RpcError {
-                        code: RpcErrorCode::RuntimeError,
-                        message: format!("constrained build failed: {}", stderr.trim()),
-                    });
-                }
-                if !stdout.trim().is_empty() {
-                    logs.push(stdout.trim().to_owned());
-                }
-            } else {
-                logs.push(
-                    "[stage] python release staged (host build disabled or no pyproject.toml)"
-                        .to_owned(),
-                );
             }
-        }
-        _ => {
-            logs.push("[stage] files release staged".to_owned());
+            "static" => {
+                let df = "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\n";
+                fs::write(release_dir.join(GENERATED_DOCKERFILE), df).map_err(io_err)?;
+                let host_port = req.port.unwrap_or(8080);
+                let compose = generate_compose_for_dockerfile(
+                    req.project_slug,
+                    GENERATED_DOCKERFILE,
+                    host_port,
+                    80,
+                    false,
+                    false,
+                    effective_alias.as_deref(),
+                );
+                validate_compose_security(&compose)?;
+                fs::write(release_dir.join(GENERATED_COMPOSE_FILE), compose).map_err(io_err)?;
+                logs.push(format!(
+                    "[stage] generated nginx:alpine static bundle (127.0.0.1:{host_port} -> 80{})",
+                    effective_alias
+                        .as_deref()
+                        .map(|a| format!(", network={SHARED_DOCKER_NETWORK}, alias={a}"))
+                        .unwrap_or_default()
+                ));
+            }
+            "python" => {
+                if req.run_on_host_build && release_dir.join("pyproject.toml").is_file() {
+                    let build_cfg = &policy.config().build;
+                    let out = Command::new("systemd-run")
+                        .args([
+                            "--wait",
+                            "--pipe",
+                            "--collect",
+                            "-p",
+                            "DynamicUser=yes",
+                            "-p",
+                            &format!("MemoryMax={}", build_cfg.memory_max),
+                            "-p",
+                            &format!("CPUQuota={}", build_cfg.cpu_quota),
+                            "-p",
+                            &format!("TasksMax={}", build_cfg.tasks_max),
+                            &format!("--working-directory={}", release_dir.display()),
+                            "uv",
+                            "sync",
+                            "--locked",
+                        ])
+                        .output()
+                        .await
+                        .map_err(io_err)?;
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !out.status.success() {
+                        return Err(RpcError {
+                            code: RpcErrorCode::RuntimeError,
+                            message: format!("constrained build failed: {}", stderr.trim()),
+                        });
+                    }
+                    if !stdout.trim().is_empty() {
+                        logs.push(stdout.trim().to_owned());
+                    }
+                } else {
+                    logs.push(
+                        "[stage] python release staged (host build disabled or no pyproject.toml)"
+                            .to_owned(),
+                    );
+                }
+            }
+            _ => {
+                logs.push("[stage] files release staged".to_owned());
+            }
         }
     }
 
@@ -606,6 +638,13 @@ fn detect_runtime(
     Ok("files".to_owned())
 }
 
+pub(crate) fn find_active_compose_file(release_dir: &Path) -> Option<String> {
+    if release_dir.join(GENERATED_COMPOSE_FILE).is_file() {
+        return Some(GENERATED_COMPOSE_FILE.to_owned());
+    }
+    find_compose_file(release_dir, None)
+}
+
 fn find_compose_file(release_dir: &Path, explicit: Option<&str>) -> Option<String> {
     if let Some(cf) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(cf.to_owned());
@@ -645,6 +684,125 @@ fn generate_node_dockerfile(release_dir: &Path, port: u16) -> String {
     format!(
         "FROM node:22-alpine\nWORKDIR /app\nCOPY package*.json ./\nRUN if [ -f package-lock.json ]; then npm ci; else npm install; fi\nCOPY . .\n{build_line}ENV PORT={port}\nEXPOSE {port}\nCMD [\"npm\", \"start\"]\n"
     )
+}
+
+/// Generates a multi-part Compose stack (`docker-compose.rustops.yml`) from validated
+/// `ManifestComponent` definitions (build or image services, named volumes, depends_on,
+/// loopback port bindings, and optional `rustops-shared` network with alias on primary).
+pub fn generate_compose_for_components(
+    slug: &str,
+    components: &[ManifestComponent],
+    has_env_file: bool,
+    shared_network_alias: Option<&str>,
+) -> String {
+    let primary_name = components
+        .iter()
+        .find(|c| c.primary)
+        .or_else(|| {
+            ["app", "web", "api"]
+                .iter()
+                .find_map(|pref| components.iter().find(|c| c.name.trim() == *pref))
+        })
+        .map(|c| c.name.trim().to_owned())
+        .unwrap_or_else(|| components[0].name.trim().to_owned());
+
+    let mut named_volumes: Vec<String> = Vec::new();
+    let mut out = String::from("services:\n");
+
+    for comp in components {
+        let name = comp.name.trim();
+        out.push_str(&format!(
+            "  {name}:\n    container_name: rustops-app-{slug}-{name}\n"
+        ));
+        if let Some(img) = comp
+            .image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(&format!("    image: {img}\n"));
+        } else {
+            let ctx = comp
+                .context
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".");
+            let df = comp
+                .dockerfile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Dockerfile");
+            out.push_str(&format!(
+                "    build:\n      context: {ctx}\n      dockerfile: {df}\n"
+            ));
+        }
+        out.push_str("    restart: unless-stopped\n");
+        if let Some(host_port) = comp.port {
+            let cport = comp.container_port.unwrap_or(host_port);
+            out.push_str(&format!(
+                "    ports:\n      - \"127.0.0.1:{host_port}:{cport}\"\n"
+            ));
+            out.push_str(&format!("    environment:\n      - PORT={cport}\n"));
+        }
+        if has_env_file
+            && comp
+                .image
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            out.push_str("    env_file:\n      - .env\n");
+        }
+        if !comp.command.is_empty() {
+            let json_cmd = serde_json::to_string(&comp.command).unwrap_or_else(|_| "[]".to_owned());
+            out.push_str(&format!("    command: {json_cmd}\n"));
+        }
+        if !comp.volumes.is_empty() {
+            out.push_str("    volumes:\n");
+            for v in &comp.volumes {
+                let trimmed = v.trim();
+                if let Some((vol_name, _)) = trimmed.split_once(':')
+                    && !named_volumes.iter().any(|existing| existing == vol_name)
+                {
+                    named_volumes.push(vol_name.to_owned());
+                }
+                out.push_str(&format!("      - \"{trimmed}\"\n"));
+            }
+        }
+        if !comp.depends_on.is_empty() {
+            out.push_str("    depends_on:\n");
+            for dep in &comp.depends_on {
+                out.push_str(&format!("      - {}\n", dep.trim()));
+            }
+        }
+        if let Some(alias) = shared_network_alias {
+            out.push_str("    networks:\n      default: {}\n");
+            if name == primary_name {
+                out.push_str(&format!(
+                    "      {SHARED_DOCKER_NETWORK}:\n        aliases:\n          - {alias}\n"
+                ));
+            } else {
+                out.push_str(&format!("      {SHARED_DOCKER_NETWORK}: {{}}\n"));
+            }
+        }
+    }
+
+    if !named_volumes.is_empty() {
+        out.push_str("\nvolumes:\n");
+        for v in &named_volumes {
+            out.push_str(&format!("  {v}:\n"));
+        }
+    }
+    if shared_network_alias.is_some() {
+        out.push_str(&format!(
+            "\nnetworks:\n  {SHARED_DOCKER_NETWORK}:\n    external: true\n"
+        ));
+    }
+
+    out
 }
 
 fn generate_compose_for_dockerfile(
@@ -937,5 +1095,43 @@ networks:
         // 4-space indentation check
         let four_space = "services:\n    web:\n        image: nginx:alpine\n";
         assert_eq!(extract_compose_services(four_space), vec!["web"]);
+    }
+
+    #[test]
+    fn generates_multi_part_compose_stack_with_volumes_depends_and_shared_alias() {
+        let components = vec![
+            ManifestComponent {
+                name: "api".to_owned(),
+                context: Some("./api".to_owned()),
+                dockerfile: Some("Dockerfile".to_owned()),
+                port: Some(4000),
+                container_port: Some(4000),
+                volumes: vec!["uploads:/data/uploads".to_owned()],
+                depends_on: vec!["redis".to_owned()],
+                primary: true,
+                ..Default::default()
+            },
+            ManifestComponent {
+                name: "worker".to_owned(),
+                context: Some("./api".to_owned()),
+                command: vec!["node".to_owned(), "dist/worker.js".to_owned()],
+                depends_on: vec!["redis".to_owned()],
+                ..Default::default()
+            },
+            ManifestComponent {
+                name: "redis".to_owned(),
+                image: Some("redis:7-alpine".to_owned()),
+                ..Default::default()
+            },
+        ];
+        let yaml = generate_compose_for_components("drive", &components, true, Some("drive"));
+        assert!(validate_compose_security(&yaml).is_ok());
+        assert!(yaml.contains("container_name: rustops-app-drive-api"));
+        assert!(yaml.contains("127.0.0.1:4000:4000"));
+        assert!(yaml.contains("image: redis:7-alpine"));
+        assert!(yaml.contains("command: [\"node\",\"dist/worker.js\"]"));
+        assert!(yaml.contains("volumes:\n  uploads:\n"));
+        assert!(yaml.contains("aliases:\n          - drive\n"));
+        assert!(yaml.contains("networks:\n  rustops-shared:\n    external: true\n"));
     }
 }

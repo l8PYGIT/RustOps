@@ -259,6 +259,99 @@
   overscroll-behavior-x: contain;
 }
 
+.visually-hidden {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  white-space: nowrap;
+}
+
+/* Native <dialog> modal — top-layer scroll containment + Emil scale(0.95) entry */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background-color: var(--backdrop);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  opacity: 1;
+  transition: opacity 180ms var(--ease-out);
+}
+
+dialog.ro-modal {
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 0.875rem;
+  background-color: var(--surface);
+  color: var(--text);
+  max-width: min(40rem, calc(100vw - 1.5rem));
+  width: 100%;
+  max-height: min(88dvh, 48rem);
+  overflow: hidden;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  transform-origin: center;
+}
+
+dialog.ro-modal[open] {
+  display: flex;
+  flex-direction: column;
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity 200ms var(--ease-out),
+    transform 200ms var(--ease-out);
+}
+
+@starting-style {
+  dialog.ro-modal[open] {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  dialog.ro-modal[open]::backdrop {
+    opacity: 0;
+  }
+}
+
+.choice-card {
+  border: 1px solid var(--border);
+  background-color: var(--bg);
+  border-radius: 0.75rem;
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease,
+    transform 150ms var(--ease-out);
+}
+
+.choice-card[data-selected="true"] {
+  border-color: var(--accent);
+  background-color: var(--accent-soft);
+}
+
+.choice-card:active {
+  transform: scale(0.985);
+}
+
+.choice-card:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .choice-card:not([data-selected="true"]):hover {
+    border-color: var(--muted);
+    background-color: var(--surface-elevated);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-pulse {
     animation: none !important;
@@ -269,7 +362,9 @@
   .nav-link,
   .meter-fill,
   .drawer-panel,
-  .drawer-backdrop {
+  .drawer-backdrop,
+  .choice-card,
+  dialog.ro-modal[open] {
     transition-property: background-color, border-color, color, opacity;
     transition-duration: 120ms;
     transition-timing-function: ease;
@@ -277,7 +372,8 @@
 
   .btn-primary:active:not(:disabled),
   .btn-secondary:active:not(:disabled),
-  .nav-link:active {
+  .nav-link:active,
+  .choice-card:active {
     transform: none;
   }
 }

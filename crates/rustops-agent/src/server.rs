@@ -227,6 +227,10 @@ async fn process_request(
     let max_timeout = match &req.operation {
         AgentOperation::StageRelease { .. }
         | AgentOperation::ProvisionPostgres { .. }
+        | AgentOperation::EnsureSharedPostgres
+        | AgentOperation::BackupPostgresDatabase { .. }
+        | AgentOperation::RestorePostgresDatabase { .. }
+        | AgentOperation::RunProjectCommand { .. }
         | AgentOperation::ActivateRelease { .. }
         | AgentOperation::SelfUpdate { .. }
         | AgentOperation::IssueCertbotCert { .. }
@@ -391,6 +395,7 @@ async fn dispatch_operation(
             shared_network,
             network_alias,
             compose_service,
+            components,
         } => {
             let engine = {
                 let guard = policy.read().expect("policy lock poisoned");
@@ -410,6 +415,7 @@ async fn dispatch_operation(
                     shared_network,
                     network_alias: network_alias.as_deref(),
                     compose_service: compose_service.as_deref(),
+                    components: &components,
                 },
             )
             .await?;
@@ -425,6 +431,7 @@ async fn dispatch_operation(
             db_name,
             db_user,
             db_password,
+            mode,
         } => {
             let engine = {
                 let guard = policy.read().expect("policy lock poisoned");
@@ -437,6 +444,7 @@ async fn dispatch_operation(
                     db_name: &db_name,
                     db_user: &db_user,
                     db_password: &db_password,
+                    mode,
                 },
             )
             .await?;
@@ -448,6 +456,82 @@ async fn dispatch_operation(
                 created_server: out.created_server,
                 created_database: out.created_database,
                 detail: out.detail,
+            })
+        }
+        AgentOperation::InfraSnapshot => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let snap = crate::infra::inspect_infra_snapshot(&engine).await?;
+            Ok(AgentResponse::InfraSnapshot(snap))
+        }
+        AgentOperation::EnsureSharedPostgres => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let snap = crate::infra::ensure_shared_postgres_server(&engine).await?;
+            Ok(AgentResponse::InfraSnapshot(snap))
+        }
+        AgentOperation::BackupPostgresDatabase {
+            container_name,
+            db_name,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let info =
+                crate::infra::backup_postgres_database(&engine, &container_name, &db_name).await?;
+            Ok(AgentResponse::PostgresBackupCreated(info))
+        }
+        AgentOperation::RestorePostgresDatabase {
+            container_name,
+            db_name,
+            backup_filename,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let detail = crate::infra::restore_postgres_database(
+                &engine,
+                &container_name,
+                &db_name,
+                &backup_filename,
+            )
+            .await?;
+            Ok(AgentResponse::PostgresRestored {
+                container_name,
+                db_name,
+                backup_filename,
+                detail,
+            })
+        }
+        AgentOperation::RunProjectCommand {
+            project_slug,
+            service,
+            command,
+            timeout_secs,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let out = crate::infra::run_project_command(
+                &engine,
+                &project_slug,
+                service.as_deref(),
+                &command,
+                timeout_secs,
+            )
+            .await?;
+            Ok(AgentResponse::ProjectCommandResult {
+                exit_code: out.exit_code,
+                stdout: out.stdout,
+                stderr: out.stderr,
+                service: out.service,
             })
         }
         AgentOperation::ActivateRelease {

@@ -29,16 +29,18 @@
     type RemoteRepoView,
     type SseSubscribe,
   } from '../lib/api';
+  import StackBuilderPanel from '../lib/StackBuilderPanel.svelte';
 
   interface Props {
     subscribeSse: SseSubscribe;
     onOpenCredentials?: () => void;
+    onOpenDatabases?: () => void;
   }
 
-  let { subscribeSse, onOpenCredentials }: Props = $props();
+  let { subscribeSse, onOpenCredentials, onOpenDatabases }: Props = $props();
 
   type ViewState = 'loading' | 'error' | 'empty' | 'synced';
-  type DetailTab = 'deployments' | 'env' | 'git' | 'domains';
+  type DetailTab = 'deployments' | 'stack' | 'env' | 'git' | 'domains';
 
   let viewState = $state<ViewState>('loading');
   let projects = $state<ProjectView[]>([]);
@@ -783,6 +785,13 @@
       <div class="flex flex-wrap gap-1.5 border-b pb-2" role="tablist" aria-label="Project sections">
         {#each [
           { id: 'deployments', label: `Deployments (${detail.deployments.length})` },
+          {
+            id: 'stack',
+            label:
+              detail.project.stack_services.length > 0
+                ? `Database & Stack (${detail.project.stack_services.length})`
+                : 'Database & Stack',
+          },
           { id: 'env', label: `Environment (${detail.secrets.length})` },
           { id: 'git', label: 'Git & Webhook' },
           { id: 'domains', label: `Domains (${detail.domains.length})` },
@@ -882,6 +891,20 @@
             {/each}
           </div>
         {/if}
+      {:else if activeTab === 'stack'}
+        <StackBuilderPanel
+          project={detail.project}
+          {onOpenDatabases}
+          onProjectUpdated={(next, note) => {
+            if (detail) {
+              detail = { ...detail, project: next };
+            }
+            if (note) {
+              feedback = { kind: 'ok', text: note };
+            }
+            void openProject(next.slug, true);
+          }}
+        />
       {:else if activeTab === 'env'}
         <div class="space-y-4">
           <div class="panel-card p-4 flex flex-wrap items-center gap-3 text-xs">

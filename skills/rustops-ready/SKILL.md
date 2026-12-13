@@ -7,9 +7,9 @@ description: Prepare, audit, and adapt any software project (Node.js, Vite/SPA, 
 
 ## Overview
 
-Prepare any repository so it passes every RustOps security gate, declares its port, default subdomain, proxy options, shared internal networking, managed PostgreSQL service, healthcheck, runtime, and required secrets in **`rustops.toml`**, builds predictably on constrained Linux VPS hosts (e.g. 2 vCPU / 3.7 GiB RAM), persists state safely across immutable releases, and automatically provisions HTTPS subdomains behind RustOps's loopback + Nginx Manager architecture (`v1.8+`).
+Prepare any repository so it passes every RustOps security gate, declares its port, default subdomain, proxy options, shared internal networking, managed PostgreSQL service (shared or dedicated), multi-part `[[components]]` stacks, post-deploy `migrate_command`, healthcheck, runtime, and required secrets in **`rustops.toml`**, builds predictably on constrained Linux VPS hosts (e.g. 2 vCPU / 3.7 GiB RAM), persists state safely across immutable releases, and automatically provisions HTTPS subdomains behind RustOps's loopback + Nginx Manager architecture (`v1.9+`).
 
-## How RustOps Deploys a Repository (`v1.8+`)
+## How RustOps Deploys a Repository (`v1.9+`)
 
 1. `rustops-server` shallow-clones the configured branch into `/var/lib/rustops/staging/<slug>/<release_id>` using the project's attached **Saved Credential** (GitHub/GitLab repos can be imported directly from the **Projects → + New Project** repo picker).
 2. `rustops-server` runs a **pre-deploy secret scan** on the cloned tree. Any leaked `.env`, private key, or API token **blocks the deploy**.
@@ -77,9 +77,10 @@ service = "app"          # optional primary service name in compose.yml that rec
 
 [services]
 postgres = true          # optional: auto-provision isolated DB + user on shared `rustops-postgres` and inject DATABASE_URL
-# Or customize env key:
+# Or choose dedicated per-project Postgres container (`rustops-pg-<slug>`) or custom env key:
 # [services.postgres]
 # enabled = true
+# mode = "shared"        # "shared" (default) | "dedicated"
 # env = "PRIMARY_DB_URL"
 
 [env]
@@ -93,6 +94,28 @@ timeout_secs = 5         # 1..30s
 
 [deployment]
 rollback_on_failure = true
+migrate_command = "npx prisma migrate deploy" # optional: runs inside primary container after activate
+
+# Optional multi-part Compose-like stack (generates docker-compose.rustops.yml automatically):
+# [[components]]
+# name = "api"
+# context = "./api"
+# dockerfile = "Dockerfile"
+# port = 4000
+# container_port = 4000
+# volumes = ["uploads:/data/uploads"]
+# depends_on = ["redis"]
+# primary = true
+#
+# [[components]]
+# name = "worker"
+# context = "./api"
+# command = ["node", "dist/worker.js"]
+# depends_on = ["redis"]
+#
+# [[components]]
+# name = "redis"
+# image = "redis:7-alpine"
 ```
 
 - **Subdomain rule:** `[network].subdomain` MUST be a single lowercase DNS label (`a-z`, `0-9`, `-`, no dots like `evil.other.com`). RustOps automatically combines it with the server's configured `base_domain` (e.g. `subdomain = "pay"` + `base_domain = "l8py.com"` → `https://pay.l8py.com`). If omitted, RustOps uses the project's slug.
@@ -152,15 +175,15 @@ CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
 ```
 - For **stateful bots / SQLite apps**: add `compose.yml` with a named volume (`bot_data:/data`) and `env_file: [".env"]`, and set `DATABASE_PATH=/data/app.db`.
 
-#### D. PostgreSQL & Inter-Project Communication (`v1.8+`)
-- **Do NOT spin up a separate `postgres` container per project** in `compose.yml` on constrained VPS hosts. Instead, set `[services] postgres = true` in `rustops.toml` (and make sure the app reads `DATABASE_URL` and includes `env_file: [".env"]` in `compose.yml` if using custom Compose):
-  - RustOps runs a single memory-tuned `rustops-postgres` (`postgres:16-alpine`) on `rustops-shared` (volume `rustops_shared_pgdata`, no host port conflict).
-  - Each project automatically gets its own isolated database and role (`app_<slug>_<6hex>`) with `REVOKE ALL FROM PUBLIC`, and `DATABASE_URL` is encrypted in project secrets and injected automatically before `[env].required` checks.
-  - To customize the injected variable name, use `[services.postgres]` with `enabled = true` and `env = "PRIMARY_DB_URL"`.
-  - To override with an external database (e.g. Supabase/Neon/RDS), manually set `DATABASE_URL` in **Project → Environment** — RustOps detects non-managed URLs and skips managed provisioning.
-- **For projects that call each other over internal API (e.g. `self` ↔ `drive`):**
-  - Set `[network] shared_network = true` and optional `alias = "drive"` (must be a single lowercase DNS label, not reserved like `postgres`/`localhost`/`rustops-*`, and cannot collide with another project's slug).
-  - For multi-service `compose.yml` stacks, set `[compose] service = "api"` to choose which container receives the project's DNS alias (defaults to `app`, `web`, `api`, or the first service; all services in the stack still join `rustops-shared` while keeping their `default` intra-stack network).
+#### D. PostgreSQL, Migrations & Multi-Part Stacks (`v1.9+`)
+- **Shared vs Dedicated PostgreSQL:** On constrained VPS hosts, default to `[services] postgres = true` (`mode = "shared"` — single memory-tuned `rustops-postgres` on `rustops-shared`, isolated DB/role `app_<slug>_<6hex>` with `REVOKE ALL FROM PUBLIC`). When a project needs its own isolated Postgres container and volume, use `[services.postgres] mode = "dedicated"` (boots `rustops-pg-<slug>` with `rustops_pg_<slug>` volume) or pick **Dedicated PostgreSQL** in the project's **Database & Stack → Database Wizard**.
+  - To customize the injected variable name, set `env = "PRIMARY_DB_URL"`.
+  - To override with an external database (Supabase/Neon/RDS), set `DATABASE_URL` in **Project → Environment** (or select **External** in the Database Wizard).
+  - Manage all managed databases, run `pg_dump` backups/downloads/restores, and inspect `rustops-shared` DNS members from **Infrastructure → Databases** (`/databases`).
+- **Migrations:** Set `[deployment] migrate_command = "..."` (or configure it in **Database & Stack → Database Wizard**) so schema migrations run automatically inside the primary app container right after activation, and can be triggered on-demand via **Run Migration Now**.
+- **Multi-part projects (Compose-like):** Either ship a `compose.yml`, declare `[[components]]` in `rustops.toml` (build context/dockerfile or prebuilt `image`, loopback `port`/`container_port`, `command`, named `volumes` only, `depends_on`, `primary = true`), or configure them visually in **Project → Database & Stack → Multi-Part Stack Builder**.
+- **Inter-project communication (`self` ↔ `drive`):**
+  - Set `[network] shared_network = true` and optional `alias = "drive"` (single lowercase DNS label; reserved names like `postgres`/`localhost`/`rustops-*` and sibling slug collisions are blocked).
   - Sibling projects call each other directly over private Docker DNS using the **container port**, e.g. `http://drive:4000` — zero Nginx/internet round-trip.
 
 #### E. Always Add `.dockerignore` and `.env.example`

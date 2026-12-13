@@ -15,8 +15,9 @@ pub use discovery::{
 pub use domain::{JobState, Ownership, ParseDomainEnumError, Runtime, ServiceStatus};
 pub use framing::{FramingError, read_frame, write_frame};
 pub use manifest::{
-    HealthcheckKind, ManifestError, ManifestServices, PostgresServiceSpec, ProjectManifest,
-    SHARED_DOCKER_NETWORK, SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, validate_network_alias,
+    HealthcheckKind, ManifestComponent, ManifestError, ManifestServices, PostgresMode,
+    PostgresServiceSpec, ProjectManifest, SHARED_DOCKER_NETWORK, SHARED_POSTGRES_HOST,
+    SHARED_POSTGRES_PORT, validate_manifest_components, validate_network_alias,
     validate_ssrf_safe_healthcheck,
 };
 pub use policy::{
@@ -24,11 +25,12 @@ pub use policy::{
     PolicyParseError, ProtectedPolicyConfig, RpcPolicyConfig,
 };
 pub use rpc::{
-    AgentOperation, AgentResponse, CertbotCertInfo, HostInfoSnapshot, LegacyNginxFile,
-    LegacyNginxSite, LogEntry, NginxSiteSpec, NginxSslMode, OperationState, OperationStatusView,
-    PolicySummaryView, RpcError, RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope,
-    ServiceActionKind, ServiceLogsPage, ServiceMetrics, SystemOptimizeReport,
-    SystemOptimizeRequest,
+    AgentOperation, AgentResponse, CertbotCertInfo, HostInfoSnapshot, InfraSnapshot,
+    LegacyNginxFile, LegacyNginxSite, LogEntry, NginxSiteSpec, NginxSslMode, OperationState,
+    OperationStatusView, PolicySummaryView, PostgresBackupInfo, PostgresDatabaseInfo,
+    PostgresServerStatus, RpcError, RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope,
+    ServiceActionKind, ServiceLogsPage, ServiceMetrics, SharedNetworkMember, SharedNetworkStatus,
+    SystemOptimizeReport, SystemOptimizeRequest,
 };
 pub use supervisor::{
     SupervisorActionKind, SupervisorActionResult, SupervisorConfigFile,

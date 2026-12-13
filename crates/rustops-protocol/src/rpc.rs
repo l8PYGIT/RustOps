@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::discovery::{DiscoverySnapshot, ProjectDirSummary};
 use crate::domain::{Runtime, ServiceStatus};
-use crate::manifest::HealthcheckKind;
+use crate::manifest::{HealthcheckKind, ManifestComponent, PostgresMode};
 use crate::supervisor::{
     SupervisorActionKind, SupervisorActionResult, SupervisorConfigFile,
     SupervisorConfigFileSummary, SupervisorLogChunk, SupervisorLogStream, SupervisorSnapshot,
@@ -130,12 +130,35 @@ pub enum AgentOperation {
         network_alias: Option<String>,
         #[serde(default)]
         compose_service: Option<String>,
+        #[serde(default)]
+        components: Vec<ManifestComponent>,
     },
     ProvisionPostgres {
         project_slug: String,
         db_name: String,
         db_user: String,
         db_password: String,
+        #[serde(default)]
+        mode: PostgresMode,
+    },
+    InfraSnapshot,
+    EnsureSharedPostgres,
+    BackupPostgresDatabase {
+        container_name: String,
+        db_name: String,
+    },
+    RestorePostgresDatabase {
+        container_name: String,
+        db_name: String,
+        backup_filename: String,
+    },
+    RunProjectCommand {
+        project_slug: String,
+        #[serde(default)]
+        service: Option<String>,
+        command: String,
+        #[serde(default)]
+        timeout_secs: Option<u32>,
     },
     ActivateRelease {
         project_slug: String,
@@ -422,6 +445,20 @@ pub enum AgentResponse {
         created_database: bool,
         detail: String,
     },
+    InfraSnapshot(InfraSnapshot),
+    PostgresBackupCreated(PostgresBackupInfo),
+    PostgresRestored {
+        container_name: String,
+        db_name: String,
+        backup_filename: String,
+        detail: String,
+    },
+    ProjectCommandResult {
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+        service: String,
+    },
     ReleaseActivated {
         active_symlink: String,
         release_path: String,
@@ -490,6 +527,68 @@ pub enum AgentResponse {
         filename: String,
         path: String,
     },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedNetworkMember {
+    pub container_id: String,
+    pub container_name: String,
+    pub ipv4: Option<String>,
+    pub aliases: Vec<String>,
+    pub project_slug: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedNetworkStatus {
+    pub name: String,
+    pub exists: bool,
+    pub subnet: Option<String>,
+    pub gateway: Option<String>,
+    pub members: Vec<SharedNetworkMember>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresDatabaseInfo {
+    pub name: String,
+    pub owner: String,
+    pub size_bytes: u64,
+    pub active_connections: u32,
+    pub container_name: String,
+    pub mode: PostgresMode,
+    pub project_slug: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresServerStatus {
+    pub container_name: String,
+    pub host: String,
+    pub port: u16,
+    pub mode: PostgresMode,
+    pub running: bool,
+    pub image: Option<String>,
+    pub volume: String,
+    pub project_slug: Option<String>,
+    pub databases: Vec<PostgresDatabaseInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresBackupInfo {
+    pub filename: String,
+    pub db_name: String,
+    pub container_name: String,
+    pub size_bytes: u64,
+    pub sha256_hex: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InfraSnapshot {
+    pub network: SharedNetworkStatus,
+    pub shared_postgres: PostgresServerStatus,
+    pub dedicated_postgres: Vec<PostgresServerStatus>,
+    pub backups: Vec<PostgresBackupInfo>,
+    pub backup_dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
