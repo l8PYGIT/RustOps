@@ -7,7 +7,7 @@ use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use rustops_protocol::{
     AgentOperation, AgentResponse, HostInfoSnapshot, PROTOCOL_VERSION, PolicySummaryView, RpcError,
-    RpcErrorCode, RpcRequestEnvelope,
+    RpcErrorCode, RpcRequestEnvelope, SystemOptimizeRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -16,6 +16,7 @@ use tokio::process::Command;
 use crate::api::services::map_rpc_error;
 use crate::auth::Actor;
 use crate::db::{AuditRepo, HostRepo, NewAuditEntry, NewJob, now_rfc3339};
+use crate::events::EVENT_HOST_METRICS;
 
 use super::{ApiError, AppState, RequestId, publish_audit_event};
 
@@ -149,6 +150,115 @@ pub async fn apply_update(
         other => Err(ApiError::internal(
             req_id,
             format!("unexpected response to SelfUpdate: {other:?}"),
+        )),
+    }
+}
+
+pub async fn optimize_system(
+    actor: Actor,
+    State(state): State<Arc<AppState>>,
+    Extension(RequestId(req_id)): Extension<RequestId>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let payload: SystemOptimizeRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        SystemOptimizeRequest {
+            drop_caches: true,
+            clear_swap: true,
+            vacuum_journal: true,
+            target_swap_mb: None,
+            swappiness: None,
+        }
+    } else {
+        serde_json::from_slice(&body).map_err(|err| {
+            ApiError::bad_request(&req_id, format!("invalid JSON request body: {err}"))
+        })?
+    };
+
+    if let Some(mb) = payload.target_swap_mb
+        && mb != 0
+        && !(512..=16_384).contains(&mb)
+    {
+        return Err(ApiError::bad_request(
+            &req_id,
+            "target_swap_mb must be 0 (disable) or between 512 and 16384 MiB",
+        ));
+    }
+    if let Some(sw) = payload.swappiness
+        && sw > 100
+    {
+        return Err(ApiError::bad_request(
+            &req_id,
+            "swappiness must be between 0 and 100",
+        ));
+    }
+
+    let resp = state
+        .agent
+        .call(RpcRequestEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: req_id.clone(),
+            actor: actor.audit_actor(),
+            timeout_secs: Some(180),
+            operation: AgentOperation::OptimizeSystem(payload),
+        })
+        .await
+        .map_err(|err| map_rpc_error(err, &req_id))?;
+
+    match resp {
+        AgentResponse::SystemOptimized(report) => {
+            let _ = HostRepo::upsert_host_snapshot(&state.db.writer, &report.after).await;
+            let now = now_rfc3339();
+            state.events.publish(
+                EVENT_HOST_METRICS,
+                json!({
+                    "host": report.after,
+                    "last_seen_at": now,
+                }),
+            );
+
+            let ram_reclaimed_bytes = report
+                .after
+                .mem_available_bytes
+                .saturating_sub(report.before.mem_available_bytes);
+            let swap_freed_bytes = report
+                .before
+                .swap_used_bytes
+                .saturating_sub(report.after.swap_used_bytes);
+
+            if let Ok(audit) = AuditRepo::record(
+                &state.db.writer,
+                NewAuditEntry {
+                    actor: actor.audit_actor(),
+                    actor_type: actor.actor_type().to_owned(),
+                    action: "system.optimize".to_owned(),
+                    target_type: Some("host".to_owned()),
+                    target_id: Some(report.after.hostname.clone()),
+                    result: "ok".to_owned(),
+                    request_id: req_id,
+                    details_json: json!({
+                        "actions": report.actions,
+                        "warnings": report.warnings,
+                        "ram_reclaimed_bytes": ram_reclaimed_bytes,
+                        "swap_freed_bytes": swap_freed_bytes,
+                        "swap_total_bytes": report.after.swap_total_bytes,
+                        "swappiness": report.swappiness,
+                    }),
+                },
+            )
+            .await
+            {
+                publish_audit_event(&state.events, &audit);
+            }
+
+            Ok(Json(json!({
+                "report": report,
+                "ram_reclaimed_bytes": ram_reclaimed_bytes,
+                "swap_freed_bytes": swap_freed_bytes,
+            })))
+        }
+        other => Err(ApiError::internal(
+            req_id,
+            format!("unexpected response to OptimizeSystem: {other:?}"),
         )),
     }
 }

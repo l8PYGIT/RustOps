@@ -3,6 +3,7 @@ pub mod discovery;
 pub mod host;
 pub mod nginx;
 pub mod ops;
+pub mod optimize;
 pub mod policy_engine;
 pub mod runtime;
 pub mod server;

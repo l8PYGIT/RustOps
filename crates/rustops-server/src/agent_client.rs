@@ -515,6 +515,39 @@ impl AgentClient for FakeAgentClient {
                 certbot_available: true,
                 detail: "fake certbot ok".to_owned(),
             }),
+            AgentOperation::OptimizeSystem(opt) => {
+                let before = guard.host_info.clone();
+                let mut after = before.clone();
+                let mut actions = Vec::new();
+                if opt.drop_caches {
+                    after.mem_available_bytes = after
+                        .mem_available_bytes
+                        .saturating_add(128 * 1024 * 1024)
+                        .min(after.mem_total_bytes);
+                    actions.push("Synced disk buffers and reclaimed RAM page cache".to_owned());
+                }
+                if let Some(mb) = opt.target_swap_mb {
+                    after.swap_total_bytes = u64::from(mb) * 1024 * 1024;
+                    after.swap_used_bytes = 0;
+                    actions.push(format!("Configured {mb} MiB /swapfile"));
+                } else if opt.clear_swap {
+                    after.swap_used_bytes = 0;
+                    actions.push("Flushed active swap back into RAM".to_owned());
+                }
+                if opt.vacuum_journal {
+                    actions.push("Journal cleanup completed (100 MiB cap)".to_owned());
+                }
+                guard.host_info = after.clone();
+                Ok(AgentResponse::SystemOptimized(
+                    rustops_protocol::SystemOptimizeReport {
+                        before,
+                        after,
+                        actions,
+                        warnings: vec![],
+                        swappiness: opt.swappiness.or(Some(10)),
+                    },
+                ))
+            }
             AgentOperation::SelfUpdate { target_tag } => Ok(AgentResponse::SelfUpdateApplied {
                 target_tag: target_tag.clone(),
                 restarted: false,

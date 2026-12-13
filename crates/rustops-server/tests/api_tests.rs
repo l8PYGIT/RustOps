@@ -1068,3 +1068,55 @@ async fn init_admin_cli_creates_admin_and_rejects_short_or_duplicate() {
     let (audits, _) = AuditRepo::list(&db.reader, 10, 0).await.unwrap();
     assert!(audits.iter().any(|a| a.action == "admin.init"));
 }
+
+#[tokio::test]
+async fn system_optimize_validates_bounds_and_records_audit() {
+    use rustops_server::auth::PeerInfo;
+
+    let (_dir, state, _agent) = setup_app().await;
+    let app = build_router(state.clone());
+
+    // Invalid swap size (< 512 MiB and != 0) rejected 400
+    let mut bad_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/system/optimize")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "target_swap_mb": 64 }).to_string()))
+        .unwrap();
+    bad_req
+        .extensions_mut()
+        .insert(PeerInfo::UnixCli { uid: 0 });
+    assert_eq!(
+        app.clone().oneshot(bad_req).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Valid optimize + 2 GiB swap resize + swappiness 10 succeeds & audits
+    let mut ok_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/system/optimize")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "drop_caches": true,
+                "clear_swap": true,
+                "vacuum_journal": true,
+                "target_swap_mb": 2048,
+                "swappiness": 10
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    ok_req.extensions_mut().insert(PeerInfo::UnixCli { uid: 0 });
+    let resp = app.oneshot(ok_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(
+        body["report"]["after"]["swap_total_bytes"],
+        2048u64 * 1024 * 1024
+    );
+    assert_eq!(body["report"]["swappiness"], 10);
+
+    let (audits, _) = AuditRepo::list(&state.db.reader, 10, 0).await.unwrap();
+    assert!(audits.iter().any(|a| a.action == "system.optimize"));
+}

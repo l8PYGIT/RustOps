@@ -50,6 +50,28 @@ export interface SystemCheckResponse {
   job_id: string;
 }
 
+export interface SystemOptimizePayload {
+  drop_caches?: boolean;
+  clear_swap?: boolean;
+  vacuum_journal?: boolean;
+  target_swap_mb?: number | null;
+  swappiness?: number | null;
+}
+
+export interface SystemOptimizeReport {
+  before: HostInfoSnapshot;
+  after: HostInfoSnapshot;
+  actions: string[];
+  warnings: string[];
+  swappiness: number | null;
+}
+
+export interface SystemOptimizeResponse {
+  report: SystemOptimizeReport;
+  ram_reclaimed_bytes: number;
+  swap_freed_bytes: number;
+}
+
 export interface UpdateCheckResponse {
   current_version: string;
   latest_version: string;
@@ -315,6 +337,15 @@ export async function runSystemCheck(idempotencyKey?: string): Promise<SystemChe
   return apiFetch<SystemCheckResponse>('/api/v1/system/check', {
     method: 'POST',
     body: JSON.stringify(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+  });
+}
+
+export async function optimizeSystem(
+  payload: SystemOptimizePayload = {},
+): Promise<SystemOptimizeResponse> {
+  return apiFetch<SystemOptimizeResponse>('/api/v1/system/optimize', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 

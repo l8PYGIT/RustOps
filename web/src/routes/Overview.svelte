@@ -12,10 +12,12 @@
     formatUptime,
     getSystemInfo,
     isAbortError,
+    optimizeSystem,
     runSystemCheck,
     type HostInfoSnapshot,
     type SseSubscribe,
     type SystemInfoResponse,
+    type SystemOptimizeResponse,
     type UpdateCheckResponse,
   } from '../lib/api';
 
@@ -48,6 +50,16 @@
 
   let checking = $state(false);
   let checkMessage = $state<{ kind: 'ok' | 'err'; text: string; jobId?: string } | null>(null);
+
+  let optimizing = $state(false);
+  let optDropCaches = $state(true);
+  let optClearSwap = $state(true);
+  let optVacuumJournal = $state(true);
+  let optSwapMb = $state<string>('');
+  let optSwappiness = $state<string>('');
+  let confirmSwapChange = $state(false);
+  let optimizeResult = $state<SystemOptimizeResponse | null>(null);
+  let optimizeError = $state<string | null>(null);
 
   let localUpdateInfo = $state<UpdateCheckResponse | null>(null);
   let effectiveUpdate = $derived(localUpdateInfo ?? updateInfo);
@@ -161,6 +173,70 @@
     }
   }
 
+  async function handleQuickOptimize() {
+    if (optimizing) return;
+    optimizing = true;
+    optimizeError = null;
+    confirmSwapChange = false;
+    try {
+      const res = await optimizeSystem({
+        drop_caches: optDropCaches,
+        clear_swap: optClearSwap,
+        vacuum_journal: optVacuumJournal,
+      });
+      optimizeResult = res;
+      if (info) {
+        info = {
+          ...info,
+          host: res.report.after,
+          last_seen_at: new Date().toISOString(),
+        };
+      }
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) return;
+      optimizeError = err instanceof Error ? err.message : 'System optimization failed.';
+    } finally {
+      optimizing = false;
+    }
+  }
+
+  async function handleApplySwapAndVm() {
+    if (optimizing) return;
+    const swapVal = optSwapMb !== '' ? Number.parseInt(optSwapMb, 10) : null;
+    const swappinessVal = optSwappiness !== '' ? Number.parseInt(optSwappiness, 10) : null;
+    if (swapVal === null && swappinessVal === null) {
+      optimizeError = 'Select a Swap File size or Swappiness value first.';
+      return;
+    }
+    optimizing = true;
+    optimizeError = null;
+    confirmSwapChange = false;
+    try {
+      const res = await optimizeSystem({
+        drop_caches: true,
+        clear_swap: false,
+        vacuum_journal: false,
+        target_swap_mb: swapVal,
+        swappiness: swappinessVal,
+      });
+      optimizeResult = res;
+      optSwapMb = '';
+      optSwappiness = '';
+      if (info) {
+        info = {
+          ...info,
+          host: res.report.after,
+          last_seen_at: new Date().toISOString(),
+        };
+      }
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) return;
+      optimizeError = err instanceof Error ? err.message : 'Failed to apply swap/VM settings.';
+    } finally {
+      optimizing = false;
+    }
+  }
+
   async function handleRunSystemCheck() {
     if (checking) return;
     checking = true;
@@ -265,6 +341,14 @@
         disabled={viewState === 'loading'}
       >
         Refresh
+      </button>
+      <button
+        type="button"
+        class="btn-secondary rounded-md px-3 py-2 text-xs font-medium disabled:opacity-60"
+        onclick={handleQuickOptimize}
+        disabled={optimizing || !info?.agent.connected}
+      >
+        {optimizing ? 'Optimizing…' : 'Optimize RAM & Swap'}
       </button>
       <button
         type="button"
@@ -564,6 +648,160 @@
             {formatBytes(Math.max(0, host.disk_root_total_bytes - host.disk_root_used_bytes))} free
           </div>
         </div>
+      </div>
+
+      <!-- System Optimizer Card -->
+      <div class="panel-card p-5 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-sm font-semibold">System Optimizer (RAM, Swap & Journal)</h2>
+            <p class="text-xs mt-0.5" style="color: var(--muted);">
+              Reclaim Linux page caches, safely drain swap into RAM (OOM-guarded), or create/resize <code class="mono-tabular">/swapfile</code>.
+            </p>
+          </div>
+          <button
+            type="button"
+            class="btn-primary rounded-md px-3.5 py-1.5 text-xs font-medium disabled:opacity-60"
+            onclick={handleQuickOptimize}
+            disabled={optimizing || !info.agent.connected || (!optDropCaches && !optClearSwap && !optVacuumJournal)}
+          >
+            {optimizing ? 'Optimizing…' : 'Optimize Now'}
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-5 text-xs">
+          <label class="inline-flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" bind:checked={optDropCaches} />
+            <span>Reclaim RAM page cache</span>
+          </label>
+          <label class="inline-flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" bind:checked={optClearSwap} />
+            <span>Flush Swap to RAM (OOM-safe)</span>
+          </label>
+          <label class="inline-flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" bind:checked={optVacuumJournal} />
+            <span>Trim Journal logs (100 MiB cap)</span>
+          </label>
+        </div>
+
+        <div class="border-t pt-4 grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+          <div>
+            <label for="opt-swap-size" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+              Swap File Size (<code class="mono-tabular">/swapfile</code>)
+            </label>
+            <select
+              id="opt-swap-size"
+              bind:value={optSwapMb}
+              onchange={() => (confirmSwapChange = false)}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
+              style="background-color: var(--bg); color: var(--text);"
+            >
+              <option value="">Keep current ({host.swap_total_bytes > 0 ? formatBytes(host.swap_total_bytes) : 'None'})</option>
+              <option value="1024">1 GiB (1024 MiB)</option>
+              <option value="2048">2 GiB (2048 MiB — Recommended for 2-4G VPS)</option>
+              <option value="4096">4 GiB (4096 MiB — Heavy Docker builds)</option>
+              <option value="8192">8 GiB (8192 MiB)</option>
+              <option value="0">Disable &amp; remove /swapfile</option>
+            </select>
+          </div>
+
+          <div>
+            <label for="opt-swappiness" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+              Swappiness (<code class="mono-tabular">vm.swappiness</code>)
+            </label>
+            <select
+              id="opt-swappiness"
+              bind:value={optSwappiness}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
+              style="background-color: var(--bg); color: var(--text);"
+            >
+              <option value="">Keep current</option>
+              <option value="10">10 — Server Recommended (prefer RAM)</option>
+              <option value="30">30 — Balanced</option>
+              <option value="60">60 — Ubuntu Default</option>
+            </select>
+          </div>
+
+          <div class="flex items-center gap-2">
+            {#if optSwapMb !== '' && !confirmSwapChange}
+              <button
+                type="button"
+                class="btn-secondary w-full rounded-md px-3 py-2 text-xs font-medium disabled:opacity-60"
+                onclick={() => (confirmSwapChange = true)}
+                disabled={optimizing || !info.agent.connected}
+              >
+                Apply Swap &amp; VM Settings
+              </button>
+            {:else if confirmSwapChange}
+              <button
+                type="button"
+                class="btn-primary flex-1 rounded-md px-3 py-2 text-xs font-medium disabled:opacity-60"
+                onclick={handleApplySwapAndVm}
+                disabled={optimizing}
+              >
+                {optimizing ? 'Applying…' : 'Confirm Swap Change'}
+              </button>
+              <button
+                type="button"
+                class="btn-secondary rounded-md px-2.5 py-2 text-xs font-medium"
+                onclick={() => (confirmSwapChange = false)}
+                disabled={optimizing}
+              >
+                Cancel
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="btn-secondary w-full rounded-md px-3 py-2 text-xs font-medium disabled:opacity-60"
+                onclick={handleApplySwapAndVm}
+                disabled={optimizing || !info.agent.connected || (optSwapMb === '' && optSwappiness === '')}
+              >
+                {optimizing ? 'Applying…' : 'Apply Swap & VM Settings'}
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        {#if optimizeError}
+          <div
+            role="alert"
+            class="rounded-md border px-3.5 py-2.5 text-xs"
+            style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
+          >
+            {optimizeError}
+          </div>
+        {/if}
+
+        {#if optimizeResult}
+          <div
+            role="status"
+            class="rounded-md border px-4 py-3 text-xs space-y-2"
+            style="background-color: var(--ok-bg); border-color: var(--ok-border);"
+          >
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1 font-medium mono-tabular">
+              <span>RAM Reclaimed: +{formatBytes(optimizeResult.ram_reclaimed_bytes)}</span>
+              <span>Swap Freed: {formatBytes(optimizeResult.swap_freed_bytes)}</span>
+              <span>Swap Total: {formatBytes(optimizeResult.report.after.swap_total_bytes)}</span>
+              {#if optimizeResult.report.swappiness !== null}
+                <span>Swappiness: {optimizeResult.report.swappiness}</span>
+              {/if}
+            </div>
+            {#if optimizeResult.report.actions.length > 0}
+              <ul class="list-disc list-inside space-y-0.5" style="color: var(--muted);">
+                {#each optimizeResult.report.actions as act (act)}
+                  <li>{act}</li>
+                {/each}
+              </ul>
+            {/if}
+            {#if optimizeResult.report.warnings.length > 0}
+              <ul class="list-disc list-inside space-y-0.5" style="color: var(--warn, var(--err));">
+                {#each optimizeResult.report.warnings as warn (warn)}
+                  <li>{warn}</li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+        {/if}
       </div>
     {/if}
 

@@ -24,5 +24,6 @@ pub use rpc::{
     AgentOperation, AgentResponse, CertbotCertInfo, HostInfoSnapshot, LegacyNginxFile,
     LegacyNginxSite, LogEntry, NginxSiteSpec, NginxSslMode, OperationState, OperationStatusView,
     PolicySummaryView, RpcError, RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope,
-    ServiceActionKind, ServiceLogsPage, ServiceMetrics,
+    ServiceActionKind, ServiceLogsPage, ServiceMetrics, SystemOptimizeReport,
+    SystemOptimizeRequest,
 };

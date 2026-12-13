@@ -162,9 +162,33 @@ pub enum AgentOperation {
         disable_source: bool,
     },
     CheckSslRenewal,
+    OptimizeSystem(SystemOptimizeRequest),
     SelfUpdate {
         target_tag: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemOptimizeRequest {
+    #[serde(default = "default_true")]
+    pub drop_caches: bool,
+    #[serde(default = "default_true")]
+    pub clear_swap: bool,
+    #[serde(default = "default_true")]
+    pub vacuum_journal: bool,
+    #[serde(default)]
+    pub target_swap_mb: Option<u32>,
+    #[serde(default)]
+    pub swappiness: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemOptimizeReport {
+    pub before: HostInfoSnapshot,
+    pub after: HostInfoSnapshot,
+    pub actions: Vec<String>,
+    pub warnings: Vec<String>,
+    pub swappiness: Option<u8>,
 }
 
 fn default_true() -> bool {
@@ -385,6 +409,7 @@ pub enum AgentResponse {
         certbot_available: bool,
         detail: String,
     },
+    SystemOptimized(SystemOptimizeReport),
     SelfUpdateApplied {
         target_tag: String,
         restarted: bool,

@@ -20,6 +20,7 @@ use crate::discovery;
 use crate::host::collect_host_info;
 use crate::nginx;
 use crate::ops::OperationRegistry;
+use crate::optimize;
 use crate::policy_engine::PolicyEngine;
 use crate::runtime;
 use crate::update;
@@ -227,9 +228,8 @@ async fn process_request(
         | AgentOperation::ActivateRelease { .. }
         | AgentOperation::SelfUpdate { .. }
         | AgentOperation::IssueCertbotCert { .. }
-        | AgentOperation::MigrateLegacyNginxFile { .. } => {
-            policy_build_timeout.max(policy_default_timeout)
-        }
+        | AgentOperation::MigrateLegacyNginxFile { .. }
+        | AgentOperation::OptimizeSystem(_) => policy_build_timeout.max(policy_default_timeout),
         _ => policy_default_timeout,
     };
     let timeout_secs = req
@@ -540,6 +540,14 @@ async fn dispatch_operation(
                 certbot_available,
                 detail,
             })
+        }
+        AgentOperation::OptimizeSystem(req) => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let report = optimize::optimize_system(&engine, &req).await?;
+            Ok(AgentResponse::SystemOptimized(report))
         }
         AgentOperation::SelfUpdate { target_tag } => {
             let engine = {
