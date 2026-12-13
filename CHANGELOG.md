@@ -2,6 +2,13 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [1.2.0] - 2026-12-13 — Reusable Git Credentials & `rustops-ready` Skill
+
+### Added
+- **Reusable Encrypted Git Credentials (`migrations/0007_credentials.sql`, `api/credentials.rs`, `db/credentials.rs`):** Save GitHub, GitLab, Gitea, or Generic Git Personal Access Tokens once (`XChaCha20-Poly1305` encrypted at rest, never returned to the browser or logged) and link any number of projects via `credential_id` (with `ON DELETE SET NULL` safe detach, token rotation, and automatic provider username defaults like `x-access-token` / `oauth2`).
+- **Credentials Management UI (`web/src/routes/Credentials.svelte`) & Projects Selector (`web/src/routes/Projects.svelte`):** Dedicated `/credentials` view with add, rotate, linked project counts, and inline delete confirmation, plus a `Saved Git Credential` dropdown in both `+ New Project` and `Project Detail → Git & Webhook`.
+- **Agent Skill (`skills/rustops-ready/SKILL.md`):** Portable workflow and checklist for preparing any web/API/bot repository for clean, zero-friction deployment on RustOps.
+
 ## [1.1.0] - 2026-12-13 — Real Git-to-Deploy PaaS & Projects UI
 
 ### Added

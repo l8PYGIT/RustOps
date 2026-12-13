@@ -16,6 +16,7 @@
   } from './lib/api';
   import Audit from './routes/Audit.svelte';
   import Backups from './routes/Backups.svelte';
+  import Credentials from './routes/Credentials.svelte';
   import Deployments from './routes/Deployments.svelte';
   import Discovery from './routes/Discovery.svelte';
   import Domains from './routes/Domains.svelte';
@@ -28,6 +29,7 @@
   type Route =
     | 'overview'
     | 'projects'
+    | 'credentials'
     | 'discovery'
     | 'services'
     | 'deployments'
@@ -40,6 +42,7 @@
   const ROUTE_PATHS: Record<Route, string> = {
     overview: '/',
     projects: '/projects',
+    credentials: '/credentials',
     discovery: '/discovery',
     services: '/services',
     deployments: '/deployments',
@@ -51,6 +54,7 @@
 
   function routeFromPath(pathname: string): Route {
     if (pathname.startsWith('/projects')) return 'projects';
+    if (pathname.startsWith('/credentials')) return 'credentials';
     if (pathname.startsWith('/discovery')) return 'discovery';
     if (pathname.startsWith('/services')) return 'services';
     if (pathname.startsWith('/deployments')) return 'deployments';
@@ -282,7 +286,7 @@
             </span>
             <div class="min-w-0">
               <div class="text-sm font-semibold leading-tight truncate">RustOps</div>
-              <div class="text-[11px] tabular-nums" style="color: var(--muted);">v1.1 Git PaaS</div>
+              <div class="text-[11px] tabular-nums" style="color: var(--muted);">v1.2 Git PaaS</div>
             </div>
           </div>
         </div>
@@ -309,6 +313,17 @@
             class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
           >
             Projects
+          </a>
+          <a
+            href="/credentials"
+            onclick={(e) => {
+              e.preventDefault();
+              navigate('credentials');
+            }}
+            aria-current={activeRoute === 'credentials' ? 'page' : undefined}
+            class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
+          >
+            Credentials
           </a>
           <a
             href="/discovery"
@@ -426,7 +441,9 @@
       {#if activeRoute === 'overview'}
         <Overview onNavigate={navigate} {subscribeSse} />
       {:else if activeRoute === 'projects'}
-        <Projects {subscribeSse} />
+        <Projects {subscribeSse} onOpenCredentials={() => navigate('credentials')} />
+      {:else if activeRoute === 'credentials'}
+        <Credentials />
       {:else if activeRoute === 'discovery'}
         <Discovery {subscribeSse} />
       {:else if activeRoute === 'services'}

@@ -15,8 +15,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::api::{ApiError, AppState, RequestId, publish_audit_event};
 use crate::auth::Actor;
 use crate::db::{
-    AuditRepo, DeploymentRepo, DomainRepo, NewAuditEntry, NewProject, ProjectRepo, SecretRepo,
-    ServiceRepo, UpdateProject,
+    AuditRepo, CredentialRepo, DeploymentRepo, DomainRepo, NewAuditEntry, NewProject, ProjectRepo,
+    SecretRepo, ServiceRepo, UpdateProject,
 };
 use crate::deploy::{validate_git_branch, validate_git_url};
 use crate::events::EVENT_SERVICE_UPDATED;
@@ -48,6 +48,7 @@ pub struct CreateProjectRequest {
     pub auto_deploy: bool,
     pub compose_file: Option<String>,
     pub healthcheck_path: Option<String>,
+    pub credential_id: Option<String>,
     pub git_token: Option<String>,
 }
 
@@ -62,6 +63,8 @@ pub struct UpdateProjectRequest {
     pub auto_deploy: Option<bool>,
     pub compose_file: Option<String>,
     pub healthcheck_path: Option<String>,
+    pub credential_id: Option<String>,
+    pub clear_credential: Option<bool>,
     pub git_token: Option<String>,
 }
 
@@ -189,6 +192,28 @@ pub async fn create_project(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    let credential_id = match req
+        .credential_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(cid) => {
+            if CredentialRepo::get_metadata(&state.db.reader, cid)
+                .await
+                .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+                .is_none()
+            {
+                return Err(ApiError::bad_request(
+                    &request_id,
+                    format!("credential '{cid}' not found"),
+                ));
+            }
+            Some(cid.to_owned())
+        }
+        None => None,
+    };
+
     let project = ProjectRepo::create(
         &state.db.writer,
         NewProject {
@@ -203,6 +228,7 @@ pub async fn create_project(
             auto_deploy: req.auto_deploy,
             compose_file,
             healthcheck_path,
+            credential_id,
         },
     )
     .await
@@ -286,9 +312,16 @@ pub async fn get_project(
 
     let has_git_token = secrets.iter().any(|s| s.key == "GIT_TOKEN");
     let has_webhook_secret = secrets.iter().any(|s| s.key == "WEBHOOK_SECRET");
+    let credential = match project.credential_id.as_deref() {
+        Some(cid) => CredentialRepo::get_metadata(&state.db.reader, cid)
+            .await
+            .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?,
+        None => None,
+    };
 
     Ok(Json(json!({
         "project": project,
+        "credential": credential,
         "deployments": deployments,
         "secrets": secrets,
         "domains": domains,
@@ -344,6 +377,29 @@ pub async fn update_project(
         None
     };
 
+    let credential_id = if req.clear_credential == Some(true) {
+        Some(None)
+    } else if let Some(cid) = req.credential_id.as_deref() {
+        let trimmed = cid.trim();
+        if trimmed.is_empty() {
+            Some(None)
+        } else {
+            if CredentialRepo::get_metadata(&state.db.reader, trimmed)
+                .await
+                .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+                .is_none()
+            {
+                return Err(ApiError::bad_request(
+                    &request_id,
+                    format!("credential '{trimmed}' not found"),
+                ));
+            }
+            Some(Some(trimmed.to_owned()))
+        }
+    } else {
+        None
+    };
+
     let patch = UpdateProject {
         name: req
             .name
@@ -370,6 +426,7 @@ pub async fn update_project(
                 Some(trimmed.to_owned())
             }
         }),
+        credential_id,
     };
 
     let updated = ProjectRepo::update(&state.db.writer, &existing.id, patch)

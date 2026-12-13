@@ -10,11 +10,13 @@
     generateWebhookSecret,
     getProject,
     isAbortError,
+    listCredentials,
     listProjects,
     rollbackDeployment,
     setProjectSecret,
     triggerDeploy,
     updateProject,
+    type CredentialView,
     type ProjectDetailResponse,
     type ProjectView,
     type SseSubscribe,
@@ -22,15 +24,17 @@
 
   interface Props {
     subscribeSse: SseSubscribe;
+    onOpenCredentials?: () => void;
   }
 
-  let { subscribeSse }: Props = $props();
+  let { subscribeSse, onOpenCredentials }: Props = $props();
 
   type ViewState = 'loading' | 'error' | 'empty' | 'synced';
   type DetailTab = 'deployments' | 'env' | 'git' | 'domains';
 
   let viewState = $state<ViewState>('loading');
   let projects = $state<ProjectView[]>([]);
+  let credentials = $state<CredentialView[]>([]);
   let errorMessage = $state<string | null>(null);
   let feedback = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -46,6 +50,7 @@
   let formPort = $state<string | number>('3000');
   let formHealthPath = $state('');
   let formWorkingDir = $state('');
+  let formCredentialId = $state('');
   let formGitToken = $state('');
   let formAutoDeploy = $state(false);
 
@@ -72,6 +77,7 @@
   let editPort = $state<string | number>('');
   let editHealthPath = $state('');
   let editAutoDeploy = $state(false);
+  let editCredentialId = $state('');
   let editGitToken = $state('');
   let savingSettings = $state(false);
   let generatingWebhook = $state(false);
@@ -116,10 +122,14 @@
     }
 
     try {
-      const res = await listProjects(controller.signal);
+      const [projRes, credRes] = await Promise.all([
+        listProjects(controller.signal),
+        listCredentials(controller.signal).catch(() => ({ credentials: [], total: 0 })),
+      ]);
       if (seq !== listSeq) return;
-      projects = res.projects;
-      viewState = res.projects.length === 0 ? 'empty' : 'synced';
+      projects = projRes.projects;
+      credentials = credRes.credentials;
+      viewState = projRes.projects.length === 0 ? 'empty' : 'synced';
     } catch (err) {
       if (isAbortError(err) || seq !== listSeq) return;
       if (err instanceof ApiClientError && err.status === 401) return;
@@ -152,6 +162,7 @@
       editPort = res.project.port ? String(res.project.port) : '';
       editHealthPath = res.project.healthcheck_path ?? '';
       editAutoDeploy = res.project.auto_deploy;
+      editCredentialId = res.project.credential_id ?? '';
       editGitToken = '';
       if (!domainName) {
         domainUpstream = `http://127.0.0.1:${res.project.port ?? 3000}`;
@@ -196,7 +207,8 @@
         port: portNum,
         healthcheck_path: formHealthPath.trim() || undefined,
         working_dir: formWorkingDir.trim() || undefined,
-        git_token: formGitToken.trim() || undefined,
+        credential_id: formCredentialId || undefined,
+        git_token: formCredentialId ? undefined : formGitToken.trim() || undefined,
         auto_deploy: formAutoDeploy,
       });
 
@@ -214,6 +226,7 @@
       formPort = '3000';
       formHealthPath = '';
       formWorkingDir = '';
+      formCredentialId = '';
       formGitToken = '';
       formAutoDeploy = false;
 
@@ -326,6 +339,8 @@
         clear_port: !trimmedPort,
         healthcheck_path: editHealthPath.trim(),
         auto_deploy: editAutoDeploy,
+        credential_id: editCredentialId || undefined,
+        clear_credential: !editCredentialId,
         git_token: editGitToken.trim() || undefined,
       });
       feedback = { kind: 'ok', text: 'Project Git & runtime settings updated.' };
@@ -492,6 +507,14 @@
                 style="background-color: var(--surface-elevated); color: var(--muted);"
               >
                 127.0.0.1:{detail.project.port}
+              </span>
+            {/if}
+            {#if detail.credential}
+              <span
+                class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
+                style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
+              >
+                Credential: {detail.credential.name}
               </span>
             {/if}
           </div>
@@ -847,13 +870,41 @@
                 </div>
               </div>
               <div>
+                <div class="flex items-center justify-between mb-1">
+                  <label for="edit-cred" class="block text-xs font-medium" style="color: var(--muted);">
+                    Saved Git Credential
+                  </label>
+                  {#if onOpenCredentials}
+                    <button
+                      type="button"
+                      class="text-[11px] hover:underline"
+                      style="color: var(--muted);"
+                      onclick={onOpenCredentials}
+                    >
+                      Manage Credentials →
+                    </button>
+                  {/if}
+                </div>
+                <select
+                  id="edit-cred"
+                  bind:value={editCredentialId}
+                  class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
+                  style="background-color: var(--bg); color: var(--text);"
+                >
+                  <option value="">None (Public repo / per-project GIT_TOKEN)</option>
+                  {#each credentials as c (c.id)}
+                    <option value={c.id}>{c.name} ({c.provider})</option>
+                  {/each}
+                </select>
+              </div>
+              <div>
                 <label for="edit-token" class="block text-xs font-medium mb-1" style="color: var(--muted);">
-                  GitHub Token / PAT (leave blank to keep existing)
+                  Per-Project Token Override (optional — leave blank to use Saved Credential)
                 </label>
                 <input
                   id="edit-token"
                   type="password"
-                  placeholder={detail.has_git_token ? 'Configured (enter new token to rotate)' : 'ghp_... (for private repos)'}
+                  placeholder={detail.has_git_token ? 'Per-project token set (enter new to rotate)' : 'ghp_... (only if not using a saved credential)'}
                   bind:value={editGitToken}
                   class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
                   style="background-color: var(--bg); color: var(--text);"
@@ -1150,16 +1201,48 @@
             />
           </div>
           <div>
-            <label for="new-token" class="block text-xs font-medium mb-1" style="color: var(--muted);">GitHub Token / PAT (optional, private repos)</label>
-            <input
-              id="new-token"
-              type="password"
-              placeholder="ghp_..."
-              bind:value={formGitToken}
-              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+            <div class="flex items-center justify-between mb-1">
+              <label for="new-cred" class="block text-xs font-medium" style="color: var(--muted);">
+                Saved Git Credential (optional)
+              </label>
+              {#if onOpenCredentials}
+                <button
+                  type="button"
+                  class="text-[11px] hover:underline"
+                  style="color: var(--muted);"
+                  onclick={onOpenCredentials}
+                >
+                  + Add Credential →
+                </button>
+              {/if}
+            </div>
+            <select
+              id="new-cred"
+              bind:value={formCredentialId}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
               style="background-color: var(--bg); color: var(--text);"
-            />
+            >
+              <option value="">None (Public repo / one-off token)</option>
+              {#each credentials as c (c.id)}
+                <option value={c.id}>{c.name} ({c.provider})</option>
+              {/each}
+            </select>
           </div>
+          {#if !formCredentialId}
+            <div>
+              <label for="new-token" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+                One-off GitHub Token / PAT (optional)
+              </label>
+              <input
+                id="new-token"
+                type="password"
+                placeholder="ghp_... (or select a Saved Credential)"
+                bind:value={formGitToken}
+                class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                style="background-color: var(--bg); color: var(--text);"
+              />
+            </div>
+          {/if}
           <div>
             <label for="new-dir" class="block text-xs font-medium mb-1" style="color: var(--muted);">Local Directory (only if no Git URL)</label>
             <input

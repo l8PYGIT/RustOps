@@ -447,6 +447,58 @@ export async function getServiceMetrics(
   );
 }
 
+export interface CredentialView {
+  id: string;
+  name: string;
+  provider: 'github' | 'gitlab' | 'gitea' | 'generic' | string;
+  kind: string;
+  username: string | null;
+  key_version: number;
+  projects_count: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function listCredentials(
+  signal?: AbortSignal,
+): Promise<{ credentials: CredentialView[]; total: number }> {
+  return apiFetch<{ credentials: CredentialView[]; total: number }>('/api/v1/credentials', {
+    signal,
+  });
+}
+
+export async function createCredential(payload: {
+  name: string;
+  provider: string;
+  username?: string;
+  secret: string;
+}): Promise<{ credential: CredentialView }> {
+  return apiFetch<{ credential: CredentialView }>('/api/v1/credentials', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateCredential(
+  id: string,
+  payload: { name?: string; username?: string; secret?: string },
+): Promise<{ credential: CredentialView }> {
+  return apiFetch<{ credential: CredentialView }>(
+    `/api/v1/credentials/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function deleteCredential(id: string): Promise<{ deleted: boolean }> {
+  return apiFetch<{ deleted: boolean }>(`/api/v1/credentials/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
 export interface ProjectView {
   id: string;
   slug: string;
@@ -460,6 +512,7 @@ export interface ProjectView {
   auto_deploy: boolean;
   compose_file: string | null;
   healthcheck_path: string | null;
+  credential_id: string | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -474,6 +527,7 @@ export interface SecretMetadataView {
 
 export interface ProjectDetailResponse {
   project: ProjectView;
+  credential: CredentialView | null;
   deployments: DeploymentView[];
   secrets: SecretMetadataView[];
   domains: DomainView[];
@@ -493,6 +547,7 @@ export interface CreateProjectPayload {
   auto_deploy?: boolean;
   compose_file?: string;
   healthcheck_path?: string;
+  credential_id?: string;
   git_token?: string;
 }
 
@@ -506,6 +561,8 @@ export interface UpdateProjectPayload {
   auto_deploy?: boolean;
   compose_file?: string;
   healthcheck_path?: string;
+  credential_id?: string;
+  clear_credential?: boolean;
   git_token?: string;
 }
 

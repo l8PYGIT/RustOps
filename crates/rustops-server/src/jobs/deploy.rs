@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 use crate::agent_client::AgentClient;
 use crate::crypto::SecretsCipher;
 use crate::db::{
-    AuditRepo, DbPools, DeploymentProgress, DeploymentRepo, JobRecord, NewAuditEntry, ProjectRepo,
-    SecretRepo, new_id,
+    AuditRepo, CredentialRepo, DbPools, DeploymentProgress, DeploymentRepo, JobRecord,
+    NewAuditEntry, ProjectRepo, SecretRepo, new_id,
 };
 use crate::deploy::{clone_repository, scan_directory_for_secrets};
 use crate::events::{EVENT_AUDIT_CREATED, EVENT_DEPLOYMENT_UPDATED, EventBus};
@@ -87,11 +87,25 @@ pub async fn execute_deploy(
 
     // Decrypt project env secrets ONLY in memory right before clone/stage RPC calls.
     let env_vars = SecretRepo::decrypt_all_for_project(&db.reader, cipher, &project.id).await?;
-    let secret_values: Vec<String> = env_vars.iter().map(|(_, v)| v.clone()).collect();
-    let git_token = env_vars
-        .iter()
-        .find(|(k, _)| k == "GIT_TOKEN")
-        .map(|(_, v)| v.as_str());
+    let mut secret_values: Vec<String> = env_vars.iter().map(|(_, v)| v.clone()).collect();
+
+    // Resolve Git auth: reusable saved Credential takes priority, fallback to per-project GIT_TOKEN.
+    let resolved_git_auth: Option<(String, String)> = match project.credential_id.as_deref() {
+        Some(cid) => {
+            if let Some((user, secret)) =
+                CredentialRepo::decrypt_git_auth(&db.reader, cipher, cid).await?
+            {
+                secret_values.push(secret.clone());
+                Some((user, secret))
+            } else {
+                None
+            }
+        }
+        None => env_vars
+            .iter()
+            .find(|(k, _)| k == "GIT_TOKEN")
+            .map(|(_, v)| ("x-access-token".to_owned(), v.clone())),
+    };
 
     let mut combined_logs: Vec<String> = Vec::new();
     let mut resolved_commit: Option<String> = None;
@@ -125,7 +139,10 @@ pub async fn execute_deploy(
         let staging_dir = staging_root.join(&project.slug).join(&payload.release_id);
         _cleanup_guard = StagingCleanupGuard(Some(staging_dir.clone()));
 
-        match clone_repository(repo_url, branch, git_token, &staging_dir).await {
+        let git_auth_ref = resolved_git_auth
+            .as_ref()
+            .map(|(u, t)| (u.as_str(), t.as_str()));
+        match clone_repository(repo_url, branch, git_auth_ref, &staging_dir).await {
             Ok(cloned) => {
                 resolved_commit = Some(cloned.commit_sha.clone());
                 combined_logs.push(cloned.log);

@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod backup;
+pub mod credentials;
 pub mod deploy;
 pub mod discovery;
 pub mod hosts;
@@ -21,6 +22,7 @@ pub use audit::{AuditRecord, AuditRepo, NewAuditEntry};
 pub use backup::{
     BackupRecord, BackupRepo, CleanupItem, CleanupPlanRecord, CleanupPlanRepo, NewBackup,
 };
+pub use credentials::{CredentialMetadata, CredentialRepo, NewCredential, UpdateCredential};
 pub use deploy::{
     DeploymentProgress, DeploymentRecord, DeploymentRepo, NewDeployment, SecretMetadata, SecretRepo,
 };

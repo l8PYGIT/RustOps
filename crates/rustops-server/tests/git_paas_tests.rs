@@ -106,7 +106,27 @@ async fn real_git_project_lifecycle_deploy_and_webhook_auto_deploy() {
 
     let repo_url = create_real_git_repo(&tmp.path().join("sample-repo")).await;
 
-    // 1. Create Git-backed project via API (no working_dir needed!)
+    // 0. Create a reusable GitHub credential once (encrypted at rest, never returned in plaintext)
+    let (status, cred_res) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/credentials",
+        Some(json!({
+            "name": "My GitHub",
+            "provider": "github",
+            "secret": "ghp_reusable_account_token_987654"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "cred_res: {cred_res}");
+    assert!(
+        !cred_res
+            .to_string()
+            .contains("ghp_reusable_account_token_987654")
+    );
+    let cred_id = cred_res["credential"]["id"].as_str().unwrap().to_owned();
+
+    // 1. Create Git-backed project attached to reusable credential (no per-project token needed!)
     let (status, created) = cli_json(
         &app,
         Method::POST,
@@ -119,7 +139,7 @@ async fn real_git_project_lifecycle_deploy_and_webhook_auto_deploy() {
             "runtime": "auto",
             "port": 8099,
             "auto_deploy": true,
-            "git_token": "ghp_secret_test_token_123456"
+            "credential_id": cred_id
         })),
     )
     .await;
@@ -127,13 +147,19 @@ async fn real_git_project_lifecycle_deploy_and_webhook_auto_deploy() {
     assert_eq!(created["project"]["ownership"], "managed");
     assert_eq!(created["project"]["port"], 8099);
     assert_eq!(created["project"]["auto_deploy"], true);
+    assert_eq!(created["project"]["credential_id"], cred_id);
 
-    // 2. Fetch project detail — verify GIT_TOKEN is stored encrypted & never exposed in plaintext
+    // 2. Fetch project detail — verify reusable credential metadata is returned & secret never exposed
     let (status, detail) = cli_json(&app, Method::GET, "/api/v1/projects/my-site", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(detail["has_git_token"], true);
+    assert_eq!(detail["credential"]["name"], "My GitHub");
+    assert_eq!(detail["credential"]["projects_count"], 1);
     assert_eq!(detail["has_webhook_secret"], false);
-    assert!(!detail.to_string().contains("ghp_secret_test_token_123456"));
+    assert!(
+        !detail
+            .to_string()
+            .contains("ghp_reusable_account_token_987654")
+    );
 
     // 3. Trigger real deployment (actually clones the Git repo, reads commit SHA, scans, stages, activates!)
     let (status, dep_res) = cli_json(
@@ -172,8 +198,8 @@ async fn real_git_project_lifecycle_deploy_and_webhook_auto_deploy() {
         "expected git clone log: {log}"
     );
     assert!(
-        !log.contains("ghp_secret_test_token_123456"),
-        "GIT_TOKEN must never leak into build_log"
+        !log.contains("ghp_reusable_account_token_987654"),
+        "credential secret must never leak into build_log"
     );
 
     // 4. Generate webhook secret & verify signed GitHub push webhook triggers real auto-deploy!
@@ -209,7 +235,34 @@ async fn real_git_project_lifecycle_deploy_and_webhook_auto_deploy() {
     assert!(wh_json["deployment_id"].as_str().is_some());
     assert!(wh_json["job_id"].as_str().is_some());
 
-    // 5. Update & Delete project
+    // 5. Rotate & delete credential -> verify ON DELETE SET NULL safely detaches project
+    let (status, rot) = cli_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/credentials/{cred_id}"),
+        Some(json!({ "name": "My GitHub Rotated", "secret": "ghp_rotated_999" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rot["credential"]["name"], "My GitHub Rotated");
+    assert!(!rot.to_string().contains("ghp_rotated_999"));
+
+    let (status, del_cred) = cli_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/credentials/{cred_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(del_cred["deleted"], true);
+
+    let (status, after_del_cred) =
+        cli_json(&app, Method::GET, "/api/v1/projects/my-site", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(after_del_cred["project"]["credential_id"].is_null());
+
+    // 6. Update & Delete project
     let (status, upd) = cli_json(
         &app,
         Method::PATCH,

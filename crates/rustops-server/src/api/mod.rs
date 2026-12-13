@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod auth;
 pub mod backup;
+pub mod credentials;
 pub mod deploy;
 pub mod discovery;
 pub mod events;
@@ -152,6 +153,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/system/check", post(system::system_check))
         .route("/api/v1/discovery/scan", post(discovery::trigger_scan))
         .route("/api/v1/discovery/results", get(discovery::get_results))
+        .route(
+            "/api/v1/credentials",
+            get(credentials::list_credentials).post(credentials::create_credential),
+        )
+        .route(
+            "/api/v1/credentials/{id}",
+            axum::routing::patch(credentials::update_credential)
+                .delete(credentials::delete_credential),
+        )
         .route(
             "/api/v1/projects",
             get(services::list_projects).post(services::create_project),

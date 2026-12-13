@@ -7,6 +7,7 @@ Cargo.lock.bak
 node_modules/
 web/dist/
 web/.vite/
+web/test-results/
 dist/
 build/
 
@@ -23,10 +24,10 @@ __pycache__/
 *.pem
 *.key
 *secret*
+*credential*
 !migrations/*.sql
 !crates/**/*.rs
 !web/src/**
-*credential*
 id_rsa*
 *.db
 *.db-wal

@@ -64,11 +64,12 @@ pub fn validate_git_branch(raw: &str) -> Result<String, String> {
 }
 
 /// Clones a Git repository shallowly into `target_dir` using argv-only `git` invocation.
-/// Optional `git_token` is passed strictly via environment (`GIT_CONFIG_*`), never CLI args or URLs.
+/// Optional `git_auth` (`(username, token)`) is passed strictly via environment (`GIT_CONFIG_*`),
+/// never CLI args or URLs.
 pub async fn clone_repository(
     repo_url: &str,
     branch: &str,
-    git_token: Option<&str>,
+    git_auth: Option<(&str, &str)>,
     target_dir: &Path,
 ) -> Result<GitCloneResult, String> {
     let clean_url = validate_git_url(repo_url)?;
@@ -87,9 +88,17 @@ pub async fn clone_repository(
     cmd.env("GIT_ALLOW_PROTOCOL", "https:http:file");
 
     let mut extra_secrets: Vec<String> = Vec::new();
-    if let Some(tok) = git_token.map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some((user, tok)) = git_auth.and_then(|(u, t)| {
+        let t = t.trim();
+        let u = u.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some((if u.is_empty() { "x-access-token" } else { u }, t))
+        }
+    }) {
         extra_secrets.push(tok.to_owned());
-        let encoded = BASE64_STD.encode(format!("x-access-token:{tok}"));
+        let encoded = BASE64_STD.encode(format!("{user}:{tok}"));
         extra_secrets.push(encoded.clone());
         cmd.env("GIT_CONFIG_COUNT", "1");
         cmd.env("GIT_CONFIG_KEY_0", "http.extraheader");

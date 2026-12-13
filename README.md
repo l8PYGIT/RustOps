@@ -179,6 +179,7 @@ bash -n install.sh packaging/install.sh
 
 - [Architecture Contract & Supplementary Spec (v2.0)](docs/superpowers/specs/2026-12-13-rustops-architecture-design.md)
 - [Architecture Decision Records (ADRs)](docs/adr/)
+- [RustOps-Ready Agent Skill (`rustops-ready`)](skills/rustops-ready/SKILL.md)
 - [Changelog](CHANGELOG.md)
 
 ## License

@@ -19,6 +19,7 @@
       route:
         | 'overview'
         | 'projects'
+        | 'credentials'
         | 'discovery'
         | 'services'
         | 'deployments'

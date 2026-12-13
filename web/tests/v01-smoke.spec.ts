@@ -6,7 +6,7 @@ const ADMIN_PASS =
   process.env.RUSTOPS_ADMIN_PASSWORD ||
   'RustOpsTestPass123!';
 
-test('v1.1 end-to-end UI smoke: auth gate, all 9 views, real Git project deploy, env secrets, webhook, backup restore drill', async ({
+test('v1.2 end-to-end UI smoke: auth gate, all 10 views, reusable GitHub credential, real Git deploy, env secrets, webhook, backup restore drill', async ({
   page,
 }) => {
   const SAMPLE_GIT_REPO = process.env.RUSTOPS_SAMPLE_GIT_REPO || '';
@@ -61,12 +61,13 @@ test('v1.1 end-to-end UI smoke: auth gate, all 9 views, real Git project deploy,
   await expect(page.getByRole('heading', { name: 'System Overview' })).toBeVisible();
   allowInitialAuthMe401 = false;
 
-  // 3. Verify all 9 v1.1 sidebar views exist with zero dead routes.
+  // 3. Verify all 10 v1.2 sidebar views exist with zero dead routes.
   const navLinks = page.locator('nav[aria-label="Primary"] a');
-  await expect(navLinks).toHaveCount(9);
+  await expect(navLinks).toHaveCount(10);
   await expect(navLinks).toHaveText([
     'Overview',
     'Projects',
+    'Credentials',
     'Discovery',
     'Services',
     'Deployments',
@@ -76,7 +77,18 @@ test('v1.1 end-to-end UI smoke: auth gate, all 9 views, real Git project deploy,
     'Audit Log',
   ]);
 
-  // 3b. Real Git-to-Deploy PaaS user journey inside Projects UI!
+  // 3a. Reusable Credentials journey: save GitHub credential once, never expose token.
+  await page.getByRole('link', { name: 'Credentials' }).click();
+  await expect(page.getByRole('heading', { name: 'Credentials', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '+ Add Credential' }).first().click();
+  await page.getByLabel('Label / Account Name').fill('My GitHub');
+  await page.getByLabel('Provider').selectOption('github');
+  await page.getByLabel('Personal Access Token').fill('ghp_e2e_reusable_secret_42');
+  await page.getByRole('button', { name: 'Save Credential' }).click();
+  await expect(page.getByText('My GitHub', { exact: true })).toBeVisible();
+  await expect(page.locator('body')).not.toContainText('ghp_e2e_reusable_secret_42');
+
+  // 3b. Real Git-to-Deploy PaaS user journey inside Projects UI using the saved credential!
   await page.getByRole('link', { name: 'Projects' }).click();
   await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeVisible();
   if (SAMPLE_GIT_REPO) {
@@ -86,9 +98,11 @@ test('v1.1 end-to-end UI smoke: auth gate, all 9 views, real Git project deploy,
     await page.getByLabel('Branch').fill('main');
     await page.getByLabel('Runtime Mode').selectOption('files');
     await page.getByLabel(/Loopback Port/).fill('8091');
+    await page.getByLabel(/Saved Git Credential/).selectOption({ label: 'My GitHub (github)' });
     await page.getByRole('button', { name: 'Create Project' }).click();
 
     await expect(page.getByRole('heading', { name: 'Demo Web App' })).toBeVisible();
+    await expect(page.getByText('Credential: My GitHub')).toBeVisible();
     await page.getByRole('button', { name: 'Deploy Now' }).first().click();
     await expect(page.getByText('succeeded')).toBeVisible({ timeout: 15_000 });
     await page.getByRole('button', { name: 'Build Logs' }).click();

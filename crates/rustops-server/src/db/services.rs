@@ -18,6 +18,7 @@ pub struct ProjectRecord {
     pub auto_deploy: bool,
     pub compose_file: Option<String>,
     pub healthcheck_path: Option<String>,
+    pub credential_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -35,6 +36,7 @@ pub struct NewProject {
     pub auto_deploy: bool,
     pub compose_file: Option<String>,
     pub healthcheck_path: Option<String>,
+    pub credential_id: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -47,6 +49,7 @@ pub struct UpdateProject {
     pub auto_deploy: Option<bool>,
     pub compose_file: Option<Option<String>>,
     pub healthcheck_path: Option<Option<String>>,
+    pub credential_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,10 +118,10 @@ impl ProjectRepo {
             r#"
             INSERT INTO projects (
                 id, slug, name, ownership, working_dir, repository_url, branch,
-                runtime, port, auto_deploy, compose_file, healthcheck_path,
+                runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
                 created_at, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
             "#,
         )
         .bind(&id)
@@ -133,6 +136,7 @@ impl ProjectRepo {
         .bind(if new.auto_deploy { 1i64 } else { 0i64 })
         .bind(&new.compose_file)
         .bind(&new.healthcheck_path)
+        .bind(&new.credential_id)
         .bind(&now)
         .execute(pool)
         .await?;
@@ -150,6 +154,7 @@ impl ProjectRepo {
             auto_deploy: new.auto_deploy,
             compose_file: new.compose_file,
             healthcheck_path: new.healthcheck_path,
+            credential_id: new.credential_id,
             created_at: now.clone(),
             updated_at: now,
         })
@@ -159,7 +164,7 @@ impl ProjectRepo {
         let rows = sqlx::query(
             r#"
             SELECT id, slug, name, ownership, working_dir, repository_url, branch,
-                   runtime, port, auto_deploy, compose_file, healthcheck_path,
+                   runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
                    created_at, updated_at
             FROM projects
             ORDER BY name ASC
@@ -178,7 +183,7 @@ impl ProjectRepo {
         let row = sqlx::query(
             r#"
             SELECT id, slug, name, ownership, working_dir, repository_url, branch,
-                   runtime, port, auto_deploy, compose_file, healthcheck_path,
+                   runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
                    created_at, updated_at
             FROM projects
             WHERE id = ?1 OR slug = ?1
@@ -208,6 +213,7 @@ impl ProjectRepo {
         let auto_deploy = patch.auto_deploy.unwrap_or(existing.auto_deploy);
         let compose_file = patch.compose_file.unwrap_or(existing.compose_file);
         let healthcheck_path = patch.healthcheck_path.unwrap_or(existing.healthcheck_path);
+        let credential_id = patch.credential_id.unwrap_or(existing.credential_id);
         let now = now_rfc3339();
 
         sqlx::query(
@@ -221,7 +227,8 @@ impl ProjectRepo {
                 auto_deploy = ?7,
                 compose_file = ?8,
                 healthcheck_path = ?9,
-                updated_at = ?10
+                credential_id = ?10,
+                updated_at = ?11
             WHERE id = ?1
             "#,
         )
@@ -234,6 +241,7 @@ impl ProjectRepo {
         .bind(if auto_deploy { 1i64 } else { 0i64 })
         .bind(&compose_file)
         .bind(&healthcheck_path)
+        .bind(&credential_id)
         .bind(&now)
         .execute(pool)
         .await?;
@@ -375,6 +383,7 @@ fn row_to_project(row: sqlx::sqlite::SqliteRow) -> Result<ProjectRecord, DbError
         auto_deploy: auto_dep != 0,
         compose_file: row.try_get("compose_file")?,
         healthcheck_path: row.try_get("healthcheck_path")?,
+        credential_id: row.try_get("credential_id")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
