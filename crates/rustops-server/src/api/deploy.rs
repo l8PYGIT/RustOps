@@ -34,6 +34,11 @@ pub struct SetSecretRequest {
     pub value: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BulkSecretsRequest {
+    pub dotenv: String,
+}
+
 pub async fn trigger_deploy(
     State(state): State<Arc<AppState>>,
     actor: Actor,
@@ -284,6 +289,119 @@ pub async fn set_project_secret(
     Ok(Json(json!({ "secret": meta })))
 }
 
+/// Parses a standard `.env` text payload (`KEY=VALUE`, optional `export `, `# comments`,
+/// matching single/double quotes) and bulk-encrypts every entry at rest.
+pub async fn bulk_set_project_secrets(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    AxumPath(project_key): AxumPath<String>,
+    Json(req): Json<BulkSecretsRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let parsed =
+        parse_dotenv_entries(&req.dotenv).map_err(|msg| ApiError::bad_request(&request_id, msg))?;
+    if parsed.is_empty() {
+        return Err(ApiError::bad_request(
+            &request_id,
+            "no environment variables found in input",
+        ));
+    }
+    if parsed.len() > 200 {
+        return Err(ApiError::bad_request(
+            &request_id,
+            "bulk import supports up to 200 variables at once",
+        ));
+    }
+
+    let project = ProjectRepo::get_by_id_or_slug(&state.db.reader, &project_key)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| {
+            ApiError::not_found(&request_id, format!("project '{project_key}' not found"))
+        })?;
+
+    let mut imported_keys = Vec::with_capacity(parsed.len());
+    for (key, value) in parsed {
+        SecretRepo::upsert(&state.db.writer, &state.cipher, &project.id, &key, &value)
+            .await
+            .map_err(|err| {
+                ApiError::internal(&request_id, format!("failed storing secret '{key}': {err}"))
+            })?;
+        imported_keys.push(key);
+    }
+
+    let secrets = SecretRepo::list_metadata(&state.db.reader, &project.id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+
+    // Audit key names ONLY — NEVER log secret values!
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "secret.bulk_set".to_owned(),
+            target_type: Some("project".to_owned()),
+            target_id: Some(project.id.clone()),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({
+                "count": imported_keys.len(),
+                "keys": imported_keys,
+            }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok(Json(json!({
+        "imported": imported_keys.len(),
+        "keys": imported_keys,
+        "secrets": secrets,
+    })))
+}
+
+pub fn parse_dotenv_entries(input: &str) -> Result<Vec<(String, String)>, String> {
+    let mut entries = Vec::new();
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("export ")
+            .or_else(|| trimmed.strip_prefix("export\t"))
+            .unwrap_or(trimmed)
+            .trim_start();
+        let Some((raw_key, raw_val)) = body.split_once('=') else {
+            return Err(format!("line {line_no}: expected KEY=VALUE format"));
+        };
+        let key = raw_key.trim().to_ascii_uppercase();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(format!(
+                "line {line_no}: invalid key '{}' (must be UPPER_SNAKE_CASE)",
+                raw_key.trim()
+            ));
+        }
+        let mut val = raw_val.trim().to_owned();
+        if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            val = val[1..val.len() - 1].to_owned();
+        }
+        entries.push((key, val));
+    }
+    Ok(entries)
+}
+
 pub async fn delete_project_secret(
     State(state): State<Arc<AppState>>,
     actor: Actor,
@@ -340,4 +458,35 @@ pub async fn scan_project_secrets(
         "clean": findings.is_empty(),
         "findings": findings,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dotenv_with_comments_export_quotes_and_equals_in_values() {
+        let input = r#"
+# Database config
+DATABASE_URL=postgres://user:pass@db:5432/app?sslmode=disable
+export JWT_SECRET="abc=123==xyz"
+BOT_TOKEN='999:AAABBB'
+empty_val=
+"#;
+        let parsed = parse_dotenv_entries(input).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                (
+                    "DATABASE_URL".to_owned(),
+                    "postgres://user:pass@db:5432/app?sslmode=disable".to_owned()
+                ),
+                ("JWT_SECRET".to_owned(), "abc=123==xyz".to_owned()),
+                ("BOT_TOKEN".to_owned(), "999:AAABBB".to_owned()),
+                ("EMPTY_VAL".to_owned(), String::new()),
+            ]
+        );
+        assert!(parse_dotenv_entries("NOT_A_VALID_LINE").is_err());
+        assert!(parse_dotenv_entries("BAD-KEY=123").is_err());
+    }
 }

@@ -2,6 +2,14 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [1.3.1] - 2026-12-13 — Docker BuildKit `ProtectHome` Fix & Bulk `.env` Editor
+
+### Fixed
+- **Docker Compose builds under systemd `ProtectHome=yes` (`crates/rustops-agent/src/deploy/mod.rs`):** Sets private writable `HOME`, `DOCKER_CONFIG`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME` under `/run/rustops-agent/docker-home` (`0700`) before running `docker compose up -d --build`, eliminating `mkdir /root/.docker: read-only file system` without weakening systemd hardening.
+
+### Added
+- **Bulk `.env` Editor (`POST /api/v1/projects/{id}/secrets/bulk` + `Projects.svelte`):** Paste full `.env` files (supports `# comments`, `export KEY=VAL`, quoted values, and `=` inside values) to encrypt and import up to 200 variables at once, with live variable count and immediate plaintext clear on import.
+
 ## [1.3.0] - 2026-12-13 — GitHub/GitLab Repo Auto-Import & `rustops.toml` Manifest Engine
 
 ### Added

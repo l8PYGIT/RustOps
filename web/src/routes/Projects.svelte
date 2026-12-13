@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import {
     ApiClientError,
+    bulkSetProjectSecrets,
     createDomain,
     createProject,
     deleteProject,
@@ -86,9 +87,19 @@
   let deleting = $state(false);
 
   // Env vars form state
+  let envMode = $state<'bulk' | 'single'>('bulk');
+  let bulkDotenv = $state('');
+  let savingBulkEnv = $state(false);
   let envKey = $state('');
   let envValue = $state('');
   let savingEnv = $state(false);
+
+  let bulkLineCount = $derived(
+    bulkDotenv
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith('#') && l.includes('=')).length,
+  );
 
   // Git & Webhook settings state
   let editRepo = $state('');
@@ -368,6 +379,29 @@
       };
     } finally {
       savingEnv = false;
+    }
+  }
+
+  async function handleBulkEnv(event: SubmitEvent) {
+    event.preventDefault();
+    if (!selectedSlug || savingBulkEnv || !bulkDotenv.trim()) return;
+    savingBulkEnv = true;
+    feedback = null;
+    try {
+      const res = await bulkSetProjectSecrets(selectedSlug, bulkDotenv);
+      feedback = {
+        kind: 'ok',
+        text: `Imported ${res.imported} encrypted environment variable(s): ${res.keys.join(', ')}.`,
+      };
+      bulkDotenv = '';
+      await openProject(selectedSlug, true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to import .env variables.',
+      };
+    } finally {
+      savingBulkEnv = false;
     }
   }
 
@@ -797,39 +831,107 @@
             </span>
           </div>
 
-          <form class="panel-card p-5 grid grid-cols-1 md:grid-cols-3 gap-3 items-end" onsubmit={handleAddEnv}>
-            <div>
-              <label for="env-key" class="block text-xs font-medium mb-1" style="color: var(--muted);">Key (UPPER_SNAKE_CASE)</label>
-              <input
-                id="env-key"
-                type="text"
-                required
-                placeholder="DATABASE_URL"
-                bind:value={envKey}
-                class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
-                style="background-color: var(--bg); color: var(--text);"
-              />
+          <div class="panel-card p-5 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="inline-flex rounded-md border p-0.5" style="background-color: var(--bg);">
+                <button
+                  type="button"
+                  class="rounded px-3 py-1 text-xs font-medium"
+                  style={envMode === 'bulk'
+                    ? 'background-color: var(--accent); color: var(--accent-text);'
+                    : 'color: var(--muted);'}
+                  onclick={() => (envMode = 'bulk')}
+                >
+                  Bulk .env Editor
+                </button>
+                <button
+                  type="button"
+                  class="rounded px-3 py-1 text-xs font-medium"
+                  style={envMode === 'single'
+                    ? 'background-color: var(--accent); color: var(--accent-text);'
+                    : 'color: var(--muted);'}
+                  onclick={() => (envMode = 'single')}
+                >
+                  Single Variable
+                </button>
+              </div>
+              {#if envMode === 'bulk'}
+                <span class="text-xs mono-tabular" style="color: var(--muted);">
+                  {bulkLineCount} variable{bulkLineCount === 1 ? '' : 's'} detected (# comments &amp; export supported)
+                </span>
+              {/if}
             </div>
-            <div>
-              <label for="env-value" class="block text-xs font-medium mb-1" style="color: var(--muted);">Secret Value</label>
-              <input
-                id="env-value"
-                type="password"
-                required
-                placeholder="••••••••••••"
-                bind:value={envValue}
-                class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
-                style="background-color: var(--bg); color: var(--text);"
-              />
-            </div>
-            <button
-              type="submit"
-              class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium disabled:opacity-60"
-              disabled={savingEnv}
-            >
-              {savingEnv ? 'Encrypting…' : 'Add / Update Secret'}
-            </button>
-          </form>
+
+            {#if envMode === 'bulk'}
+              <form class="space-y-3" onsubmit={handleBulkEnv}>
+                <label for="bulk-dotenv" class="block text-xs font-medium" style="color: var(--muted);">
+                  Paste .env content (KEY=VALUE per line — existing keys are updated, values are encrypted &amp; cleared after import)
+                </label>
+                <textarea
+                  id="bulk-dotenv"
+                  rows="8"
+                  required
+                  spellcheck="false"
+                  placeholder={'# Paste your .env file here\nDATABASE_URL=postgres://...\nBOT_TOKEN=123456:ABC...\nNODE_ENV=production'}
+                  bind:value={bulkDotenv}
+                  class="w-full rounded-md border px-3 py-2.5 text-base sm:text-xs mono-tabular leading-relaxed"
+                  style="background-color: var(--bg); color: var(--text);"
+                ></textarea>
+                <div class="flex items-center justify-end gap-2">
+                  {#if bulkDotenv}
+                    <button
+                      type="button"
+                      class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
+                      onclick={() => (bulkDotenv = '')}
+                    >
+                      Clear
+                    </button>
+                  {/if}
+                  <button
+                    type="submit"
+                    class="btn-primary rounded-md px-4 py-2 text-xs font-medium disabled:opacity-60"
+                    disabled={savingBulkEnv || bulkLineCount === 0}
+                  >
+                    {savingBulkEnv ? 'Encrypting & Importing…' : `Import & Encrypt (${bulkLineCount})`}
+                  </button>
+                </div>
+              </form>
+            {:else}
+              <form class="grid grid-cols-1 md:grid-cols-3 gap-3 items-end" onsubmit={handleAddEnv}>
+                <div>
+                  <label for="env-key" class="block text-xs font-medium mb-1" style="color: var(--muted);">Key (UPPER_SNAKE_CASE)</label>
+                  <input
+                    id="env-key"
+                    type="text"
+                    required
+                    placeholder="DATABASE_URL"
+                    bind:value={envKey}
+                    class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                    style="background-color: var(--bg); color: var(--text);"
+                  />
+                </div>
+                <div>
+                  <label for="env-value" class="block text-xs font-medium mb-1" style="color: var(--muted);">Secret Value</label>
+                  <input
+                    id="env-value"
+                    type="password"
+                    required
+                    placeholder="••••••••••••"
+                    bind:value={envValue}
+                    class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                    style="background-color: var(--bg); color: var(--text);"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium disabled:opacity-60"
+                  disabled={savingEnv}
+                >
+                  {savingEnv ? 'Encrypting…' : 'Add / Update Secret'}
+                </button>
+              </form>
+            {/if}
+          </div>
 
           {#if detail.secrets.length === 0}
             <div class="panel-card p-6 text-center text-sm" style="color: var(--muted);">

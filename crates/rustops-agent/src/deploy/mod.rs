@@ -358,7 +358,23 @@ pub async fn activate_release(
             "[activate] running docker compose -p {compose_project} -f {cf_rel} up -d --build"
         ));
 
+        // rustops-agent runs under systemd ProtectHome=yes + ProtectSystem=strict, so /root is
+        // read-only. Give docker/buildx a private writable HOME & DOCKER_CONFIG under /run/rustops-agent
+        // (or temp_dir when unprivileged) without weakening systemd hardening.
+        let runtime_home = resolve_writable_docker_home();
+        let docker_config = runtime_home.join(".docker");
+        let xdg_config = runtime_home.join(".config");
+        let xdg_cache = runtime_home.join(".cache");
+        for dir in [&runtime_home, &docker_config, &xdg_config, &xdg_cache] {
+            let _ = fs::create_dir_all(dir);
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+
         let out = Command::new("docker")
+            .env("HOME", &runtime_home)
+            .env("DOCKER_CONFIG", &docker_config)
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("XDG_CACHE_HOME", &xdg_cache)
             .args([
                 "compose",
                 "-p",
@@ -586,6 +602,14 @@ fn generate_compose_for_dockerfile(
     format!(
         "services:\n  app:\n    container_name: rustops-app-{slug}\n    build:\n      context: .\n      dockerfile: {dockerfile}\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:{host_port}:{container_port}\"\n{env_file_block}{port_env_block}"
     )
+}
+
+fn resolve_writable_docker_home() -> PathBuf {
+    let run_dir = PathBuf::from("/run/rustops-agent");
+    if run_dir.is_dir() {
+        return run_dir.join("docker-home");
+    }
+    std::env::temp_dir().join("rustops-agent-docker-home")
 }
 
 fn truncate_log(input: &str) -> String {

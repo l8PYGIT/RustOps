@@ -659,6 +659,19 @@ export async function setProjectSecret(
   );
 }
 
+export async function bulkSetProjectSecrets(
+  idOrSlug: string,
+  dotenv: string,
+): Promise<{ imported: number; keys: string[]; secrets: SecretMetadataView[] }> {
+  return apiFetch<{ imported: number; keys: string[]; secrets: SecretMetadataView[] }>(
+    `/api/v1/projects/${encodeURIComponent(idOrSlug)}/secrets/bulk`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ dotenv }),
+    },
+  );
+}
+
 export async function deleteProjectSecret(
   idOrSlug: string,
   key: string,

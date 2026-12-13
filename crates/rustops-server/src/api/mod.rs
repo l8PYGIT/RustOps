@@ -187,6 +187,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(deploy::list_project_secrets).post(deploy::set_project_secret),
         )
         .route(
+            "/api/v1/projects/{id}/secrets/bulk",
+            post(deploy::bulk_set_project_secrets),
+        )
+        .route(
             "/api/v1/projects/{id}/secrets/{key}",
             delete(deploy::delete_project_secret),
         )
