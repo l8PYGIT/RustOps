@@ -13,6 +13,7 @@ use rustops_protocol::{
 use tokio::net::UnixStream;
 
 pub const DEFAULT_AGENT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MAX_AGENT_TIMEOUT: Duration = Duration::from_secs(900);
 
 #[async_trait]
 pub trait AgentClient: Send + Sync {
@@ -55,7 +56,7 @@ impl AgentClient for UnixAgentClient {
     async fn call(&self, req: RpcRequestEnvelope) -> Result<AgentResponse, RpcError> {
         let effective_timeout = req
             .timeout_secs
-            .map(|secs| Duration::from_secs(u64::from(secs.max(1))).min(self.timeout))
+            .map(|secs| Duration::from_secs(u64::from(secs.max(1))).min(MAX_AGENT_TIMEOUT))
             .unwrap_or(self.timeout);
 
         let socket_path = self.socket_path.clone();

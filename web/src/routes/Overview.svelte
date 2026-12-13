@@ -83,23 +83,27 @@
     }
   }
 
-  async function waitForReconnectAndReload() {
+  async function waitForReconnectAndReload(targetTag: string) {
+    const expectedVersion = targetTag.replace(/^v/i, '');
+    let sawRestartGap = false;
     await new Promise((r) => setTimeout(r, 2500));
-    for (let i = 0; i < 30; i += 1) {
+    for (let i = 0; i < 40; i += 1) {
       try {
         const res = await checkHealth();
         if (res.status === 'ok') {
-          window.location.reload();
-          return;
+          if (res.version === expectedVersion || (sawRestartGap && res.version)) {
+            window.location.reload();
+            return;
+          }
         }
       } catch {
-        // Server still restarting; keep polling.
+        sawRestartGap = true;
       }
       await new Promise((r) => setTimeout(r, 1500));
     }
     updateFeedback = {
-      kind: 'ok',
-      text: 'Update installed. Refresh this page once the server finishes restarting.',
+      kind: 'err',
+      text: `Update installed, but the server did not switch to ${targetTag} yet. Run: sudo systemctl restart rustops-agent.service rustops.service`,
     };
   }
 
@@ -113,11 +117,11 @@
       updateFeedback = {
         kind: 'ok',
         text: res.restarted
-          ? `${res.message} Reconnecting automatically…`
+          ? `${res.message} Waiting for ${res.target_tag} to come online…`
           : res.message,
       };
       if (res.restarted) {
-        void waitForReconnectAndReload();
+        void waitForReconnectAndReload(res.target_tag);
       }
     } catch (err) {
       updateFeedback = {

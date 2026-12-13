@@ -255,23 +255,74 @@ pub async fn perform_self_update(
             }
         }
         if Path::new("/run/systemd/system").is_dir() {
-            let _ = Command::new("systemctl")
+            let reload_out = Command::new("systemctl")
                 .arg("daemon-reload")
-                .status()
+                .output()
                 .await;
-            // Schedule detached restart AFTER RPC reply flushes back to rustops-server & browser.
-            tokio::spawn(async {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-                let _ = Command::new("systemctl")
-                    .args([
-                        "restart",
-                        "--no-block",
-                        "rustops-agent.service",
-                        "rustops.service",
-                    ])
-                    .status()
-                    .await;
-            });
+            if let Ok(out) = &reload_out
+                && !out.status.success()
+            {
+                tracing::warn!(
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "systemctl daemon-reload returned non-zero during self-update"
+                );
+            }
+
+            // Schedule restart OUTSIDE rustops-agent's own cgroup via a transient systemd timer
+            // so restarting rustops-agent never terminates the restart command before rustops.service restarts.
+            let systemctl_bin = if Path::new("/usr/bin/systemctl").is_file() {
+                "/usr/bin/systemctl"
+            } else {
+                "/bin/systemctl"
+            };
+            let transient_unit = format!("rustops-self-update-{nonce}");
+            let scheduled_via_timer = Command::new("systemd-run")
+                .args([
+                    "--unit",
+                    &transient_unit,
+                    "--on-active=2s",
+                    "--collect",
+                    systemctl_bin,
+                    "restart",
+                    "rustops.service",
+                    "rustops-agent.service",
+                ])
+                .output()
+                .await
+                .map(|out| {
+                    if !out.status.success() {
+                        tracing::warn!(
+                            stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                            "systemd-run restart scheduling failed; falling back to direct systemctl"
+                        );
+                    }
+                    out.status.success()
+                })
+                .unwrap_or(false);
+
+            if !scheduled_via_timer {
+                // Fallback: restart rustops.service FIRST, then rustops-agent.service LAST.
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let res = Command::new("systemctl")
+                        .args([
+                            "restart",
+                            "--no-block",
+                            "rustops.service",
+                            "rustops-agent.service",
+                        ])
+                        .output()
+                        .await;
+                    if let Ok(out) = res
+                        && !out.status.success()
+                    {
+                        tracing::error!(
+                            stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                            "fallback systemctl restart failed during self-update"
+                        );
+                    }
+                });
+            }
             restarted = true;
         }
     }

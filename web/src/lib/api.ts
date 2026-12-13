@@ -332,7 +332,7 @@ export async function applySystemUpdate(targetTag?: string): Promise<ApplyUpdate
 export async function checkHealth(): Promise<{ status: string; version?: string }> {
   return apiFetch<{ status: string; version?: string }>(
     '/api/v1/health',
-    {},
+    { cache: 'no-store' },
     { skipUnauthorizedCallback: true },
   );
 }
