@@ -97,6 +97,7 @@ async fn spawn_in_process_server(
         agent,
         events,
         jobs: jobs.clone(),
+        cipher: rustops_server::crypto::SecretsCipher::ephemeral(),
         rate_limiter: Arc::new(LoginRateLimiter::new()),
         config,
     });

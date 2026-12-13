@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod auth;
+pub mod deploy;
 pub mod discovery;
 pub mod events;
 pub mod jobs;
@@ -15,7 +16,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use serde_json::json;
 use tower_http::trace::TraceLayer;
@@ -24,6 +25,7 @@ use uuid::Uuid;
 use crate::agent_client::AgentClient;
 use crate::auth::{AuthState, LoginRateLimiter, PeerInfo};
 use crate::config::ServerConfig;
+use crate::crypto::SecretsCipher;
 use crate::db::{AuditRecord, DbPools};
 use crate::events::{EVENT_AUDIT_CREATED, EventBus};
 use crate::jobs::JobRunner;
@@ -35,6 +37,7 @@ pub struct AppState {
     pub agent: Arc<dyn AgentClient>,
     pub events: Arc<EventBus>,
     pub jobs: JobRunner,
+    pub cipher: SecretsCipher,
     pub rate_limiter: Arc<LoginRateLimiter>,
     pub config: ServerConfig,
 }
@@ -152,6 +155,25 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(services::list_projects).post(services::create_project),
         )
         .route("/api/v1/projects/{id}/adopt", post(services::adopt_project))
+        .route("/api/v1/projects/{id}/deploy", post(deploy::trigger_deploy))
+        .route(
+            "/api/v1/projects/{id}/secrets",
+            get(deploy::list_project_secrets).post(deploy::set_project_secret),
+        )
+        .route(
+            "/api/v1/projects/{id}/secrets/{key}",
+            delete(deploy::delete_project_secret),
+        )
+        .route(
+            "/api/v1/projects/{id}/scan-secrets",
+            post(deploy::scan_project_secrets),
+        )
+        .route("/api/v1/deployments", get(deploy::list_deployments))
+        .route("/api/v1/deployments/{id}", get(deploy::get_deployment))
+        .route(
+            "/api/v1/deployments/{id}/rollback",
+            post(deploy::rollback_deployment),
+        )
         .route("/api/v1/services", get(services::list_services))
         .route("/api/v1/services/{id}/adopt", post(services::adopt_service))
         .route("/api/v1/services/{id}/start", post(services::start_service))

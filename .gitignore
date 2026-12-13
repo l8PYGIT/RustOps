@@ -23,6 +23,9 @@ __pycache__/
 *.pem
 *.key
 *secret*
+!migrations/*.sql
+!crates/**/*.rs
+!web/src/**
 *credential*
 id_rsa*
 *.db

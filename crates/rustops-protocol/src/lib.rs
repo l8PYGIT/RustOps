@@ -1,6 +1,7 @@
 pub mod discovery;
 pub mod domain;
 pub mod framing;
+pub mod manifest;
 pub mod policy;
 pub mod rpc;
 
@@ -12,6 +13,9 @@ pub use discovery::{
 };
 pub use domain::{JobState, Ownership, ParseDomainEnumError, Runtime, ServiceStatus};
 pub use framing::{FramingError, read_frame, write_frame};
+pub use manifest::{
+    HealthcheckKind, ManifestError, ProjectManifest, validate_ssrf_safe_healthcheck,
+};
 pub use policy::{
     AdoptBoundariesConfig, BuildPolicyConfig, DiscoveryPolicyConfig, PolicyConfig,
     PolicyParseError, ProtectedPolicyConfig, RpcPolicyConfig,

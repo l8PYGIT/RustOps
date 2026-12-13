@@ -1,0 +1,343 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Extension, Path as AxumPath, State};
+use axum::http::StatusCode;
+use rustops_protocol::{HealthcheckKind, validate_ssrf_safe_healthcheck};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::api::{ApiError, AppState, RequestId, publish_audit_event};
+use crate::auth::Actor;
+use crate::db::{
+    AuditRepo, DeploymentRepo, NewAuditEntry, NewDeployment, NewJob, ProjectRepo, SecretRepo,
+    new_id,
+};
+use crate::deploy::scan_directory_for_secrets;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TriggerDeployRequest {
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub run_on_host_build: bool,
+    pub compose_file: Option<String>,
+    pub systemd_unit: Option<String>,
+    pub healthcheck_kind: Option<HealthcheckKind>,
+    pub healthcheck_target: Option<String>,
+    pub rollback_on_failure: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetSecretRequest {
+    pub key: String,
+    pub value: String,
+}
+
+pub async fn trigger_deploy(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    AxumPath(project_key): AxumPath<String>,
+    payload: Option<Json<TriggerDeployRequest>>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let req = payload.map(|Json(p)| p).unwrap_or_default();
+    if let (Some(kind), Some(target)) = (req.healthcheck_kind, req.healthcheck_target.as_deref())
+        && let Err(msg) = validate_ssrf_safe_healthcheck(kind, target)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "ssrf_blocked",
+            msg,
+            request_id,
+        ));
+    }
+
+    let project = ProjectRepo::get_by_id_or_slug(&state.db.reader, &project_key)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| {
+            ApiError::not_found(&request_id, format!("project '{project_key}' not found"))
+        })?;
+
+    let prev = DeploymentRepo::latest_succeeded(&state.db.reader, &project.id)
+        .await
+        .ok()
+        .flatten()
+        .map(|d| d.release_id);
+    let release_id = format!(
+        "rel-{}",
+        new_id()
+            .replace('-', "")
+            .chars()
+            .take(12)
+            .collect::<String>()
+    );
+
+    let deployment = DeploymentRepo::create(
+        &state.db.writer,
+        NewDeployment {
+            project_id: project.id.clone(),
+            release_id: release_id.clone(),
+            commit_sha: req.commit_sha.clone(),
+            previous_release_id: prev.clone(),
+            created_by: actor.audit_actor(),
+        },
+    )
+    .await
+    .map_err(|err| ApiError::internal(&request_id, format!("failed creating deployment: {err}")))?;
+
+    let job = state
+        .jobs
+        .enqueue_and_wake(NewJob {
+            kind: "project.deploy".to_owned(),
+            target_type: Some("project".to_owned()),
+            target_id: Some(project.id.clone()),
+            idempotency_key: None,
+            payload_json: json!({
+                "deployment_id": deployment.id,
+                "project_id": project.id,
+                "release_id": release_id,
+                "previous_release_id": prev,
+                "run_on_host_build": req.run_on_host_build,
+                "compose_file": req.compose_file,
+                "systemd_unit": req.systemd_unit,
+                "healthcheck_kind": req.healthcheck_kind,
+                "healthcheck_target": req.healthcheck_target,
+                "rollback_on_failure": req.rollback_on_failure.unwrap_or(true),
+            }),
+            max_attempts: 1,
+            created_by: actor.audit_actor(),
+        })
+        .await
+        .map_err(|err| {
+            ApiError::internal(&request_id, format!("failed enqueueing deploy: {err}"))
+        })?;
+
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "deployment.enqueued".to_owned(),
+            target_type: Some("deployment".to_owned()),
+            target_id: Some(deployment.id.clone()),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({ "project_id": project.id, "job_id": job.id }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "job_id": job.id, "deployment_id": deployment.id })),
+    ))
+}
+
+pub async fn list_deployments(
+    State(state): State<Arc<AppState>>,
+    _actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let deployments = DeploymentRepo::list(&state.db.reader, 50)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+    Ok(Json(
+        json!({ "deployments": deployments, "total": deployments.len() }),
+    ))
+}
+
+pub async fn get_deployment(
+    State(state): State<Arc<AppState>>,
+    _actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let dep = DeploymentRepo::get_by_id(&state.db.reader, &id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| ApiError::not_found(&request_id, format!("deployment '{id}' not found")))?;
+    Ok(Json(json!({ "deployment": dep })))
+}
+
+pub async fn rollback_deployment(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let dep = DeploymentRepo::get_by_id(&state.db.reader, &id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| ApiError::not_found(&request_id, format!("deployment '{id}' not found")))?;
+
+    let target_release = dep
+        .previous_release_id
+        .clone()
+        .unwrap_or_else(|| dep.release_id.clone());
+
+    let job = state
+        .jobs
+        .enqueue_and_wake(NewJob {
+            kind: "project.rollback".to_owned(),
+            target_type: Some("deployment".to_owned()),
+            target_id: Some(dep.id.clone()),
+            idempotency_key: None,
+            payload_json: json!({
+                "deployment_id": dep.id,
+                "project_id": dep.project_id,
+                "target_release_id": target_release,
+                "systemd_unit": null,
+            }),
+            max_attempts: 1,
+            created_by: actor.audit_actor(),
+        })
+        .await
+        .map_err(|err| {
+            ApiError::internal(&request_id, format!("failed enqueueing rollback: {err}"))
+        })?;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "job_id": job.id, "deployment_id": dep.id })),
+    ))
+}
+
+pub async fn list_project_secrets(
+    State(state): State<Arc<AppState>>,
+    _actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    AxumPath(project_key): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let project = ProjectRepo::get_by_id_or_slug(&state.db.reader, &project_key)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| {
+            ApiError::not_found(&request_id, format!("project '{project_key}' not found"))
+        })?;
+
+    let secrets = SecretRepo::list_metadata(&state.db.reader, &project.id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+    Ok(Json(json!({ "secrets": secrets })))
+}
+
+pub async fn set_project_secret(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    AxumPath(project_key): AxumPath<String>,
+    Json(req): Json<SetSecretRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let key = req.key.trim();
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(ApiError::bad_request(
+            &request_id,
+            "secret key must be non-empty UPPER_SNAKE_CASE",
+        ));
+    }
+
+    let project = ProjectRepo::get_by_id_or_slug(&state.db.reader, &project_key)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| {
+            ApiError::not_found(&request_id, format!("project '{project_key}' not found"))
+        })?;
+
+    let meta = SecretRepo::upsert(
+        &state.db.writer,
+        &state.cipher,
+        &project.id,
+        key,
+        &req.value,
+    )
+    .await
+    .map_err(|err| ApiError::internal(&request_id, format!("failed storing secret: {err}")))?;
+
+    // Audit key name ONLY — NEVER log secret value!
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "secret.set".to_owned(),
+            target_type: Some("project".to_owned()),
+            target_id: Some(project.id.clone()),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({ "key": key, "key_version": meta.key_version }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok(Json(json!({ "secret": meta })))
+}
+
+pub async fn delete_project_secret(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    AxumPath((project_key, key)): AxumPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let project = ProjectRepo::get_by_id_or_slug(&state.db.reader, &project_key)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| {
+            ApiError::not_found(&request_id, format!("project '{project_key}' not found"))
+        })?;
+
+    let deleted = SecretRepo::delete(&state.db.writer, &project.id, &key)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "secret.delete".to_owned(),
+            target_type: Some("project".to_owned()),
+            target_id: Some(project.id.clone()),
+            result: if deleted { "ok" } else { "not_found" }.to_owned(),
+            request_id,
+            details_json: json!({ "key": key }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+pub async fn scan_project_secrets(
+    State(state): State<Arc<AppState>>,
+    _actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    AxumPath(project_key): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let project = ProjectRepo::get_by_id_or_slug(&state.db.reader, &project_key)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| {
+            ApiError::not_found(&request_id, format!("project '{project_key}' not found"))
+        })?;
+
+    let findings = scan_directory_for_secrets(Path::new(&project.working_dir));
+    Ok(Json(json!({
+        "clean": findings.is_empty(),
+        "findings": findings,
+    })))
+}

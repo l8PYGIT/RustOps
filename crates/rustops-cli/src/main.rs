@@ -63,6 +63,16 @@ enum Commands {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    /// Trigger a deployment for a project
+    Deploy {
+        /// Project ID or slug
+        project: String,
+    },
+    /// Roll back a deployment to its previous release
+    Rollback {
+        /// Deployment ID
+        deployment_id: String,
+    },
     /// Inspect background jobs
     Jobs {
         #[command(subcommand)]
@@ -221,6 +231,22 @@ async fn main() -> ExitCode {
             }
         },
         Commands::Logs { service, limit } => run_service_logs(&client, &service, limit).await,
+        Commands::Deploy { project } => {
+            run_simple_post(
+                &client,
+                &format!("/api/v1/projects/{project}/deploy"),
+                "deploy",
+            )
+            .await
+        }
+        Commands::Rollback { deployment_id } => {
+            run_simple_post(
+                &client,
+                &format!("/api/v1/deployments/{deployment_id}/rollback"),
+                "rollback",
+            )
+            .await
+        }
         Commands::Jobs { command } => match command {
             JobsCommands::List { limit } => run_jobs_list(&client, limit).await,
         },

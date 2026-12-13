@@ -102,6 +102,7 @@ async fn discovery_scan_persists_deterministic_inventory_and_rescan_has_zero_dup
         agent,
         events,
         jobs,
+        cipher: rustops_server::crypto::SecretsCipher::ephemeral(),
         rate_limiter: Arc::new(LoginRateLimiter::new()),
         config: ServerConfig::default(),
     });

@@ -11,6 +11,7 @@ pub const EVENT_HOST_METRICS: &str = "host.metrics";
 pub const EVENT_AUDIT_CREATED: &str = "audit.created";
 pub const EVENT_DISCOVERY_UPDATED: &str = "discovery.updated";
 pub const EVENT_SERVICE_UPDATED: &str = "service.updated";
+pub const EVENT_DEPLOYMENT_UPDATED: &str = "deployment.updated";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServerEvent {

@@ -42,6 +42,7 @@ async fn setup_app() -> (TempDir, Arc<AppState>, Arc<FakeAgentClient>) {
         agent: fake_agent.clone(),
         events,
         jobs,
+        cipher: rustops_server::crypto::SecretsCipher::ephemeral(),
         rate_limiter: Arc::new(LoginRateLimiter::new()),
         config,
     });

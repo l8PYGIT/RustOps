@@ -15,19 +15,21 @@
     type User,
   } from './lib/api';
   import Audit from './routes/Audit.svelte';
+  import Deployments from './routes/Deployments.svelte';
   import Discovery from './routes/Discovery.svelte';
   import Jobs from './routes/Jobs.svelte';
   import Login from './routes/Login.svelte';
   import Overview from './routes/Overview.svelte';
   import Services from './routes/Services.svelte';
 
-  type Route = 'overview' | 'discovery' | 'services' | 'jobs' | 'audit';
+  type Route = 'overview' | 'discovery' | 'services' | 'deployments' | 'jobs' | 'audit';
   type AuthPhase = 'checking' | 'unauthenticated' | 'authenticated' | 'error';
 
   const ROUTE_PATHS: Record<Route, string> = {
     overview: '/',
     discovery: '/discovery',
     services: '/services',
+    deployments: '/deployments',
     jobs: '/jobs',
     audit: '/audit',
   };
@@ -35,6 +37,7 @@
   function routeFromPath(pathname: string): Route {
     if (pathname.startsWith('/discovery')) return 'discovery';
     if (pathname.startsWith('/services')) return 'services';
+    if (pathname.startsWith('/deployments')) return 'deployments';
     if (pathname.startsWith('/jobs')) return 'jobs';
     if (pathname.startsWith('/audit')) return 'audit';
     return 'overview';
@@ -63,6 +66,7 @@
     'audit.created': new Set(),
     'discovery.updated': new Set(),
     'service.updated': new Set(),
+    'deployment.updated': new Set(),
   };
 
   let sharedEventSource: EventSource | null = null;
@@ -102,6 +106,7 @@
       'audit.created',
       'discovery.updated',
       'service.updated',
+      'deployment.updated',
     ];
     for (const eventType of eventTypes) {
       es.addEventListener(eventType, (event) => {
@@ -259,7 +264,7 @@
             </span>
             <div class="min-w-0">
               <div class="text-sm font-semibold leading-tight truncate">RustOps</div>
-              <div class="text-[11px] tabular-nums" style="color: var(--muted);">v0.3 Management</div>
+              <div class="text-[11px] tabular-nums" style="color: var(--muted);">v0.4 Git & Deploy</div>
             </div>
           </div>
         </div>
@@ -297,6 +302,17 @@
             class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
           >
             Services
+          </a>
+          <a
+            href="/deployments"
+            onclick={(e) => {
+              e.preventDefault();
+              navigate('deployments');
+            }}
+            aria-current={activeRoute === 'deployments' ? 'page' : undefined}
+            class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
+          >
+            Deployments
           </a>
           <a
             href="/jobs"
@@ -362,6 +378,8 @@
         <Discovery {subscribeSse} />
       {:else if activeRoute === 'services'}
         <Services {subscribeSse} />
+      {:else if activeRoute === 'deployments'}
+        <Deployments {subscribeSse} />
       {:else if activeRoute === 'jobs'}
         <Jobs {sseStatus} {subscribeSse} />
       {:else}

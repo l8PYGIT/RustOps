@@ -1,3 +1,4 @@
+pub mod deploy;
 pub mod discovery_scan;
 pub mod system_check;
 
@@ -15,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::agent_client::AgentClient;
+use crate::crypto::SecretsCipher;
 use crate::db::{
     AuditRecord, AuditRepo, DbError, DbPools, JobRecord, JobRepo, NewAuditEntry, NewJob,
     ReconcileOutcome, new_id,
@@ -51,6 +53,7 @@ pub struct JobRunner {
     db: DbPools,
     agent: Arc<dyn AgentClient>,
     events: EventBus,
+    cipher: SecretsCipher,
     lease_owner: String,
     notify: Arc<Notify>,
     active_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
@@ -62,10 +65,16 @@ impl JobRunner {
             db,
             agent,
             events,
+            cipher: SecretsCipher::ephemeral(),
             lease_owner: format!("server-{}", Uuid::now_v7()),
             notify: Arc::new(Notify::new()),
             active_tokens: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_cipher(mut self, cipher: SecretsCipher) -> Self {
+        self.cipher = cipher;
+        self
     }
 
     pub fn with_lease_owner(mut self, lease_owner: impl Into<String>) -> Self {
@@ -352,6 +361,20 @@ impl JobRunner {
             "discovery.scan" => {
                 discovery_scan::execute(&self.db, self.agent.as_ref(), &self.events, job, cancel)
                     .await
+            }
+            "project.deploy" => {
+                deploy::execute_deploy(
+                    &self.db,
+                    self.agent.as_ref(),
+                    &self.events,
+                    &self.cipher,
+                    job,
+                    cancel,
+                )
+                .await
+            }
+            "project.rollback" => {
+                deploy::execute_rollback(&self.db, self.agent.as_ref(), &self.events, job).await
             }
             other => Err(JobRunnerError::UnsupportedKind(other.to_owned())),
         }

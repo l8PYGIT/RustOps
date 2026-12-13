@@ -279,7 +279,8 @@ export type SseEventType =
   | 'job.updated'
   | 'audit.created'
   | 'discovery.updated'
-  | 'service.updated';
+  | 'service.updated'
+  | 'deployment.updated';
 export type SseSubscribe = (eventType: SseEventType, listener: (data: string) => void) => () => void;
 
 export function isAbortError(err: unknown): boolean {
@@ -443,6 +444,59 @@ export async function getServiceMetrics(
   return apiFetch<ServiceMetricsResponse>(
     `/api/v1/services/${encodeURIComponent(id)}/metrics`,
     { signal },
+  );
+}
+
+export interface ProjectView {
+  id: string;
+  slug: string;
+  name: string;
+  ownership: string;
+  working_dir: string;
+  repository_url: string | null;
+  branch: string | null;
+}
+
+export interface DeploymentView {
+  id: string;
+  project_id: string;
+  release_id: string;
+  commit_sha: string | null;
+  artifact_digest: string | null;
+  previous_release_id: string | null;
+  state: string;
+  health_result: string | null;
+  error_message: string | null;
+  created_by: string;
+  created_at: string;
+  finished_at: string | null;
+}
+
+export async function listProjects(signal?: AbortSignal): Promise<{ projects: ProjectView[] }> {
+  return apiFetch<{ projects: ProjectView[] }>('/api/v1/projects', { signal });
+}
+
+export async function listDeployments(
+  signal?: AbortSignal,
+): Promise<{ deployments: DeploymentView[] }> {
+  return apiFetch<{ deployments: DeploymentView[] }>('/api/v1/deployments', { signal });
+}
+
+export async function triggerDeploy(
+  projectId: string,
+): Promise<{ job_id: string; deployment_id: string }> {
+  return apiFetch<{ job_id: string; deployment_id: string }>(
+    `/api/v1/projects/${encodeURIComponent(projectId)}/deploy`,
+    { method: 'POST', body: JSON.stringify({}) },
+  );
+}
+
+export async function rollbackDeployment(
+  deploymentId: string,
+): Promise<{ job_id: string; deployment_id: string }> {
+  return apiFetch<{ job_id: string; deployment_id: string }>(
+    `/api/v1/deployments/${encodeURIComponent(deploymentId)}/rollback`,
+    { method: 'POST', body: JSON.stringify({}) },
   );
 }
 

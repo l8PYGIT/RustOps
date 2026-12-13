@@ -10,6 +10,7 @@ use rustops_server::agent_client::{AgentClient, UnixAgentClient};
 use rustops_server::api::AppState;
 use rustops_server::auth::{LoginRateLimiter, MIN_PASSWORD_LEN, hash_password_async};
 use rustops_server::config::ServerConfig;
+use rustops_server::crypto::SecretsCipher;
 use rustops_server::db::{AuditRepo, DbPools, NewAuditEntry, UserRepo, new_id};
 use rustops_server::events::EventBus;
 use rustops_server::jobs::JobRunner;
@@ -91,9 +92,17 @@ async fn run_serve(config_path: Option<&Path>) -> Result<(), String> {
         )
     })?;
 
+    let key_path = config.db_path.with_extension("key");
+    let cipher = SecretsCipher::load_or_create(&key_path).map_err(|e| {
+        format!(
+            "failed to load/create secrets key '{}': {e}",
+            key_path.display()
+        )
+    })?;
     let agent: Arc<dyn AgentClient> = Arc::new(UnixAgentClient::new(&config.agent_socket));
     let events = Arc::new(EventBus::new());
-    let jobs = JobRunner::new(db.clone(), Arc::clone(&agent), (*events).clone());
+    let jobs = JobRunner::new(db.clone(), Arc::clone(&agent), (*events).clone())
+        .with_cipher(cipher.clone());
 
     let report = jobs
         .reconcile_on_startup()
@@ -157,6 +166,7 @@ async fn run_serve(config_path: Option<&Path>) -> Result<(), String> {
         agent,
         events,
         jobs,
+        cipher,
         rate_limiter: Arc::new(LoginRateLimiter::new()),
         config,
     });

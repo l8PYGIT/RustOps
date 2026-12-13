@@ -144,6 +144,8 @@ struct FakeAgentState {
     discovery_snapshot: DiscoverySnapshot,
     service_statuses: HashMap<(Runtime, String), ServiceStatus>,
     service_logs: HashMap<(Runtime, String), Vec<LogEntry>>,
+    healthcheck_healthy: bool,
+    activated_releases: Vec<String>,
     scripted: VecDeque<Result<AgentResponse, RpcError>>,
     calls: Vec<RpcRequestEnvelope>,
 }
@@ -186,6 +188,8 @@ impl FakeAgentClient {
                 discovery_snapshot: DiscoverySnapshot::default(),
                 service_statuses: HashMap::new(),
                 service_logs: HashMap::new(),
+                healthcheck_healthy: true,
+                activated_releases: Vec::new(),
                 scripted: VecDeque::new(),
                 calls: Vec::new(),
             })),
@@ -232,6 +236,16 @@ impl FakeAgentClient {
     ) {
         let mut guard = self.state.lock().expect("fake agent mutex poisoned");
         guard.service_logs.insert((runtime, target.into()), entries);
+    }
+
+    pub fn set_healthcheck_healthy(&self, healthy: bool) {
+        let mut guard = self.state.lock().expect("fake agent mutex poisoned");
+        guard.healthcheck_healthy = healthy;
+    }
+
+    pub fn activated_releases(&self) -> Vec<String> {
+        let guard = self.state.lock().expect("fake agent mutex poisoned");
+        guard.activated_releases.clone()
     }
 
     pub fn push_scripted_result(&self, result: Result<AgentResponse, RpcError>) {
@@ -420,6 +434,36 @@ impl AgentClient for FakeAgentClient {
                     pids: Some(4),
                     uptime_secs: Some(1200),
                 }))
+            }
+            AgentOperation::StageRelease {
+                project_slug,
+                release_id,
+                ..
+            } => Ok(AgentResponse::ReleaseStaged {
+                release_path: format!("/srv/rustops/releases/{project_slug}/{release_id}"),
+                artifact_digest: format!("sha256:fake-{release_id}"),
+            }),
+            AgentOperation::ActivateRelease {
+                project_slug,
+                release_id,
+                ..
+            } => {
+                guard.activated_releases.push(release_id.clone());
+                Ok(AgentResponse::ReleaseActivated {
+                    active_symlink: format!("/srv/rustops/apps/{project_slug}/current"),
+                    release_path: format!("/srv/rustops/releases/{project_slug}/{release_id}"),
+                })
+            }
+            AgentOperation::RunHealthcheck { target, .. } => {
+                let healthy = guard.healthcheck_healthy;
+                Ok(AgentResponse::HealthcheckResult {
+                    healthy,
+                    detail: if healthy {
+                        format!("fake healthy: {target}")
+                    } else {
+                        format!("fake unhealthy: {target}")
+                    },
+                })
             }
         }
     }

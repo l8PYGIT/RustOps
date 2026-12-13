@@ -15,6 +15,7 @@ use rustops_protocol::{
 use tokio::net::{UnixListener, UnixStream};
 use tokio_util::sync::CancellationToken;
 
+use crate::deploy;
 use crate::discovery;
 use crate::host::collect_host_info;
 use crate::ops::OperationRegistry;
@@ -357,6 +358,67 @@ async fn dispatch_operation(
             };
             let metrics = runtime::fetch_service_metrics(&engine, rt, &target).await?;
             Ok(AgentResponse::ServiceMetrics(metrics))
+        }
+        AgentOperation::StageRelease {
+            project_slug,
+            release_id,
+            source_dir,
+            env_vars,
+            run_on_host_build,
+            compose_file,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (release_path, artifact_digest) = deploy::stage_release(
+                &engine,
+                &project_slug,
+                &release_id,
+                &source_dir,
+                &env_vars,
+                run_on_host_build,
+                compose_file.as_deref(),
+            )
+            .await?;
+            Ok(AgentResponse::ReleaseStaged {
+                release_path,
+                artifact_digest,
+            })
+        }
+        AgentOperation::ActivateRelease {
+            project_slug,
+            release_id,
+            systemd_unit,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (active_symlink, release_path) = deploy::activate_release(
+                &engine,
+                &project_slug,
+                &release_id,
+                systemd_unit.as_deref(),
+            )
+            .await?;
+            Ok(AgentResponse::ReleaseActivated {
+                active_symlink,
+                release_path,
+            })
+        }
+        AgentOperation::RunHealthcheck {
+            kind,
+            target,
+            timeout_secs,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (healthy, detail) =
+                deploy::run_healthcheck(&engine, kind, &target, timeout_secs).await?;
+            Ok(AgentResponse::HealthcheckResult { healthy, detail })
         }
     }
 }

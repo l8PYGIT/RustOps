@@ -5,6 +5,7 @@ use thiserror::Error;
 
 use crate::discovery::{DiscoverySnapshot, ProjectDirSummary};
 use crate::domain::{Runtime, ServiceStatus};
+use crate::manifest::HealthcheckKind;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcRequestEnvelope {
@@ -108,6 +109,24 @@ pub enum AgentOperation {
         runtime: Runtime,
         target: String,
     },
+    StageRelease {
+        project_slug: String,
+        release_id: String,
+        source_dir: String,
+        env_vars: Vec<(String, String)>,
+        run_on_host_build: bool,
+        compose_file: Option<String>,
+    },
+    ActivateRelease {
+        project_slug: String,
+        release_id: String,
+        systemd_unit: Option<String>,
+    },
+    RunHealthcheck {
+        kind: HealthcheckKind,
+        target: String,
+        timeout_secs: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -181,6 +200,18 @@ pub enum AgentResponse {
     },
     ServiceLogs(ServiceLogsPage),
     ServiceMetrics(ServiceMetrics),
+    ReleaseStaged {
+        release_path: String,
+        artifact_digest: String,
+    },
+    ReleaseActivated {
+        active_symlink: String,
+        release_path: String,
+    },
+    HealthcheckResult {
+        healthy: bool,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

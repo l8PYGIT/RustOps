@@ -93,6 +93,7 @@ async fn discovered_service_cannot_be_controlled_and_policy_gates_adopt_and_logs
         agent,
         events,
         jobs,
+        cipher: rustops_server::crypto::SecretsCipher::ephemeral(),
         rate_limiter: Arc::new(LoginRateLimiter::new()),
         config: ServerConfig::default(),
     });
