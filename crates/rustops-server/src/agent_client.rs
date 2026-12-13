@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rustops_protocol::{
-    AgentOperation, AgentResponse, DiscoverySnapshot, FramingError, HostInfoSnapshot,
+    AgentOperation, AgentResponse, DiscoverySnapshot, FramingError, HostInfoSnapshot, LogEntry,
     MAX_FRAME_BYTES, OperationState, OperationStatusView, PROTOCOL_VERSION, PolicySummaryView,
     ProjectDirSummary, RpcError, RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope, Runtime,
-    read_frame, write_frame,
+    ServiceActionKind, ServiceLogsPage, ServiceMetrics, ServiceStatus, read_frame, write_frame,
 };
 use tokio::net::UnixStream;
 
@@ -142,6 +142,8 @@ struct FakeAgentState {
     target_policies: HashMap<(Runtime, String), Result<(bool, String), RpcError>>,
     operations: HashMap<String, OperationStatusView>,
     discovery_snapshot: DiscoverySnapshot,
+    service_statuses: HashMap<(Runtime, String), ServiceStatus>,
+    service_logs: HashMap<(Runtime, String), Vec<LogEntry>>,
     scripted: VecDeque<Result<AgentResponse, RpcError>>,
     calls: Vec<RpcRequestEnvelope>,
 }
@@ -182,6 +184,8 @@ impl FakeAgentClient {
                 target_policies: HashMap::new(),
                 operations: HashMap::new(),
                 discovery_snapshot: DiscoverySnapshot::default(),
+                service_statuses: HashMap::new(),
+                service_logs: HashMap::new(),
                 scripted: VecDeque::new(),
                 calls: Vec::new(),
             })),
@@ -218,6 +222,16 @@ impl FakeAgentClient {
     pub fn set_discovery_snapshot(&self, snapshot: DiscoverySnapshot) {
         let mut guard = self.state.lock().expect("fake agent mutex poisoned");
         guard.discovery_snapshot = snapshot;
+    }
+
+    pub fn set_service_logs(
+        &self,
+        runtime: Runtime,
+        target: impl Into<String>,
+        entries: Vec<LogEntry>,
+    ) {
+        let mut guard = self.state.lock().expect("fake agent mutex poisoned");
+        guard.service_logs.insert((runtime, target.into()), entries);
     }
 
     pub fn push_scripted_result(&self, result: Result<AgentResponse, RpcError>) {
@@ -335,6 +349,77 @@ impl AgentClient for FakeAgentClient {
                         compose_files: Vec::new(),
                     }))
                 }
+            }
+            AgentOperation::ServiceStatus { runtime, target } => {
+                let status = guard
+                    .service_statuses
+                    .get(&(runtime, target))
+                    .copied()
+                    .unwrap_or(ServiceStatus::Running);
+                Ok(AgentResponse::ServiceStatus(status))
+            }
+            AgentOperation::ServiceAction {
+                runtime,
+                target,
+                action,
+            } => {
+                // Honor configured target policy in FakeAgentClient too!
+                if let Some(decision) = guard.target_policies.get(&(runtime, target.clone())) {
+                    match decision {
+                        Ok((true, _)) => {}
+                        Ok((false, reason)) => {
+                            return Err(RpcError {
+                                code: RpcErrorCode::PolicyDenied,
+                                message: reason.clone(),
+                            });
+                        }
+                        Err(err) => return Err(err.clone()),
+                    }
+                } else {
+                    return Err(RpcError {
+                        code: RpcErrorCode::PolicyDenied,
+                        message: "denied by fake default policy".to_owned(),
+                    });
+                }
+                let next_status = match action {
+                    ServiceActionKind::Start | ServiceActionKind::Restart => ServiceStatus::Running,
+                    ServiceActionKind::Stop => ServiceStatus::Stopped,
+                };
+                guard
+                    .service_statuses
+                    .insert((runtime, target.clone()), next_status);
+                Ok(AgentResponse::ServiceActionResult {
+                    status: next_status,
+                    message: format!("fake {} {} ok", action.as_str(), target),
+                })
+            }
+            AgentOperation::ServiceLogs {
+                runtime,
+                target,
+                limit,
+                cursor: _,
+            } => {
+                let entries = guard
+                    .service_logs
+                    .get(&(runtime, target))
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(limit.clamp(1, 500))
+                    .collect();
+                Ok(AgentResponse::ServiceLogs(ServiceLogsPage {
+                    entries,
+                    next_cursor: None,
+                    truncated: false,
+                }))
+            }
+            AgentOperation::ServiceMetrics { .. } => {
+                Ok(AgentResponse::ServiceMetrics(ServiceMetrics {
+                    cpu_percent: Some(0.4),
+                    memory_bytes: Some(32 * 1024 * 1024),
+                    pids: Some(4),
+                    uptime_secs: Some(1200),
+                }))
             }
         }
     }

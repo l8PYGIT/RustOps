@@ -19,19 +19,22 @@
   import Jobs from './routes/Jobs.svelte';
   import Login from './routes/Login.svelte';
   import Overview from './routes/Overview.svelte';
+  import Services from './routes/Services.svelte';
 
-  type Route = 'overview' | 'discovery' | 'jobs' | 'audit';
+  type Route = 'overview' | 'discovery' | 'services' | 'jobs' | 'audit';
   type AuthPhase = 'checking' | 'unauthenticated' | 'authenticated' | 'error';
 
   const ROUTE_PATHS: Record<Route, string> = {
     overview: '/',
     discovery: '/discovery',
+    services: '/services',
     jobs: '/jobs',
     audit: '/audit',
   };
 
   function routeFromPath(pathname: string): Route {
     if (pathname.startsWith('/discovery')) return 'discovery';
+    if (pathname.startsWith('/services')) return 'services';
     if (pathname.startsWith('/jobs')) return 'jobs';
     if (pathname.startsWith('/audit')) return 'audit';
     return 'overview';
@@ -59,6 +62,7 @@
     'job.updated': new Set(),
     'audit.created': new Set(),
     'discovery.updated': new Set(),
+    'service.updated': new Set(),
   };
 
   let sharedEventSource: EventSource | null = null;
@@ -97,6 +101,7 @@
       'job.updated',
       'audit.created',
       'discovery.updated',
+      'service.updated',
     ];
     for (const eventType of eventTypes) {
       es.addEventListener(eventType, (event) => {
@@ -254,7 +259,7 @@
             </span>
             <div class="min-w-0">
               <div class="text-sm font-semibold leading-tight truncate">RustOps</div>
-              <div class="text-[11px] tabular-nums" style="color: var(--muted);">v0.2 Discovery</div>
+              <div class="text-[11px] tabular-nums" style="color: var(--muted);">v0.3 Management</div>
             </div>
           </div>
         </div>
@@ -281,6 +286,17 @@
             class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
           >
             Discovery
+          </a>
+          <a
+            href="/services"
+            onclick={(e) => {
+              e.preventDefault();
+              navigate('services');
+            }}
+            aria-current={activeRoute === 'services' ? 'page' : undefined}
+            class="nav-link rounded-md px-3 py-2 text-sm font-medium whitespace-nowrap"
+          >
+            Services
           </a>
           <a
             href="/jobs"
@@ -344,6 +360,8 @@
         <Overview onNavigate={navigate} {subscribeSse} />
       {:else if activeRoute === 'discovery'}
         <Discovery {subscribeSse} />
+      {:else if activeRoute === 'services'}
+        <Services {subscribeSse} />
       {:else if activeRoute === 'jobs'}
         <Jobs {sseStatus} {subscribeSse} />
       {:else}

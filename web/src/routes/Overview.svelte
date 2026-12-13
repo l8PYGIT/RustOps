@@ -15,7 +15,7 @@
   } from '../lib/api';
 
   interface Props {
-    onNavigate: (route: 'overview' | 'discovery' | 'jobs' | 'audit') => void;
+    onNavigate: (route: 'overview' | 'discovery' | 'services' | 'jobs' | 'audit') => void;
     subscribeSse: SseSubscribe;
   }
 

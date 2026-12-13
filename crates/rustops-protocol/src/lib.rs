@@ -17,6 +17,7 @@ pub use policy::{
     PolicyParseError, ProtectedPolicyConfig, RpcPolicyConfig,
 };
 pub use rpc::{
-    AgentOperation, AgentResponse, HostInfoSnapshot, OperationState, OperationStatusView,
+    AgentOperation, AgentResponse, HostInfoSnapshot, LogEntry, OperationState, OperationStatusView,
     PolicySummaryView, RpcError, RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope,
+    ServiceActionKind, ServiceLogsPage, ServiceMetrics,
 };

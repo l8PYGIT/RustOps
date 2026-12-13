@@ -278,7 +278,8 @@ export type SseEventType =
   | 'host.metrics'
   | 'job.updated'
   | 'audit.created'
-  | 'discovery.updated';
+  | 'discovery.updated'
+  | 'service.updated';
 export type SseSubscribe = (eventType: SseEventType, listener: (data: string) => void) => () => void;
 
 export function isAbortError(err: unknown): boolean {
@@ -365,6 +366,84 @@ export async function getDiscoveryResults(
 ): Promise<DiscoveryResultsResponse> {
   const qs = runtime ? `?runtime=${encodeURIComponent(runtime)}` : '';
   return apiFetch<DiscoveryResultsResponse>(`/api/v1/discovery/results${qs}`, { signal });
+}
+
+export interface ServiceRecordView {
+  id: string;
+  project_id: string | null;
+  runtime: 'docker' | 'compose' | 'systemd' | 'python' | 'supervisor' | 'native';
+  external_id: string;
+  name: string;
+  ownership: 'discovered' | 'adopted' | 'managed' | 'external' | 'archived';
+  status: 'running' | 'stopped' | 'failed' | 'degraded' | 'unknown';
+  metadata_json: unknown;
+  last_seen_at: string;
+}
+
+export interface ServicesListResponse {
+  services: ServiceRecordView[];
+  total: number;
+}
+
+export interface ServiceLogsResponse {
+  service_id: string;
+  logs: {
+    entries: Array<{ timestamp: string | null; stream: string; line: string }>;
+    next_cursor: string | null;
+    truncated: boolean;
+  };
+}
+
+export interface ServiceMetricsResponse {
+  service_id: string;
+  metrics: {
+    cpu_percent: number | null;
+    memory_bytes: number | null;
+    pids: number | null;
+    uptime_secs: number | null;
+  };
+}
+
+export async function listServices(signal?: AbortSignal): Promise<ServicesListResponse> {
+  return apiFetch<ServicesListResponse>('/api/v1/services', { signal });
+}
+
+export async function adoptService(id: string): Promise<{ service: ServiceRecordView }> {
+  return apiFetch<{ service: ServiceRecordView }>(
+    `/api/v1/services/${encodeURIComponent(id)}/adopt`,
+    { method: 'POST', body: JSON.stringify({}) },
+  );
+}
+
+export async function serviceAction(
+  id: string,
+  action: 'start' | 'stop' | 'restart',
+): Promise<{ service: ServiceRecordView; message: string }> {
+  return apiFetch<{ service: ServiceRecordView; message: string }>(
+    `/api/v1/services/${encodeURIComponent(id)}/${action}`,
+    { method: 'POST', body: JSON.stringify({}) },
+  );
+}
+
+export async function getServiceLogs(
+  id: string,
+  limit = 100,
+  signal?: AbortSignal,
+): Promise<ServiceLogsResponse> {
+  return apiFetch<ServiceLogsResponse>(
+    `/api/v1/services/${encodeURIComponent(id)}/logs?limit=${limit}`,
+    { signal },
+  );
+}
+
+export async function getServiceMetrics(
+  id: string,
+  signal?: AbortSignal,
+): Promise<ServiceMetricsResponse> {
+  return apiFetch<ServiceMetricsResponse>(
+    `/api/v1/services/${encodeURIComponent(id)}/metrics`,
+    { signal },
+  );
 }
 
 export async function listAudit(

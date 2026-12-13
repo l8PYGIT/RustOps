@@ -19,6 +19,7 @@ use crate::discovery;
 use crate::host::collect_host_info;
 use crate::ops::OperationRegistry;
 use crate::policy_engine::PolicyEngine;
+use crate::runtime;
 
 pub struct AgentServer {
     listener: UnixListener,
@@ -308,6 +309,54 @@ async fn dispatch_operation(
                 message: format!("inspect project dir task failed: {err}"),
             })??;
             Ok(AgentResponse::ProjectDirSummary(summary))
+        }
+        AgentOperation::ServiceStatus {
+            runtime: rt,
+            target,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let status = runtime::query_service_status(&engine, rt, &target).await?;
+            Ok(AgentResponse::ServiceStatus(status))
+        }
+        AgentOperation::ServiceAction {
+            runtime: rt,
+            target,
+            action,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (status, message) =
+                runtime::execute_service_action(&engine, rt, &target, action).await?;
+            Ok(AgentResponse::ServiceActionResult { status, message })
+        }
+        AgentOperation::ServiceLogs {
+            runtime: rt,
+            target,
+            limit,
+            cursor: _,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let page = runtime::fetch_service_logs(&engine, rt, &target, limit).await?;
+            Ok(AgentResponse::ServiceLogs(page))
+        }
+        AgentOperation::ServiceMetrics {
+            runtime: rt,
+            target,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let metrics = runtime::fetch_service_metrics(&engine, rt, &target).await?;
+            Ok(AgentResponse::ServiceMetrics(metrics))
         }
     }
 }

@@ -1,0 +1,298 @@
+use rustops_protocol::{Ownership, Runtime, ServiceStatus};
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, SqlitePool};
+
+use crate::db::{DbError, new_id, now_rfc3339};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub ownership: Ownership,
+    pub working_dir: String,
+    pub repository_url: Option<String>,
+    pub branch: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewProject {
+    pub slug: String,
+    pub name: String,
+    pub ownership: Ownership,
+    pub working_dir: String,
+    pub repository_url: Option<String>,
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceRecord {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub runtime: Runtime,
+    pub external_id: String,
+    pub name: String,
+    pub ownership: Ownership,
+    pub status: ServiceStatus,
+    pub metadata_json: serde_json::Value,
+    pub last_seen_at: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl ServiceRecord {
+    /// Extracts the policy/agent runtime target name from `external_id` and `metadata_json`.
+    pub fn agent_target(&self) -> String {
+        match self.runtime {
+            Runtime::Systemd => self
+                .external_id
+                .strip_prefix("systemd:")
+                .unwrap_or(&self.name)
+                .to_owned(),
+            Runtime::Docker => self
+                .external_id
+                .strip_prefix("docker:")
+                .unwrap_or(&self.name)
+                .to_owned(),
+            Runtime::Compose => self
+                .metadata_json
+                .get("compose_file")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    self.external_id
+                        .strip_prefix("compose:")
+                        .and_then(|rest| rest.split(':').next())
+                        .unwrap_or(&self.name)
+                        .to_owned()
+                }),
+            Runtime::Supervisor => self
+                .external_id
+                .strip_prefix("supervisor:")
+                .unwrap_or(&self.name)
+                .to_owned(),
+            Runtime::Python | Runtime::Native => self.name.clone(),
+        }
+    }
+}
+
+pub struct ProjectRepo;
+
+impl ProjectRepo {
+    pub async fn create(pool: &SqlitePool, new: NewProject) -> Result<ProjectRecord, DbError> {
+        let id = new_id();
+        let now = now_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO projects (id, slug, name, ownership, working_dir, repository_url, branch, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+            "#,
+        )
+        .bind(&id)
+        .bind(&new.slug)
+        .bind(&new.name)
+        .bind(new.ownership.as_str())
+        .bind(&new.working_dir)
+        .bind(&new.repository_url)
+        .bind(&new.branch)
+        .bind(&now)
+        .execute(pool)
+        .await?;
+
+        Ok(ProjectRecord {
+            id,
+            slug: new.slug,
+            name: new.name,
+            ownership: new.ownership,
+            working_dir: new.working_dir,
+            repository_url: new.repository_url,
+            branch: new.branch,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub async fn list(pool: &SqlitePool) -> Result<Vec<ProjectRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, slug, name, ownership, working_dir, repository_url, branch, created_at, updated_at
+            FROM projects
+            ORDER BY name ASC
+            "#,
+        )
+        .fetch_all(pool)
+        .await?;
+
+        rows.into_iter().map(row_to_project).collect()
+    }
+
+    pub async fn get_by_id_or_slug(
+        pool: &SqlitePool,
+        key: &str,
+    ) -> Result<Option<ProjectRecord>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, slug, name, ownership, working_dir, repository_url, branch, created_at, updated_at
+            FROM projects
+            WHERE id = ?1 OR slug = ?1
+            LIMIT 1
+            "#,
+        )
+        .bind(key)
+        .fetch_optional(pool)
+        .await?;
+
+        row.map(row_to_project).transpose()
+    }
+
+    pub async fn set_ownership(
+        pool: &SqlitePool,
+        project_id: &str,
+        ownership: Ownership,
+    ) -> Result<bool, DbError> {
+        let now = now_rfc3339();
+        let res = sqlx::query("UPDATE projects SET ownership = ?2, updated_at = ?3 WHERE id = ?1")
+            .bind(project_id)
+            .bind(ownership.as_str())
+            .bind(&now)
+            .execute(pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+}
+
+pub struct ServiceRepo;
+
+impl ServiceRepo {
+    pub async fn list(pool: &SqlitePool) -> Result<Vec<ServiceRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, project_id, runtime, external_id, name, ownership, status,
+                   metadata_json, last_seen_at, created_at, updated_at
+            FROM services
+            ORDER BY ownership ASC, runtime ASC, name ASC
+            "#,
+        )
+        .fetch_all(pool)
+        .await?;
+
+        rows.into_iter().map(row_to_service).collect()
+    }
+
+    pub async fn list_for_project(
+        pool: &SqlitePool,
+        project_id: &str,
+    ) -> Result<Vec<ServiceRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, project_id, runtime, external_id, name, ownership, status,
+                   metadata_json, last_seen_at, created_at, updated_at
+            FROM services
+            WHERE project_id = ?1
+            ORDER BY name ASC
+            "#,
+        )
+        .bind(project_id)
+        .fetch_all(pool)
+        .await?;
+
+        rows.into_iter().map(row_to_service).collect()
+    }
+
+    pub async fn get_by_id_or_external(
+        pool: &SqlitePool,
+        key: &str,
+    ) -> Result<Option<ServiceRecord>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, project_id, runtime, external_id, name, ownership, status,
+                   metadata_json, last_seen_at, created_at, updated_at
+            FROM services
+            WHERE id = ?1 OR external_id = ?1
+            LIMIT 1
+            "#,
+        )
+        .bind(key)
+        .fetch_optional(pool)
+        .await?;
+
+        row.map(row_to_service).transpose()
+    }
+
+    pub async fn set_ownership(
+        pool: &SqlitePool,
+        service_id: &str,
+        ownership: Ownership,
+    ) -> Result<bool, DbError> {
+        let now = now_rfc3339();
+        let res = sqlx::query("UPDATE services SET ownership = ?2, updated_at = ?3 WHERE id = ?1")
+            .bind(service_id)
+            .bind(ownership.as_str())
+            .bind(&now)
+            .execute(pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn update_status(
+        pool: &SqlitePool,
+        service_id: &str,
+        status: ServiceStatus,
+    ) -> Result<bool, DbError> {
+        let now = now_rfc3339();
+        let res = sqlx::query(
+            "UPDATE services SET status = ?2, last_seen_at = ?3, updated_at = ?3 WHERE id = ?1",
+        )
+        .bind(service_id)
+        .bind(status.as_str())
+        .bind(&now)
+        .execute(pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+}
+
+fn row_to_project(row: sqlx::sqlite::SqliteRow) -> Result<ProjectRecord, DbError> {
+    let own_str: String = row.try_get("ownership")?;
+    Ok(ProjectRecord {
+        id: row.try_get("id")?,
+        slug: row.try_get("slug")?,
+        name: row.try_get("name")?,
+        ownership: own_str
+            .parse()
+            .map_err(|_| DbError::InvalidDomainValue(own_str))?,
+        working_dir: row.try_get("working_dir")?,
+        repository_url: row.try_get("repository_url")?,
+        branch: row.try_get("branch")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn row_to_service(row: sqlx::sqlite::SqliteRow) -> Result<ServiceRecord, DbError> {
+    let rt_str: String = row.try_get("runtime")?;
+    let own_str: String = row.try_get("ownership")?;
+    let st_str: String = row.try_get("status")?;
+    let meta_raw: String = row.try_get("metadata_json")?;
+    Ok(ServiceRecord {
+        id: row.try_get("id")?,
+        project_id: row.try_get("project_id")?,
+        runtime: rt_str
+            .parse()
+            .map_err(|_| DbError::InvalidDomainValue(rt_str))?,
+        external_id: row.try_get("external_id")?,
+        name: row.try_get("name")?,
+        ownership: own_str
+            .parse()
+            .map_err(|_| DbError::InvalidDomainValue(own_str))?,
+        status: st_str
+            .parse()
+            .map_err(|_| DbError::InvalidDomainValue(st_str))?,
+        metadata_json: serde_json::from_str(&meta_raw)?,
+        last_seen_at: row.try_get("last_seen_at")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}

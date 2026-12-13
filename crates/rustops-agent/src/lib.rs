@@ -2,6 +2,7 @@ pub mod discovery;
 pub mod host;
 pub mod ops;
 pub mod policy_engine;
+pub mod runtime;
 pub mod server;
 
 pub use ops::OperationRegistry;

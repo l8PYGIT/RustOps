@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::discovery::{DiscoverySnapshot, ProjectDirSummary};
-use crate::domain::Runtime;
+use crate::domain::{Runtime, ServiceStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcRequestEnvelope {
@@ -75,11 +75,79 @@ pub enum AgentOperation {
     Ping,
     HostInfo,
     PolicySummary,
-    CheckTargetPolicy { runtime: Runtime, target: String },
-    OperationStatus { op_id: String },
-    CancelOperation { op_id: String },
+    CheckTargetPolicy {
+        runtime: Runtime,
+        target: String,
+    },
+    OperationStatus {
+        op_id: String,
+    },
+    CancelOperation {
+        op_id: String,
+    },
     DiscoverAll,
-    InspectProjectDir { path: String },
+    InspectProjectDir {
+        path: String,
+    },
+    ServiceStatus {
+        runtime: Runtime,
+        target: String,
+    },
+    ServiceAction {
+        runtime: Runtime,
+        target: String,
+        action: ServiceActionKind,
+    },
+    ServiceLogs {
+        runtime: Runtime,
+        target: String,
+        limit: usize,
+        cursor: Option<String>,
+    },
+    ServiceMetrics {
+        runtime: Runtime,
+        target: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceActionKind {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl ServiceActionKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub timestamp: Option<String>,
+    pub stream: String,
+    pub line: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceLogsPage {
+    pub entries: Vec<LogEntry>,
+    pub next_cursor: Option<String>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServiceMetrics {
+    pub cpu_percent: Option<f64>,
+    pub memory_bytes: Option<u64>,
+    pub pids: Option<u64>,
+    pub uptime_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,6 +174,13 @@ pub enum AgentResponse {
     },
     DiscoverySnapshot(DiscoverySnapshot),
     ProjectDirSummary(ProjectDirSummary),
+    ServiceStatus(ServiceStatus),
+    ServiceActionResult {
+        status: ServiceStatus,
+        message: String,
+    },
+    ServiceLogs(ServiceLogsPage),
+    ServiceMetrics(ServiceMetrics),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

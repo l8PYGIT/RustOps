@@ -2,6 +2,7 @@ pub mod audit;
 pub mod discovery;
 pub mod hosts;
 pub mod jobs;
+pub mod services;
 pub mod users;
 
 use std::path::Path;
@@ -19,6 +20,7 @@ pub use discovery::{
 };
 pub use hosts::{HostRecord, HostRepo};
 pub use jobs::{JobRecord, JobRepo, NewJob, ReconcileOutcome};
+pub use services::{NewProject, ProjectRecord, ProjectRepo, ServiceRecord, ServiceRepo};
 pub use users::{NewSession, SessionRecord, UserRecord, UserRepo};
 
 #[derive(Debug, Clone)]

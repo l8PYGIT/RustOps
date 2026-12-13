@@ -45,6 +45,24 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage projects
+    Projects {
+        #[command(subcommand)]
+        command: ProjectsCommands,
+    },
+    /// Manage services (list, adopt, start, stop, restart)
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommands,
+    },
+    /// Fetch bounded redacted logs for a service
+    Logs {
+        /// Service ID or external_id
+        service: String,
+        /// Number of lines (1..=500)
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
     /// Inspect background jobs
     Jobs {
         #[command(subcommand)]
@@ -64,6 +82,28 @@ enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProjectsCommands {
+    /// List registered projects
+    List,
+    /// Adopt a project within host policy boundaries
+    Adopt { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceCommands {
+    /// List discovered and adopted services
+    List,
+    /// Adopt a discovered service within host policy boundaries
+    Adopt { id: String },
+    /// Start an adopted/managed service
+    Start { id: String },
+    /// Stop an adopted/managed service
+    Stop { id: String },
+    /// Restart an adopted/managed service
+    Restart { id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -134,6 +174,53 @@ async fn main() -> ExitCode {
         Commands::Status { json } => run_status(&client, json).await,
         Commands::Doctor { run_async } => run_doctor(&client, run_async).await,
         Commands::Scan { json } => run_scan(&client, json).await,
+        Commands::Projects { command } => match command {
+            ProjectsCommands::List => run_projects_list(&client).await,
+            ProjectsCommands::Adopt { id } => {
+                run_simple_post(
+                    &client,
+                    &format!("/api/v1/projects/{id}/adopt"),
+                    "project adopt",
+                )
+                .await
+            }
+        },
+        Commands::Service { command } => match command {
+            ServiceCommands::List => run_services_list(&client).await,
+            ServiceCommands::Adopt { id } => {
+                run_simple_post(
+                    &client,
+                    &format!("/api/v1/services/{id}/adopt"),
+                    "service adopt",
+                )
+                .await
+            }
+            ServiceCommands::Start { id } => {
+                run_simple_post(
+                    &client,
+                    &format!("/api/v1/services/{id}/start"),
+                    "service start",
+                )
+                .await
+            }
+            ServiceCommands::Stop { id } => {
+                run_simple_post(
+                    &client,
+                    &format!("/api/v1/services/{id}/stop"),
+                    "service stop",
+                )
+                .await
+            }
+            ServiceCommands::Restart { id } => {
+                run_simple_post(
+                    &client,
+                    &format!("/api/v1/services/{id}/restart"),
+                    "service restart",
+                )
+                .await
+            }
+        },
+        Commands::Logs { service, limit } => run_service_logs(&client, &service, limit).await,
         Commands::Jobs { command } => match command {
             JobsCommands::List { limit } => run_jobs_list(&client, limit).await,
         },
@@ -464,6 +551,113 @@ async fn run_scan(client: &CliClient, raw_json: bool) -> ExitCode {
         }
         Err(err) => {
             print_client_error("scan", sock, &err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_projects_list(client: &CliClient) -> ExitCode {
+    match client
+        .get_json::<serde_json::Value>("/api/v1/projects")
+        .await
+    {
+        Ok(val) => {
+            let list = val
+                .get("projects")
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if list.is_empty() {
+                println!("No projects registered.");
+            } else {
+                for p in list {
+                    println!(
+                        "{:<20}  {:<12}  {}",
+                        p.get("slug").and_then(|v| v.as_str()).unwrap_or("-"),
+                        p.get("ownership").and_then(|v| v.as_str()).unwrap_or("-"),
+                        p.get("working_dir").and_then(|v| v.as_str()).unwrap_or("-")
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_client_error("projects list", client.socket_path(), &err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_services_list(client: &CliClient) -> ExitCode {
+    match client
+        .get_json::<serde_json::Value>("/api/v1/services")
+        .await
+    {
+        Ok(val) => {
+            let list = val
+                .get("services")
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if list.is_empty() {
+                println!("No services found. Run `rustops scan` first.");
+            } else {
+                for s in list {
+                    println!(
+                        "{:<10}  {:<10}  {:<10}  {}",
+                        s.get("runtime").and_then(|v| v.as_str()).unwrap_or("-"),
+                        s.get("ownership").and_then(|v| v.as_str()).unwrap_or("-"),
+                        s.get("status").and_then(|v| v.as_str()).unwrap_or("-"),
+                        s.get("external_id").and_then(|v| v.as_str()).unwrap_or("-")
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_client_error("service list", client.socket_path(), &err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_simple_post(client: &CliClient, path: &str, label: &str) -> ExitCode {
+    match client.post_json::<serde_json::Value>(path, None).await {
+        Ok(val) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_client_error(label, client.socket_path(), &err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_service_logs(client: &CliClient, service: &str, limit: usize) -> ExitCode {
+    let uri = format!(
+        "/api/v1/services/{service}/logs?limit={}",
+        limit.clamp(1, 500)
+    );
+    match client.get_json::<serde_json::Value>(&uri).await {
+        Ok(val) => {
+            let entries = val
+                .pointer("/logs/entries")
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for entry in entries {
+                if let Some(line) = entry.get("line").and_then(|v| v.as_str()) {
+                    println!("{line}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_client_error("logs", client.socket_path(), &err);
             ExitCode::FAILURE
         }
     }

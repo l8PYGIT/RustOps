@@ -3,6 +3,7 @@ pub mod auth;
 pub mod discovery;
 pub mod events;
 pub mod jobs;
+pub mod services;
 pub mod system;
 
 use std::convert::Infallible;
@@ -146,6 +147,27 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/system/check", post(system::system_check))
         .route("/api/v1/discovery/scan", post(discovery::trigger_scan))
         .route("/api/v1/discovery/results", get(discovery::get_results))
+        .route(
+            "/api/v1/projects",
+            get(services::list_projects).post(services::create_project),
+        )
+        .route("/api/v1/projects/{id}/adopt", post(services::adopt_project))
+        .route("/api/v1/services", get(services::list_services))
+        .route("/api/v1/services/{id}/adopt", post(services::adopt_service))
+        .route("/api/v1/services/{id}/start", post(services::start_service))
+        .route("/api/v1/services/{id}/stop", post(services::stop_service))
+        .route(
+            "/api/v1/services/{id}/restart",
+            post(services::restart_service),
+        )
+        .route(
+            "/api/v1/services/{id}/logs",
+            get(services::get_service_logs),
+        )
+        .route(
+            "/api/v1/services/{id}/metrics",
+            get(services::get_service_metrics),
+        )
         .route("/api/v1/jobs", get(jobs::list_jobs))
         .route("/api/v1/jobs/{id}", get(jobs::get_job))
         .route("/api/v1/jobs/{id}/cancel", post(jobs::cancel_job))

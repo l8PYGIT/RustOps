@@ -6,6 +6,7 @@ pub mod db;
 pub mod discovery;
 pub mod events;
 pub mod jobs;
+pub mod redact;
 pub mod ui;
 
 use std::fs;
