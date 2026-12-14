@@ -2,6 +2,14 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [2.3.1] - 2026-12-14 — App Stack Alias Sync, Network Drift Detection & Compose Override Fixes
+
+### Fixed
+- **Preserve `rustops.toml` `[network].alias` in Database Wizard & Deploy Sync (`DatabaseWizardModal.svelte`, `jobs/deploy.rs`):** Stops pre-filling `project.slug` into `network_alias` (which permanently shadowed manifest aliases like `alias = "drive"` in SQLite), omits `network_alias` when `shared_network` is disabled so isolated stack aliases are never wiped, and validates `m.network.alias` directly during post-deploy sync.
+- **Detect Stack `network_mode` & Project `shared_network` Drift (`db/stacks.rs`, `db/services.rs`):** Marks deployed members' `active_env_fingerprint` as stale (`stale:network_mode` / `stale:network_config`) whenever a stack switches between `shared` and `isolated` or a project toggles `shared_network`, ensuring UI drift badges and **Smart Stack Deploy** redeploy containers onto the updated Docker network instead of skipping them.
+- **Enforce Stack-Scoped Alias Uniqueness on Project Create/Update (`api/services.rs`):** Checks `ProjectRepo::find_alias_conflict` in `POST /api/v1/projects` and `PATCH /api/v1/projects/{id}` when assigning `stack_id` or updating `network_alias`, returning `409 Conflict` (`alias_conflict`) on sibling collisions.
+- **Preserve RustOps Compose Project & Network Override in `Runtime::Compose` (`crates/rustops-agent/src/runtime/mod.rs`):** Passes `-p rustops-<slug>` and `-f docker-compose.rustops-network.yml` for RustOps release compose actions (`start`/`stop`/`restart`) and `logs` triggered from Services.
+
 ## [2.3.0] - 2026-12-14 — Real Deploy Cancellation, Queued Deploy Cleanup & BuildKit Acceleration
 
 ### Added
