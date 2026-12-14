@@ -81,13 +81,14 @@
   let formRepo = $state('');
   let formBranch = $state('main');
   let formRuntime = $state('auto');
-  let formPort = $state<string | number>('3000');
+  let formPort = $state<string | number>('');
   let formHealthPath = $state('');
   let formWorkingDir = $state('');
   let formCredentialId = $state('');
   let formGitToken = $state('');
   let formAutoDeploy = $state(false);
   let formStackId = $state('');
+  let formDeployOrder = $state<string | number>('');
 
   // Remote repo picker state
   let remoteRepos = $state<RemoteRepoView[]>([]);
@@ -330,6 +331,16 @@
         feedback = { kind: 'err', text: 'Port must be a number between 1 and 65535.' };
         return;
       }
+      const trimmedOrder = String(formDeployOrder ?? '').trim();
+      const deployOrderNum =
+        formStackId && trimmedOrder ? Number.parseInt(trimmedOrder, 10) : undefined;
+      if (
+        deployOrderNum !== undefined &&
+        (!Number.isInteger(deployOrderNum) || deployOrderNum < 1 || deployOrderNum > 9999)
+      ) {
+        feedback = { kind: 'err', text: 'Deploy order must be a number between 1 and 9999.' };
+        return;
+      }
 
       const res = await createProject({
         name: formName.trim(),
@@ -344,6 +355,7 @@
         git_token: formCredentialId ? undefined : formGitToken.trim() || undefined,
         auto_deploy: formAutoDeploy,
         stack_id: formStackId || undefined,
+        deploy_order: deployOrderNum,
       });
 
       feedback = {
@@ -357,13 +369,14 @@
       formRepo = '';
       formBranch = 'main';
       formRuntime = 'auto';
-      formPort = '3000';
+      formPort = '';
       formHealthPath = '';
       formWorkingDir = '';
       formCredentialId = '';
       formGitToken = '';
       formAutoDeploy = false;
       formStackId = '';
+      formDeployOrder = '';
 
       await loadProjects(true);
       await openProject(res.project.slug);
@@ -1977,7 +1990,7 @@
               type="number"
               min="1"
               max="65535"
-              placeholder="3000"
+              placeholder="Auto from rustops.toml (e.g. 3000)"
               bind:value={formPort}
               class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
               style="background-color: var(--bg); color: var(--text);"
@@ -2035,6 +2048,23 @@
                 {/each}
               </select>
             </div>
+            {#if formStackId}
+              <div>
+                <label for="new-deploy-order" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+                  Deploy Order (lower deploys first)
+                </label>
+                <input
+                  id="new-deploy-order"
+                  type="number"
+                  min="1"
+                  max="9999"
+                  placeholder="100 (e.g. 10 for API, 20 for consumer)"
+                  bind:value={formDeployOrder}
+                  class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                  style="background-color: var(--bg); color: var(--text);"
+                />
+              </div>
+            {/if}
           {/if}
         </div>
 

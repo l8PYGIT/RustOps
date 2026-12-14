@@ -296,6 +296,37 @@ impl ProjectRepo {
         Ok(())
     }
 
+    /// Persists `rustops.toml`-derived `port` and `network_alias` onto the project record ONLY
+    /// when the corresponding column is still unset (`NULL`/empty), preserving explicit UI overrides.
+    pub async fn sync_manifest_network_defaults(
+        pool: &SqlitePool,
+        project_id: &str,
+        port: Option<u16>,
+        network_alias: Option<&str>,
+    ) -> Result<(), DbError> {
+        let clean_alias = network_alias.map(str::trim).filter(|s| !s.is_empty());
+        if port.is_none() && clean_alias.is_none() {
+            return Ok(());
+        }
+        let now = now_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE projects
+            SET port = COALESCE(port, ?2),
+                network_alias = COALESCE(NULLIF(TRIM(network_alias), ''), ?3),
+                updated_at = ?4
+            WHERE id = ?1
+            "#,
+        )
+        .bind(project_id)
+        .bind(port.map(i64::from))
+        .bind(clean_alias)
+        .bind(&now)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     /// Checks whether `alias` collides with another project's DNS alias in the target scope.
     /// When `stack_scope` is `Some(stack_id)`, checks uniqueness within that stack.
     /// When `stack_scope` is `None`, checks global `rustops-shared` alias & slug collisions.

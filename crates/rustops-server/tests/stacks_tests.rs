@@ -529,3 +529,502 @@ async fn stack_deploy_fails_fast_and_aborts_downstream_when_upstream_fails() {
     shutdown.cancel();
     let _ = handle.await;
 }
+
+async fn create_git_repo_with_files(dir: &Path, files: &[(&str, &str)]) -> String {
+    fs::create_dir_all(dir).unwrap();
+    for (rel, content) in files {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "RustOps Test"],
+        vec!["config", "user.email", "test@rustops.local"],
+        vec!["add", "."],
+        vec!["commit", "-m", "initial commit"],
+    ] {
+        let out = Command::new("git")
+            .args(&args)
+            .current_dir(dir)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    format!("file://{}", dir.display())
+}
+
+#[tokio::test]
+async fn isolated_stack_manifest_postgres_keeps_shared_network_aliasless_syncs_port_alias_and_preserves_http_healthcheck()
+ {
+    let tmp = TempDir::new().unwrap();
+    let db = DbPools::connect(&tmp.path().join("rustops.db"))
+        .await
+        .unwrap();
+    let cipher = SecretsCipher::ephemeral();
+    let agent = Arc::new(FakeAgentClient::new());
+    let events = Arc::new(EventBus::new());
+    let jobs = JobRunner::new(db.clone(), agent.clone(), (*events).clone())
+        .with_cipher(cipher.clone())
+        .with_staging_root(tmp.path().join("staging"));
+
+    let shutdown = CancellationToken::new();
+    let handle = jobs.clone().spawn(shutdown.clone());
+
+    let state = Arc::new(AppState {
+        db: db.clone(),
+        agent: agent.clone(),
+        jobs: jobs.clone(),
+        events: events.clone(),
+        config: ServerConfig::default(),
+        cipher: cipher.clone(),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+    });
+    let app = build_router(state);
+
+    let drive_repo = create_git_repo_with_files(
+        &tmp.path().join("drive-repo"),
+        &[
+            (
+                "compose.yml",
+                "services:\n  app:\n    image: nginx:alpine\n    ports:\n      - \"127.0.0.1:8052:8052\"\n",
+            ),
+            (
+                "rustops.toml",
+                r#"schema_version = 1
+
+[project]
+name = "loopy-drive"
+runtime = "compose"
+
+[network]
+port = 8052
+subdomain = "drive"
+alias = "drive"
+
+[compose]
+file = "compose.yml"
+service = "app"
+
+[services.postgres]
+enabled = true
+mode = "shared"
+env = "LOOPY_DRIVE_DATABASE_URL"
+
+[env]
+required = ["LOOPY_DRIVE_DATABASE_URL"]
+
+[healthcheck]
+type = "http"
+path = "/healthz"
+timeout_secs = 10
+"#,
+            ),
+        ],
+    )
+    .await;
+
+    let self_repo = create_git_repo_with_files(
+        &tmp.path().join("self-repo"),
+        &[
+            (
+                "docker-compose.yml",
+                "services:\n  selfl8-server:\n    image: nginx:alpine\n    ports:\n      - \"127.0.0.1:8080:8080\"\n",
+            ),
+            (
+                "rustops.toml",
+                r#"schema_version = 1
+
+[project]
+name = "selfl8-server"
+runtime = "compose"
+
+[network]
+port = 8080
+subdomain = "self"
+alias = "selfl8"
+
+[compose]
+file = "docker-compose.yml"
+service = "selfl8-server"
+
+[services.postgres]
+enabled = true
+mode = "shared"
+
+[env]
+required = ["DATABASE_URL", "DRIVE_URL"]
+
+[healthcheck]
+type = "http"
+path = "/healthz"
+timeout_secs = 25
+"#,
+            ),
+        ],
+    )
+    .await;
+
+    // Create both projects leaving port, network_alias, and healthcheck_path unset (relying on rustops.toml).
+    let (st, drive_proj) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "loopy-drive",
+            "name": "Loopy Drive",
+            "repository_url": drive_repo,
+            "branch": "main",
+            "runtime": "auto"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "drive proj: {drive_proj}");
+    let drive_id = drive_proj["project"]["id"].as_str().unwrap().to_owned();
+
+    let (st, self_proj) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "selfl8-server",
+            "name": "SelfL8 Server",
+            "repository_url": self_repo,
+            "branch": "main",
+            "runtime": "auto"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "self proj: {self_proj}");
+    let self_id = self_proj["project"]["id"].as_str().unwrap().to_owned();
+
+    let (st, _) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/stacks",
+        Some(json!({
+            "slug": "selfl8-stack",
+            "name": "SelfL8 Stack",
+            "network_mode": "isolated",
+            "members": [
+                { "project_id": drive_id, "deploy_order": 10 },
+                { "project_id": self_id, "deploy_order": 20 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Downstream member references upstream alias & port declared ONLY in upstream rustops.toml!
+    let (st, _) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/selfl8-server/secrets/bulk",
+        Some(json!({
+            "dotenv": "DRIVE_URL=${{drive.INTERNAL_URL}}",
+            "replace_all": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1st stack deploy (smart): #10 loopy-drive syncs port=8052 & alias=drive, then #20 resolves ${{drive.INTERNAL_URL}}!
+    let (st, trig) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/stacks/selfl8-stack/deploy",
+        Some(json!({ "mode": "smart" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let finished = wait_job_finished(&app, trig["job_id"].as_str().unwrap()).await;
+    assert_eq!(
+        finished["state"], "succeeded",
+        "stack deploy should succeed with manifest-synced alias & port: {finished}"
+    );
+
+    let calls = agent.calls();
+    let staged: Vec<_> = calls
+        .iter()
+        .filter_map(|c| match &c.operation {
+            AgentOperation::StageRelease {
+                project_slug,
+                env_vars,
+                shared_network,
+                network_alias,
+                shared_network_expose_alias,
+                stack_network,
+                stack_alias,
+                ..
+            } => Some((
+                project_slug.clone(),
+                env_vars.clone(),
+                *shared_network,
+                network_alias.clone(),
+                *shared_network_expose_alias,
+                stack_network.clone(),
+                stack_alias.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(staged.len(), 2);
+
+    // Bug 1: Both use [services.postgres] in rustops.toml WITHOUT shared_network=true -> DB-only aliasless leg!
+    for (slug, _, shared_net, global_alias, expose_alias, stack_net, _) in &staged {
+        assert!(
+            *shared_net,
+            "{slug} must attach to rustops-shared for managed Postgres"
+        );
+        assert!(
+            !*expose_alias,
+            "{slug} must NOT leak a global alias onto rustops-shared when network.shared_network is false"
+        );
+        assert_eq!(
+            global_alias.as_deref(),
+            None,
+            "{slug} must pass network_alias = None for DB-only shared leg"
+        );
+        assert_eq!(stack_net.as_deref(), Some("rustops-stack-selfl8-stack"));
+    }
+    assert_eq!(staged[0].6.as_deref(), Some("drive"));
+    assert_eq!(staged[1].6.as_deref(), Some("selfl8"));
+
+    // Bug 2: Manifest port & alias synced back to projects DB & resolved for downstream peer!
+    let self_env: std::collections::HashMap<_, _> = staged[1].1.iter().cloned().collect();
+    assert_eq!(
+        self_env.get("DRIVE_URL").map(String::as_str),
+        Some("http://drive:8052")
+    );
+    assert_eq!(
+        self_env.get("RUSTOPS_SERVICE_ALIAS").map(String::as_str),
+        Some("selfl8")
+    );
+
+    let (st, drive_after) = cli_json(&app, Method::GET, "/api/v1/projects/loopy-drive", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(drive_after["project"]["port"], 8052);
+    assert_eq!(drive_after["project"]["network_alias"], "drive");
+
+    // Verify smart deploy #2 skips both members (no false env_fingerprint drift after alias sync!)
+    let (st, trig_smart2) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/stacks/selfl8-stack/deploy",
+        Some(json!({ "mode": "smart" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let finished_smart2 = wait_job_finished(&app, trig_smart2["job_id"].as_str().unwrap()).await;
+    assert_eq!(finished_smart2["state"], "succeeded");
+    assert_eq!(
+        finished_smart2["result_json"]["skipped"], 2,
+        "synced alias must not cause false env_fingerprint drift: {finished_smart2}"
+    );
+
+    // Bug 3a: Force redeploy AFTER port=8052/8080 is in SQLite must STILL run HTTP /healthz from rustops.toml (NOT TCP)!
+    agent.reset_calls();
+    let (st, trig_force) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/stacks/selfl8-stack/deploy",
+        Some(json!({ "mode": "force" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let finished_force = wait_job_finished(&app, trig_force["job_id"].as_str().unwrap()).await;
+    assert_eq!(finished_force["state"], "succeeded");
+
+    let healthchecks: Vec<_> = agent
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c.operation {
+            AgentOperation::RunHealthcheck {
+                kind,
+                target,
+                timeout_secs,
+            } => Some((kind, target, timeout_secs, c.timeout_secs)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(healthchecks.len(), 2);
+    assert_eq!(
+        healthchecks[0].0,
+        rustops_protocol::HealthcheckKind::Http,
+        "must preserve manifest HTTP healthcheck even after project.port is synced"
+    );
+    assert_eq!(healthchecks[0].1, "http://127.0.0.1:8052/healthz");
+    assert_eq!(healthchecks[0].2, 10);
+    assert!(
+        healthchecks[0].3.unwrap_or(0) > 10,
+        "RPC timeout must exceed healthcheck timeout"
+    );
+
+    assert_eq!(healthchecks[1].0, rustops_protocol::HealthcheckKind::Http);
+    assert_eq!(healthchecks[1].1, "http://127.0.0.1:8080/healthz");
+    assert_eq!(healthchecks[1].2, 25);
+    assert!(
+        healthchecks[1].3.unwrap_or(0) > 25,
+        "RPC timeout must exceed 25s manifest healthcheck timeout (not capped at 20s)"
+    );
+
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
+struct FlakyStartupHealthcheckAgent {
+    inner: FakeAgentClient,
+    refused_count: usize,
+    attempts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl rustops_server::agent_client::AgentClient for FlakyStartupHealthcheckAgent {
+    async fn call(
+        &self,
+        req: rustops_protocol::RpcRequestEnvelope,
+    ) -> Result<rustops_protocol::AgentResponse, rustops_protocol::RpcError> {
+        if let AgentOperation::RunHealthcheck { .. } = &req.operation {
+            let attempt = self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.inner.call(req).await;
+            if attempt < self.refused_count {
+                return Ok(rustops_protocol::AgentResponse::HealthcheckResult {
+                    healthy: false,
+                    detail: "HTTP healthcheck error: Connection refused (os error 111)".to_owned(),
+                });
+            }
+            return Ok(rustops_protocol::AgentResponse::HealthcheckResult {
+                healthy: true,
+                detail: "HTTP status 200 (HTTP/1.1 200 OK)".to_owned(),
+            });
+        }
+        self.inner.call(req).await
+    }
+}
+
+#[tokio::test]
+async fn healthcheck_retries_transient_connection_refused_beyond_three_attempts_within_timeout() {
+    let tmp = TempDir::new().unwrap();
+    let db = DbPools::connect(&tmp.path().join("rustops.db"))
+        .await
+        .unwrap();
+    let cipher = SecretsCipher::ephemeral();
+    let inner = FakeAgentClient::new();
+    let agent = Arc::new(FlakyStartupHealthcheckAgent {
+        inner: inner.clone(),
+        refused_count: 4,
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let events = Arc::new(EventBus::new());
+    let jobs = JobRunner::new(db.clone(), agent.clone(), (*events).clone())
+        .with_cipher(cipher.clone())
+        .with_staging_root(tmp.path().join("staging"));
+
+    let shutdown = CancellationToken::new();
+    let handle = jobs.clone().spawn(shutdown.clone());
+
+    let state = Arc::new(AppState {
+        db: db.clone(),
+        agent: agent.clone(),
+        jobs: jobs.clone(),
+        events: events.clone(),
+        config: ServerConfig::default(),
+        cipher: cipher.clone(),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+    });
+    let app = build_router(state);
+
+    let repo = create_git_repo_with_files(
+        &tmp.path().join("slow-boot-repo"),
+        &[
+            (
+                "docker-compose.yml",
+                "services:\n  app:\n    image: nginx:alpine\n    ports:\n      - \"127.0.0.1:8080:8080\"\n",
+            ),
+            (
+                "rustops.toml",
+                r#"schema_version = 1
+
+[project]
+name = "slow-boot"
+runtime = "compose"
+
+[network]
+port = 8080
+
+[healthcheck]
+type = "http"
+path = "/healthz"
+timeout_secs = 10
+"#,
+            ),
+        ],
+    )
+    .await;
+
+    let (st, _) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "slow-boot",
+            "name": "Slow Boot",
+            "repository_url": repo,
+            "branch": "main",
+            "runtime": "auto"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, trig) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/slow-boot/deploy",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    let mut finished = json!({});
+    for _ in 0..120 {
+        let (st, body) = cli_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/jobs/{}", trig["job_id"].as_str().unwrap()),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let s = body["job"]["state"].as_str().unwrap_or("");
+        if matches!(s, "succeeded" | "failed" | "cancelled") {
+            finished = body["job"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        finished["state"], "succeeded",
+        "transient Connection refused during startup should succeed on attempt 5 within 10s timeout: {finished}"
+    );
+
+    let hc_attempts = inner
+        .calls()
+        .iter()
+        .filter(|c| matches!(c.operation, AgentOperation::RunHealthcheck { .. }))
+        .count();
+    assert_eq!(hc_attempts, 5);
+
+    shutdown.cancel();
+    let _ = handle.await;
+}

@@ -41,6 +41,8 @@ pub struct DeployJobPayload {
     pub systemd_unit: Option<String>,
     pub healthcheck_kind: Option<HealthcheckKind>,
     pub healthcheck_target: Option<String>,
+    #[serde(default)]
+    pub fallback_tcp_healthcheck: bool,
     #[serde(default = "default_rollback")]
     pub rollback_on_failure: bool,
 }
@@ -506,6 +508,9 @@ pub async fn execute_deploy_payload(
         });
     let isolated_stack = stack_opt.as_ref().filter(|s| s.network_mode == "isolated");
     let shared_stack = stack_opt.as_ref().filter(|s| s.network_mode == "shared");
+    let manifest_explicit_shared = loaded_manifest
+        .as_ref()
+        .is_some_and(|m| m.network.shared_network);
     let manifest_wants_shared = loaded_manifest
         .as_ref()
         .is_some_and(ProjectManifest::uses_shared_network);
@@ -513,10 +518,11 @@ pub async fn execute_deploy_payload(
         project.shared_network || shared_stack.is_some() || manifest_wants_shared;
     let effective_shared_network = explicit_global_shared || desired_pg.is_some();
     // Least-privilege dual network: isolated stack members only expose a global alias on
-    // rustops-shared when explicitly requested via rustops.toml (not merely via managed Postgres).
+    // rustops-shared when explicitly requested via rustops.toml `network.shared_network = true`
+    // (not merely via managed PostgreSQL).
     let shared_network_expose_alias = effective_shared_network
         && (isolated_stack.is_none()
-            || manifest_wants_shared
+            || manifest_explicit_shared
             || (project.shared_network && desired_pg.is_none()));
 
     let candidate_alias_raw = explicit_alias
@@ -701,6 +707,20 @@ pub async fn execute_deploy_payload(
     } else {
         None
     };
+    // Keep RUSTOPS_SERVICE_ALIAS aligned with the validated manifest/effective alias so both
+    // the staged `.env` and `active_env_fingerprint` match after manifest defaults are synced.
+    if stack_opt.is_some()
+        && let Some(clean_alias) = validated_alias.as_deref()
+    {
+        if let Some(entry) = env_vars
+            .iter_mut()
+            .find(|(k, _)| k == "RUSTOPS_SERVICE_ALIAS")
+        {
+            entry.1 = clean_alias.to_owned();
+        } else {
+            env_vars.push(("RUSTOPS_SERVICE_ALIAS".to_owned(), clean_alias.to_owned()));
+        }
+    }
     let final_env_fingerprint = compute_env_fingerprint(&env_vars);
     let effective_compose_service = loaded_manifest
         .as_ref()
@@ -956,6 +976,8 @@ pub async fn execute_deploy_payload(
                         .await;
                     }
                 },
+                None if payload.fallback_tcp_healthcheck => effective_port
+                    .map(|port| (HealthcheckKind::Tcp, format!("127.0.0.1:{port}"), 5)),
                 None => None,
             },
         },
@@ -963,46 +985,63 @@ pub async fn execute_deploy_payload(
 
     let mut health_summary = "skipped".to_owned();
     if let Some((kind, target, hc_timeout_secs)) = derived_hc {
-        let mut healthy = false;
-        let mut detail = String::new();
-        // Brief readiness retry for freshly started containers (max 3 attempts).
-        for attempt in 1..=3 {
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(u64::from(hc_timeout_secs));
+        let mut attempt: u32 = 0;
+
+        // Poll through the configured healthcheck timeout window for transient startup errors
+        // (e.g. Connection refused while DB migrations / bot init finish), while failing fast
+        // after 3 attempts on deterministic unhealthy responses.
+        let (healthy, detail) = loop {
+            if cancel.is_cancelled() {
+                return Err(JobRunnerError::Cancelled);
+            }
+            attempt = attempt.saturating_add(1);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let probe_timeout_secs = u32::try_from(remaining.as_millis().div_ceil(1000))
+                .unwrap_or(hc_timeout_secs)
+                .clamp(1, hc_timeout_secs);
+            let rpc_timeout_secs = probe_timeout_secs.saturating_add(5);
+
             let hc_res = agent
                 .call(RpcRequestEnvelope {
                     version: PROTOCOL_VERSION,
                     request_id: job_id.to_owned(),
                     actor: actor.to_owned(),
-                    timeout_secs: Some(20),
+                    timeout_secs: Some(rpc_timeout_secs),
                     operation: AgentOperation::RunHealthcheck {
                         kind,
                         target: target.clone(),
-                        timeout_secs: hc_timeout_secs,
+                        timeout_secs: probe_timeout_secs,
                     },
                 })
                 .await;
 
-            match hc_res {
+            let (ok, d) = match hc_res {
                 Ok(AgentResponse::HealthcheckResult {
                     healthy: ok,
                     detail: d,
-                }) => {
-                    healthy = ok;
-                    detail = d;
-                }
-                Ok(other) => {
-                    healthy = false;
-                    detail = format!("unexpected healthcheck response: {other:?}");
-                }
-                Err(err) => {
-                    healthy = false;
-                    detail = err.to_string();
-                }
+                }) => (ok, d),
+                Ok(other) => (false, format!("unexpected healthcheck response: {other:?}")),
+                Err(err) => (false, err.to_string()),
+            };
+            if ok {
+                break (true, d);
             }
-            if healthy || attempt == 3 {
-                break;
+            let transient = is_transient_healthcheck_failure(&d);
+            if !transient && attempt >= 3 {
+                break (false, d);
             }
-            tokio::time::sleep(Duration::from_millis(750)).await;
-        }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break (false, d);
+            }
+            let sleep_dur = Duration::from_millis(500).min(deadline.saturating_duration_since(now));
+            if sleep_dur.is_zero() {
+                break (false, d);
+            }
+            tokio::time::sleep(sleep_dur).await;
+        };
         health_summary = detail.clone();
         combined_logs.push(format!("[healthcheck] {target} -> {detail}"));
 
@@ -1285,6 +1324,20 @@ pub async fn execute_deploy_payload(
         ProjectRepo::set_active_env_fingerprint(&db.writer, &project.id, &final_env_fingerprint)
             .await;
 
+    let manifest_alias_to_sync = loaded_manifest
+        .as_ref()
+        .and_then(|m| m.network.alias.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and(validated_alias.as_deref());
+    let _ = ProjectRepo::sync_manifest_network_defaults(
+        &db.writer,
+        &project.id,
+        effective_port,
+        manifest_alias_to_sync,
+    )
+    .await;
+
     let result = json!({
         "deployment_id": payload.deployment_id,
         "release_id": payload.release_id,
@@ -1375,6 +1428,19 @@ pub async fn execute_rollback(
     .await;
     publish_deployment(db, events, &payload.deployment_id).await;
     Ok(res)
+}
+
+fn is_transient_healthcheck_failure(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected end of file")
+        || lower.contains("http status 0")
+        || lower.contains("http status 502")
+        || lower.contains("http status 503")
+        || lower.contains("timed out")
+        || lower.contains("status: starting")
 }
 
 async fn fail_deploy(

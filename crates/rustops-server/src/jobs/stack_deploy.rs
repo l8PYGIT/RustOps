@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use chrono::Utc;
-use rustops_protocol::{HealthcheckKind, RpcError, RpcErrorCode};
+use rustops_protocol::{RpcError, RpcErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -197,7 +197,6 @@ pub async fn execute_stack_deploy(
         )
         .await;
 
-        let (hc_kind, hc_target) = default_healthcheck_for_member(member);
         let member_payload = DeployJobPayload {
             deployment_id: dep.id.clone(),
             project_id: member.id.clone(),
@@ -206,8 +205,9 @@ pub async fn execute_stack_deploy(
             run_on_host_build: payload.run_on_host_build,
             compose_file: member.compose_file.clone(),
             systemd_unit: None,
-            healthcheck_kind: hc_kind,
-            healthcheck_target: hc_target,
+            healthcheck_kind: None,
+            healthcheck_target: None,
+            fallback_tcp_healthcheck: true,
             rollback_on_failure: true,
         };
 
@@ -377,35 +377,6 @@ async fn should_skip_smart_member(
         Some(format!("Up-to-date ({latest_sha}, env unchanged)"))
     } else {
         None
-    }
-}
-
-fn default_healthcheck_for_member(
-    project: &ProjectRecord,
-) -> (Option<HealthcheckKind>, Option<String>) {
-    let Some(port) = project.port else {
-        return (None, None);
-    };
-    if let Some(path) = project
-        .healthcheck_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let clean_path = if path.starts_with('/') {
-            path.to_owned()
-        } else {
-            format!("/{path}")
-        };
-        (
-            Some(HealthcheckKind::Http),
-            Some(format!("http://127.0.0.1:{port}{clean_path}")),
-        )
-    } else {
-        (
-            Some(HealthcheckKind::Tcp),
-            Some(format!("127.0.0.1:{port}")),
-        )
     }
 }
 
