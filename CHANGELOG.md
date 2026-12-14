@@ -2,6 +2,15 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [2.2.0] - 2026-12-14 — Database Operations Suite & Built-in Cron Jobs
+
+### Added
+- **Durable PostgreSQL Migration (`POST /api/v1/projects/{id}/database/migrate-target`, `jobs/db_migrate.rs`):** Migrate project databases between **Shared PostgreSQL**, **Dedicated PostgreSQL**, and **External PostgreSQL** via a durable `database.migrate` background job (optional brief app stop, `pg_dump -Fc` rollback backup, target provisioning, `pg_restore --no-owner --no-privileges` with automatic `public` schema/table/sequence ownership reassignment, encrypted `DATABASE_URL` update, and optional redeploy). Source databases are preserved until explicitly dropped.
+- **Direct SQLite & PostgreSQL Upload/Seed (`upload-sqlite`, `upload-postgres`):** Stream `.db`/`.sqlite`/`.sqlite3` files (up to 512 MiB in `O(1)` memory, `SQLite format 3\0` magic-byte validation) directly into a project's persistent `rustops_sqlite_<slug>` volume via `alpine:3` stdin streaming (compatible with `ProtectSystem=strict`, pre-overwrite snapshot, stale `-wal`/`-shm` cleanup, auto-configures `db_mode = "sqlite"` and env var). Upload PostgreSQL `.dump` (`PGDMP`) or `.sql` backups directly onto a project (auto-provisioning managed Postgres when needed).
+- **SQLite Volumes & Backups Management (`/api/v1/infra/sqlite/*`, `Databases.svelte`):** Inspect managed `rustops_sqlite_*` volumes, create online snapshots, download `.db` backups, restore with confirmation, and delete old SQLite or PostgreSQL backups.
+- **Cross-Project Connection String Sharing, Password Rotation & Safe Drop (`StackBuilderPanel.svelte`, `Databases.svelte`):** Audited masked-by-default Connection String reveal (`GET /api/v1/projects/{id}/database/connection`) with Internal URL, App Stack `${{alias.DATABASE_URL}}` reference, and `rustops-shared` attachment guidance (zero public DB ports); 1-click managed Postgres password rotation (`ALTER ROLE` + encrypted `SecretRepo` update); and typed-confirmation Safe Drop DB (`POST /api/v1/infra/postgres/drop`) with optional pre-drop backup and dedicated container/volume removal.
+- **Built-in Cron Jobs (`migrations/0014_cron_jobs.sql`, `/api/v1/cron-jobs/*`, `CronJobs.svelte`):** In-process 15s UTC scheduler (`CronScheduler`) with zero-dependency 5-field cron parser (`*`, `*/n`, ranges, lists, `@hourly`/`@daily`/`@weekly`/`@monthly`), live next-5-runs preview, minute-bucket idempotency, overlap prevention (`prevent_overlap`), manual **Run Now**, run history viewer, and support for `project_command`, `postgres_backup` (with `retention_count` pruning), and `sqlite_backup` (with `retention_count` pruning).
+
 ## [2.1.0] - 2026-12-14 — Private Container Registry Auth, Stack Isolation & Healthcheck Hardening
 
 ### Added
