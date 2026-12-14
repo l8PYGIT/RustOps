@@ -19,6 +19,7 @@
   import Audit from './routes/Audit.svelte';
   import Backups from './routes/Backups.svelte';
   import Credentials from './routes/Credentials.svelte';
+  import CronJobs from './routes/CronJobs.svelte';
   import Databases from './routes/Databases.svelte';
   import Deployments from './routes/Deployments.svelte';
   import Discovery from './routes/Discovery.svelte';
@@ -41,6 +42,7 @@
     | 'deployments'
     | 'backups'
     | 'domains'
+    | 'cron'
     | 'jobs'
     | 'audit';
   type AuthPhase = 'checking' | 'unauthenticated' | 'authenticated' | 'error';
@@ -68,6 +70,7 @@
     deployments: '/deployments',
     backups: '/backups',
     domains: '/domains',
+    cron: '/cron',
     jobs: '/jobs',
     audit: '/audit',
   };
@@ -83,6 +86,7 @@
     deployments: 'Deployments',
     backups: 'Backups',
     domains: 'Domains',
+    cron: 'Cron Jobs',
     jobs: 'Jobs',
     audit: 'Audit Log',
   };
@@ -162,6 +166,12 @@
       title: 'Operations',
       items: [
         {
+          route: 'cron',
+          label: 'Cron Jobs',
+          href: '/cron',
+          icon: 'M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z',
+        },
+        {
           route: 'jobs',
           label: 'Jobs',
           href: '/jobs',
@@ -187,6 +197,7 @@
     if (pathname.startsWith('/deployments')) return 'deployments';
     if (pathname.startsWith('/backups')) return 'backups';
     if (pathname.startsWith('/domains')) return 'domains';
+    if (pathname.startsWith('/cron')) return 'cron';
     if (pathname.startsWith('/jobs')) return 'jobs';
     if (pathname.startsWith('/audit')) return 'audit';
     return 'overview';
@@ -675,6 +686,8 @@
         <Backups />
       {:else if activeRoute === 'domains'}
         <Domains />
+      {:else if activeRoute === 'cron'}
+        <CronJobs />
       {:else if activeRoute === 'jobs'}
         <Jobs {sseStatus} {subscribeSse} />
       {:else}

@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod backup;
 pub mod credentials;
+pub mod cron;
 pub mod deploy;
 pub mod discovery;
 pub mod hosts;
@@ -28,6 +29,7 @@ pub use credentials::{
     CredentialMetadata, CredentialRepo, NewCredential, NewRegistryCredential,
     RegistryCredentialMetadata, RegistryCredentialRepo, UpdateCredential, UpdateRegistryCredential,
 };
+pub use cron::{CronJobRecord, CronRepo, CronRunRecord, NewCronJob, UpdateCronJob};
 pub use deploy::{
     DeploymentProgress, DeploymentRecord, DeploymentRepo, NewDeployment, SecretMetadata, SecretRepo,
 };

@@ -231,6 +231,13 @@ async fn process_request(
         | AgentOperation::EnsureSharedPostgres
         | AgentOperation::BackupPostgresDatabase { .. }
         | AgentOperation::RestorePostgresDatabase { .. }
+        | AgentOperation::ImportPostgresBackup { .. }
+        | AgentOperation::DumpExternalPostgres { .. }
+        | AgentOperation::RestoreExternalPostgres { .. }
+        | AgentOperation::DropPostgresDatabase { .. }
+        | AgentOperation::BackupSqliteVolume { .. }
+        | AgentOperation::RestoreSqliteBackup { .. }
+        | AgentOperation::ImportSqliteDatabase { .. }
         | AgentOperation::RunProjectCommand { .. }
         | AgentOperation::ActivateRelease { .. }
         | AgentOperation::SelfUpdate { .. }
@@ -548,6 +555,7 @@ async fn dispatch_operation(
             container_name,
             db_name,
             backup_filename,
+            target_role,
         } => {
             let engine = {
                 let guard = policy.read().expect("policy lock poisoned");
@@ -558,6 +566,7 @@ async fn dispatch_operation(
                 &container_name,
                 &db_name,
                 &backup_filename,
+                target_role.as_deref(),
             )
             .await?;
             Ok(AgentResponse::PostgresRestored {
@@ -566,6 +575,173 @@ async fn dispatch_operation(
                 backup_filename,
                 detail,
             })
+        }
+        AgentOperation::DeletePostgresBackup { filename } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            crate::infra::delete_postgres_backup(&engine, &filename)?;
+            Ok(AgentResponse::PostgresBackupDeleted { filename })
+        }
+        AgentOperation::ImportPostgresBackup {
+            staged_path,
+            container_name,
+            db_name,
+            target_role,
+            original_filename,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (backup_filename, detail) = crate::infra::import_postgres_backup(
+                &engine,
+                &staged_path,
+                &container_name,
+                &db_name,
+                target_role.as_deref(),
+                original_filename.as_deref(),
+            )
+            .await?;
+            Ok(AgentResponse::PostgresRestored {
+                container_name,
+                db_name,
+                backup_filename,
+                detail,
+            })
+        }
+        AgentOperation::DumpExternalPostgres {
+            external_url,
+            label,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let info = crate::infra::dump_external_postgres(&engine, &external_url, &label).await?;
+            Ok(AgentResponse::PostgresBackupCreated(info))
+        }
+        AgentOperation::RestoreExternalPostgres {
+            external_url,
+            backup_filename,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let detail =
+                crate::infra::restore_external_postgres(&engine, &external_url, &backup_filename)
+                    .await?;
+            Ok(AgentResponse::PostgresRestored {
+                container_name: "external".to_owned(),
+                db_name: "external".to_owned(),
+                backup_filename,
+                detail,
+            })
+        }
+        AgentOperation::DropPostgresDatabase {
+            container_name,
+            db_name,
+            db_role,
+            remove_dedicated_container,
+            backup_first,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (removed_container, backup_filename, detail) =
+                crate::infra::drop_postgres_database(
+                    &engine,
+                    &container_name,
+                    &db_name,
+                    db_role.as_deref(),
+                    remove_dedicated_container,
+                    backup_first,
+                )
+                .await?;
+            Ok(AgentResponse::PostgresDatabaseDropped {
+                container_name,
+                db_name,
+                removed_container,
+                backup_filename,
+                detail,
+            })
+        }
+        AgentOperation::BackupSqliteVolume {
+            project_slug,
+            volume_name,
+            db_path,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let info =
+                crate::infra::backup_sqlite_volume(&engine, &project_slug, &volume_name, &db_path)
+                    .await?;
+            Ok(AgentResponse::SqliteBackupCreated(info))
+        }
+        AgentOperation::RestoreSqliteBackup {
+            project_slug,
+            volume_name,
+            db_path,
+            backup_filename,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (pre_backup_filename, detail) = crate::infra::restore_sqlite_backup(
+                &engine,
+                &project_slug,
+                &volume_name,
+                &db_path,
+                &backup_filename,
+            )
+            .await?;
+            Ok(AgentResponse::SqliteRestored {
+                project_slug,
+                volume_name,
+                db_path,
+                pre_backup_filename,
+                detail,
+            })
+        }
+        AgentOperation::ImportSqliteDatabase {
+            project_slug,
+            volume_name,
+            db_path,
+            staged_path,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (pre_backup_filename, detail) = crate::infra::import_sqlite_database(
+                &engine,
+                &project_slug,
+                &volume_name,
+                &db_path,
+                &staged_path,
+            )
+            .await?;
+            Ok(AgentResponse::SqliteRestored {
+                project_slug,
+                volume_name,
+                db_path,
+                pre_backup_filename,
+                detail,
+            })
+        }
+        AgentOperation::DeleteSqliteBackup { filename } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            crate::infra::delete_sqlite_backup(&engine, &filename)?;
+            Ok(AgentResponse::SqliteBackupDeleted { filename })
         }
         AgentOperation::RunProjectCommand {
             project_slug,

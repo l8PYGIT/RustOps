@@ -10,6 +10,7 @@ use rustops_server::agent_client::{AgentClient, UnixAgentClient};
 use rustops_server::api::AppState;
 use rustops_server::auth::{LoginRateLimiter, MIN_PASSWORD_LEN, hash_password_async};
 use rustops_server::config::ServerConfig;
+use rustops_server::cron::CronScheduler;
 use rustops_server::crypto::SecretsCipher;
 use rustops_server::db::{AuditRepo, DbPools, NewAuditEntry, UserRepo, new_id};
 use rustops_server::events::EventBus;
@@ -125,6 +126,7 @@ async fn run_serve(config_path: Option<&Path>) -> Result<(), String> {
 
     let shutdown = CancellationToken::new();
     let runner_handle = jobs.clone().spawn(shutdown.clone());
+    let cron_handle = CronScheduler::new(db.clone(), jobs.clone()).spawn(shutdown.clone());
 
     let tcp_listener = TcpListener::bind(config.bind_addr)
         .await
@@ -181,6 +183,7 @@ async fn run_serve(config_path: Option<&Path>) -> Result<(), String> {
     let serve_res =
         serve_with_listeners(state, tcp_listener, unix_listener, shutdown.clone()).await;
     shutdown.cancel();
+    let _ = cron_handle.await;
     let _ = runner_handle.await;
     db.close().await;
 

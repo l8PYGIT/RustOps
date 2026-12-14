@@ -12,7 +12,8 @@ use rand::rngs::OsRng;
 use rustops_protocol::{
     InfraSnapshot, PostgresBackupInfo, PostgresDatabaseInfo, PostgresMode, PostgresServerStatus,
     RpcError, RpcErrorCode, SHARED_DOCKER_NETWORK, SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT,
-    SharedNetworkMember, SharedNetworkStatus, validate_stack_network_name,
+    ServiceActionKind, SharedNetworkMember, SharedNetworkStatus, SqliteBackupInfo,
+    SqliteVolumeInfo, redact_log_line, validate_sqlite_container_path, validate_stack_network_name,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -25,6 +26,10 @@ use crate::policy_engine::PolicyEngine;
 const SHARED_POSTGRES_COMPOSE_PROJECT: &str = "rustops-infra-postgres";
 const SHARED_POSTGRES_ADMIN_USER: &str = "rustops_admin";
 const SHARED_POSTGRES_VOLUME: &str = "rustops_shared_pgdata";
+const DEFAULT_STAGING_ROOT: &str = "/var/lib/rustops/staging";
+const SQLITE_MAGIC_HEADER: &[u8; 16] = b"SQLite format 3\0";
+const PG_DUMP_MAGIC_HEADER: &[u8; 5] = b"PGDMP";
+const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
 
 static NETWORK_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static POSTGRES_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -477,6 +482,9 @@ pub async fn inspect_infra_snapshot(policy: &PolicyEngine) -> Result<InfraSnapsh
 
     let backup_dir = resolve_pg_backup_dir(policy);
     let backups = list_pg_backups(&backup_dir);
+    let sqlite_volumes = list_sqlite_volumes().await;
+    let sqlite_backup_dir = resolve_sqlite_backup_dir(policy);
+    let sqlite_backups = list_sqlite_backups(&sqlite_backup_dir);
 
     Ok(InfraSnapshot {
         network,
@@ -484,6 +492,9 @@ pub async fn inspect_infra_snapshot(policy: &PolicyEngine) -> Result<InfraSnapsh
         dedicated_postgres,
         backups,
         backup_dir: backup_dir.display().to_string(),
+        sqlite_volumes,
+        sqlite_backups,
+        sqlite_backup_dir: sqlite_backup_dir.display().to_string(),
     })
 }
 
@@ -582,6 +593,7 @@ pub async fn restore_postgres_database(
     container_name: &str,
     db_name: &str,
     backup_filename: &str,
+    target_role: Option<&str>,
 ) -> Result<String, RpcError> {
     if policy.strict_deny_mode() {
         return Err(RpcError {
@@ -592,6 +604,9 @@ pub async fn restore_postgres_database(
     let mode = validate_managed_pg_container(container_name)?;
     validate_pg_ident(db_name, "db_name")?;
     validate_backup_filename(backup_filename)?;
+    if let Some(role) = target_role {
+        validate_pg_ident(role, "target_role")?;
+    }
 
     let backup_dir = resolve_pg_backup_dir(policy);
     let backup_path = backup_dir.join(backup_filename);
@@ -678,10 +693,907 @@ pub async fn restore_postgres_database(
         });
     }
 
+    if let Some(role) = target_role {
+        reassign_public_ownership(container_name, &superuser_pw, db_name, role).await?;
+    }
+
     Ok(format!(
         "restored '{backup_filename}' ({} bytes) into {container_name}/{db_name}",
         payload.len()
     ))
+}
+
+/// Deletes a saved PostgreSQL backup file from `<infra_root>/postgres/backups/`.
+pub fn delete_postgres_backup(policy: &PolicyEngine, filename: &str) -> Result<(), RpcError> {
+    if policy.strict_deny_mode() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "postgres backup delete denied in strict-deny fallback mode".to_owned(),
+        });
+    }
+    validate_backup_filename(filename)?;
+    let backup_path = resolve_pg_backup_dir(policy).join(filename);
+    let meta = fs::symlink_metadata(&backup_path).map_err(|_| RpcError {
+        code: RpcErrorCode::NotFound,
+        message: format!("backup file '{filename}' not found"),
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "backup target must be a regular file".to_owned(),
+        });
+    }
+    fs::remove_file(&backup_path).map_err(io_err)?;
+    Ok(())
+}
+
+/// Validates a staged PostgreSQL `.dump` or `.sql` upload, archives it in the backup directory,
+/// and restores it into the target managed PostgreSQL database.
+pub async fn import_postgres_backup(
+    policy: &PolicyEngine,
+    staged_path: &str,
+    container_name: &str,
+    db_name: &str,
+    target_role: Option<&str>,
+    original_filename: Option<&str>,
+) -> Result<(String, String), RpcError> {
+    if policy.strict_deny_mode() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "postgres import denied in strict-deny fallback mode".to_owned(),
+        });
+    }
+    validate_managed_pg_container(container_name)?;
+    validate_pg_ident(db_name, "db_name")?;
+    if let Some(role) = target_role {
+        validate_pg_ident(role, "target_role")?;
+    }
+
+    let canonical = validate_staged_upload_file(policy, staged_path)?;
+    let payload = fs::read(&canonical).map_err(io_err)?;
+    if payload.is_empty() {
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: "uploaded PostgreSQL backup file is empty".to_owned(),
+        });
+    }
+
+    let is_sql = match original_filename.map(|s| s.to_ascii_lowercase()) {
+        Some(ref name) if name.ends_with(".sql") => true,
+        Some(ref name) if name.ends_with(".dump") => false,
+        _ => !payload.starts_with(PG_DUMP_MAGIC_HEADER),
+    };
+    validate_pg_upload_payload(&payload, is_sql)?;
+
+    let backup_dir = resolve_pg_backup_dir(policy);
+    fs::create_dir_all(&backup_dir).map_err(io_err)?;
+    let _ = fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o750));
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let ext = if is_sql { "sql" } else { "dump" };
+    let saved_name = format!("{container_name}__{db_name}__upload_{ts}.{ext}");
+    validate_backup_filename(&saved_name)?;
+    let dest_path = backup_dir.join(&saved_name);
+    let tmp_path = backup_dir.join(format!(".{saved_name}.tmp"));
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o640)
+            .open(&tmp_path)
+            .map_err(io_err)?;
+        f.write_all(&payload).map_err(io_err)?;
+        f.sync_all().map_err(io_err)?;
+    }
+    fs::rename(&tmp_path, &dest_path).map_err(io_err)?;
+    let _ = fs::set_permissions(&dest_path, fs::Permissions::from_mode(0o640));
+
+    let detail =
+        restore_postgres_database(policy, container_name, db_name, &saved_name, target_role)
+            .await?;
+    Ok((saved_name, detail))
+}
+
+/// Dumps an external PostgreSQL database using an ephemeral `postgres:16-alpine` container on
+/// `rustops-shared` and saves the `.dump` snapshot under `<infra_root>/postgres/backups/`.
+pub async fn dump_external_postgres(
+    policy: &PolicyEngine,
+    external_url: &str,
+    label: &str,
+) -> Result<PostgresBackupInfo, RpcError> {
+    if policy.strict_deny_mode() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "external postgres dump denied in strict-deny fallback mode".to_owned(),
+        });
+    }
+    let clean_url = validate_external_postgres_url(external_url)?;
+    let clean_label = sanitize_backup_label(label);
+    let _ = ensure_shared_network().await;
+
+    let out = docker_command()
+        .env("PGURL", clean_url)
+        .args([
+            "run",
+            "--rm",
+            "--network",
+            SHARED_DOCKER_NETWORK,
+            "-e",
+            "PGURL",
+            "postgres:16-alpine",
+            "sh",
+            "-lc",
+            "pg_dump -Fc \"$PGURL\"",
+        ])
+        .output()
+        .await
+        .map_err(|err| RpcError {
+            code: RpcErrorCode::RuntimeError,
+            message: format!("failed executing external pg_dump: {err}"),
+        })?;
+
+    if !out.status.success() {
+        let stderr = redact_log_line(
+            &String::from_utf8_lossy(&out.stderr),
+            &[clean_url.to_owned()],
+        );
+        let snippet: String = stderr.trim().chars().take(400).collect();
+        return Err(RpcError {
+            code: RpcErrorCode::RuntimeError,
+            message: format!(
+                "external pg_dump failed (exit {:?}): {snippet}",
+                out.status.code()
+            ),
+        });
+    }
+
+    if !out.stdout.starts_with(PG_DUMP_MAGIC_HEADER) {
+        return Err(RpcError {
+            code: RpcErrorCode::RuntimeError,
+            message: "external pg_dump did not return a valid PGDMP archive".to_owned(),
+        });
+    }
+
+    let backup_dir = resolve_pg_backup_dir(policy);
+    fs::create_dir_all(&backup_dir).map_err(io_err)?;
+    let _ = fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o750));
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let filename = format!("external__{clean_label}__{ts}.dump");
+    validate_backup_filename(&filename)?;
+    let dest_path = backup_dir.join(&filename);
+    let tmp_path = backup_dir.join(format!(".{filename}.tmp"));
+    let size_bytes = out.stdout.len() as u64;
+    let sha256_hex = sha256_hex(&out.stdout);
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o640)
+            .open(&tmp_path)
+            .map_err(io_err)?;
+        f.write_all(&out.stdout).map_err(io_err)?;
+        f.sync_all().map_err(io_err)?;
+    }
+    fs::rename(&tmp_path, &dest_path).map_err(io_err)?;
+    let _ = fs::set_permissions(&dest_path, fs::Permissions::from_mode(0o640));
+
+    Ok(PostgresBackupInfo {
+        filename,
+        db_name: clean_label,
+        container_name: "external".to_owned(),
+        size_bytes,
+        sha256_hex,
+        created_at: format!("{ts}"),
+    })
+}
+
+/// Restores a saved `.dump` or `.sql` backup into an external PostgreSQL database using an
+/// ephemeral `postgres:16-alpine` container (credentials passed via env var, never CLI argv).
+pub async fn restore_external_postgres(
+    policy: &PolicyEngine,
+    external_url: &str,
+    backup_filename: &str,
+) -> Result<String, RpcError> {
+    if policy.strict_deny_mode() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "external postgres restore denied in strict-deny fallback mode".to_owned(),
+        });
+    }
+    let clean_url = validate_external_postgres_url(external_url)?;
+    validate_backup_filename(backup_filename)?;
+
+    let backup_path = resolve_pg_backup_dir(policy).join(backup_filename);
+    let meta = fs::symlink_metadata(&backup_path).map_err(|_| RpcError {
+        code: RpcErrorCode::NotFound,
+        message: format!("backup file '{backup_filename}' not found"),
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "backup target must be a regular file".to_owned(),
+        });
+    }
+    let payload = fs::read(&backup_path).map_err(io_err)?;
+    let _ = ensure_shared_network().await;
+
+    let restore_cmd = if backup_filename.ends_with(".sql") {
+        "psql -v ON_ERROR_STOP=1 \"$PGURL\""
+    } else {
+        "pg_restore --clean --if-exists --no-owner --no-privileges -d \"$PGURL\""
+    };
+
+    let mut child = docker_command()
+        .env("PGURL", clean_url)
+        .args([
+            "run",
+            "--rm",
+            "-i",
+            "--network",
+            SHARED_DOCKER_NETWORK,
+            "-e",
+            "PGURL",
+            "postgres:16-alpine",
+            "sh",
+            "-lc",
+            restore_cmd,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| RpcError {
+            code: RpcErrorCode::RuntimeError,
+            message: format!("failed spawning external postgres restore: {err}"),
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&payload).await.map_err(io_err)?;
+        stdin.shutdown().await.map_err(io_err)?;
+    }
+
+    let out = child.wait_with_output().await.map_err(io_err)?;
+    if !out.status.success() {
+        let stderr = redact_log_line(
+            &String::from_utf8_lossy(&out.stderr),
+            &[clean_url.to_owned()],
+        );
+        let snippet: String = stderr.trim().chars().take(400).collect();
+        return Err(RpcError {
+            code: RpcErrorCode::RuntimeError,
+            message: format!(
+                "external postgres restore failed (exit {:?}): {snippet}",
+                out.status.code()
+            ),
+        });
+    }
+
+    Ok(format!(
+        "restored '{backup_filename}' ({} bytes) into external PostgreSQL target",
+        payload.len()
+    ))
+}
+
+/// Safely drops a managed PostgreSQL database (with optional pre-drop backup and optional
+/// removal of a dedicated `rustops-pg-<slug>` container + volume). Never removes `rustops-postgres`.
+pub async fn drop_postgres_database(
+    policy: &PolicyEngine,
+    container_name: &str,
+    db_name: &str,
+    db_role: Option<&str>,
+    remove_dedicated_container: bool,
+    backup_first: bool,
+) -> Result<(bool, Option<String>, String), RpcError> {
+    if policy.strict_deny_mode() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "postgres drop denied in strict-deny fallback mode".to_owned(),
+        });
+    }
+    let mode = validate_managed_pg_container(container_name)?;
+    validate_pg_ident(db_name, "db_name")?;
+    if let Some(role) = db_role {
+        validate_pg_ident(role, "db_role")?;
+    }
+
+    let lock = POSTGRES_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().await;
+
+    let backup_filename = if backup_first && is_container_running(container_name).await {
+        let info = backup_postgres_database(policy, container_name, db_name).await?;
+        Some(info.filename)
+    } else {
+        None
+    };
+
+    let infra_dir = resolve_dir_for_container(policy, container_name, mode);
+    if is_container_running(container_name).await {
+        let superuser_pw = read_existing_superuser_password(&infra_dir)?;
+        let terminate_sql = format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}' AND pid <> pg_backend_pid();\n"
+        );
+        let _ = exec_psql(container_name, &superuser_pw, &terminate_sql).await;
+        let drop_db_sql = format!("DROP DATABASE IF EXISTS \"{db_name}\";\n");
+        exec_psql(container_name, &superuser_pw, &drop_db_sql).await?;
+        if let Some(role) = db_role {
+            let drop_role_sql = format!("DROP ROLE IF EXISTS \"{role}\";\n");
+            let _ = exec_psql(container_name, &superuser_pw, &drop_role_sql).await;
+        }
+    }
+
+    let mut removed_container = false;
+    if mode == PostgresMode::Dedicated && remove_dedicated_container {
+        let slug = container_name
+            .strip_prefix("rustops-pg-")
+            .unwrap_or(container_name);
+        let compose_path = infra_dir.join("compose.yml");
+        if compose_path.is_file() {
+            let compose_project = format!("rustops-infra-pg-{slug}");
+            let out = docker_command()
+                .args([
+                    "compose",
+                    "-p",
+                    &compose_project,
+                    "-f",
+                    &compose_path.display().to_string(),
+                    "down",
+                    "-v",
+                ])
+                .current_dir(&infra_dir)
+                .output()
+                .await
+                .map_err(io_err)?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(RpcError {
+                    code: RpcErrorCode::RuntimeError,
+                    message: format!(
+                        "failed removing dedicated postgres container '{container_name}': {}",
+                        stderr.trim()
+                    ),
+                });
+            }
+            removed_container = true;
+            let _ = fs::remove_dir_all(&infra_dir);
+        } else {
+            let _ = docker_command()
+                .args(["rm", "-f", container_name])
+                .output()
+                .await;
+            let vol = dedicated_pg_volume_name(slug);
+            let _ = docker_command()
+                .args(["volume", "rm", "-f", &vol])
+                .output()
+                .await;
+            removed_container = true;
+        }
+    }
+
+    let detail = if removed_container {
+        format!(
+            "Dropped database '{db_name}' and removed dedicated server '{container_name}'{}",
+            backup_filename
+                .as_deref()
+                .map(|f| format!(" (final backup: {f})"))
+                .unwrap_or_default()
+        )
+    } else {
+        format!(
+            "Dropped database '{db_name}' from '{container_name}'{}",
+            backup_filename
+                .as_deref()
+                .map(|f| format!(" (final backup: {f})"))
+                .unwrap_or_default()
+        )
+    };
+    Ok((removed_container, backup_filename, detail))
+}
+
+/// Snapshots a SQLite database file from a managed Docker named volume (`rustops_sqlite_<slug>`)
+/// into `<infra_root>/sqlite/backups/` with `0640` permissions.
+pub async fn backup_sqlite_volume(
+    policy: &PolicyEngine,
+    project_slug: &str,
+    volume_name: &str,
+    db_path: &str,
+) -> Result<SqliteBackupInfo, RpcError> {
+    if policy.strict_deny_mode() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "sqlite backup denied in strict-deny fallback mode".to_owned(),
+        });
+    }
+    validate_project_slug_ident(project_slug)?;
+    validate_sqlite_volume_name(volume_name)?;
+    let rel_file = sqlite_rel_path_within_volume(db_path)?;
+
+    // Best-effort WAL checkpoint inside running app container when sqlite3 is available.
+    let _ = run_project_command(
+        policy,
+        project_slug,
+        None,
+        &format!(
+            "if command -v sqlite3 >/dev/null 2>&1 && [ -f '{db_path}' ]; then sqlite3 '{db_path}' 'PRAGMA wal_checkpoint(TRUNCATE);'; fi"
+        ),
+        Some(15),
+    )
+    .await;
+
+    let out = docker_command()
+        .args([
+            "run",
+            "--rm",
+            "-v",
+            &format!("{volume_name}:/vol:ro"),
+            "alpine:3",
+            "sh",
+            "-c",
+            "if [ ! -f \"/vol/$1\" ]; then echo 'SQLITE_FILE_MISSING' >&2; exit 44; fi; cat \"/vol/$1\"",
+            "--",
+            &rel_file,
+        ])
+        .output()
+        .await
+        .map_err(|err| RpcError {
+            code: RpcErrorCode::RuntimeError,
+            message: format!("failed reading sqlite volume '{volume_name}': {err}"),
+        })?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() == Some(44) || stderr.contains("SQLITE_FILE_MISSING") {
+            return Err(RpcError {
+                code: RpcErrorCode::NotFound,
+                message: format!(
+                    "SQLite database file '{rel_file}' was not found inside volume '{volume_name}'"
+                ),
+            });
+        }
+        return Err(RpcError {
+            code: RpcErrorCode::RuntimeError,
+            message: format!(
+                "failed backing up sqlite volume '{volume_name}': {}",
+                stderr.trim()
+            ),
+        });
+    }
+
+    validate_sqlite_magic(&out.stdout)?;
+
+    let backup_dir = resolve_sqlite_backup_dir(policy);
+    fs::create_dir_all(&backup_dir).map_err(io_err)?;
+    let _ = fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o750));
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let filename = format!("{project_slug}__{volume_name}__{ts}.db");
+    validate_sqlite_backup_filename(&filename)?;
+    let dest_path = backup_dir.join(&filename);
+    let tmp_path = backup_dir.join(format!(".{filename}.tmp"));
+    let size_bytes = out.stdout.len() as u64;
+    let sha256_hex = sha256_hex(&out.stdout);
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o640)
+            .open(&tmp_path)
+            .map_err(io_err)?;
+        f.write_all(&out.stdout).map_err(io_err)?;
+        f.sync_all().map_err(io_err)?;
+    }
+    fs::rename(&tmp_path, &dest_path).map_err(io_err)?;
+    let _ = fs::set_permissions(&dest_path, fs::Permissions::from_mode(0o640));
+
+    Ok(SqliteBackupInfo {
+        filename,
+        project_slug: project_slug.to_owned(),
+        volume_name: volume_name.to_owned(),
+        size_bytes,
+        sha256_hex,
+        created_at: format!("{ts}"),
+    })
+}
+
+/// Atomically installs a staged uploaded `.db` / `.sqlite` file into the project's named SQLite
+/// Docker volume, stopping the app briefly (if running), saving a pre-overwrite snapshot, clearing
+/// stale `-wal`/`-shm` sidecars, and restarting the app.
+pub async fn import_sqlite_database(
+    policy: &PolicyEngine,
+    project_slug: &str,
+    volume_name: &str,
+    db_path: &str,
+    staged_path: &str,
+) -> Result<(Option<String>, String), RpcError> {
+    if policy.strict_deny_mode() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "sqlite import denied in strict-deny fallback mode".to_owned(),
+        });
+    }
+    validate_project_slug_ident(project_slug)?;
+    validate_sqlite_volume_name(volume_name)?;
+    let canonical = validate_staged_upload_file(policy, staged_path)?;
+    let payload = fs::read(&canonical).map_err(io_err)?;
+    install_sqlite_bytes_into_volume(policy, project_slug, volume_name, db_path, &payload).await
+}
+
+/// Restores a saved SQLite backup from `<infra_root>/sqlite/backups/` into the project's named volume.
+pub async fn restore_sqlite_backup(
+    policy: &PolicyEngine,
+    project_slug: &str,
+    volume_name: &str,
+    db_path: &str,
+    backup_filename: &str,
+) -> Result<(Option<String>, String), RpcError> {
+    if policy.strict_deny_mode() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "sqlite restore denied in strict-deny fallback mode".to_owned(),
+        });
+    }
+    validate_project_slug_ident(project_slug)?;
+    validate_sqlite_volume_name(volume_name)?;
+    validate_sqlite_backup_filename(backup_filename)?;
+
+    let backup_path = resolve_sqlite_backup_dir(policy).join(backup_filename);
+    let meta = fs::symlink_metadata(&backup_path).map_err(|_| RpcError {
+        code: RpcErrorCode::NotFound,
+        message: format!("SQLite backup file '{backup_filename}' not found"),
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "backup target must be a regular file".to_owned(),
+        });
+    }
+    let payload = fs::read(&backup_path).map_err(io_err)?;
+    install_sqlite_bytes_into_volume(policy, project_slug, volume_name, db_path, &payload).await
+}
+
+/// Deletes a saved SQLite backup file from `<infra_root>/sqlite/backups/`.
+pub fn delete_sqlite_backup(policy: &PolicyEngine, filename: &str) -> Result<(), RpcError> {
+    if policy.strict_deny_mode() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "sqlite backup delete denied in strict-deny fallback mode".to_owned(),
+        });
+    }
+    validate_sqlite_backup_filename(filename)?;
+    let backup_path = resolve_sqlite_backup_dir(policy).join(filename);
+    let meta = fs::symlink_metadata(&backup_path).map_err(|_| RpcError {
+        code: RpcErrorCode::NotFound,
+        message: format!("SQLite backup file '{filename}' not found"),
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "backup target must be a regular file".to_owned(),
+        });
+    }
+    fs::remove_file(&backup_path).map_err(io_err)?;
+    Ok(())
+}
+
+async fn install_sqlite_bytes_into_volume(
+    policy: &PolicyEngine,
+    project_slug: &str,
+    volume_name: &str,
+    db_path: &str,
+    payload: &[u8],
+) -> Result<(Option<String>, String), RpcError> {
+    validate_sqlite_magic(payload)?;
+    let rel_file = sqlite_rel_path_within_volume(db_path)?;
+
+    // Stop active project stack briefly so SQLite file descriptors/WAL are closed cleanly.
+    let stopped_project =
+        deploy::execute_project_lifecycle(policy, project_slug, ServiceActionKind::Stop, None)
+            .await
+            .is_ok();
+
+    let install_res: Result<(Option<String>, String), RpcError> = async {
+        // Ensure named Docker volume exists (works even before first project deploy).
+        let create_vol = docker_command()
+            .args(["volume", "create", volume_name])
+            .output()
+            .await
+            .map_err(io_err)?;
+        if !create_vol.status.success() {
+            let stderr = String::from_utf8_lossy(&create_vol.stderr);
+            return Err(RpcError {
+                code: RpcErrorCode::RuntimeError,
+                message: format!(
+                    "failed ensuring docker volume '{volume_name}': {}",
+                    stderr.trim()
+                ),
+            });
+        }
+
+        // Best-effort snapshot of existing SQLite file before overwriting.
+        let pre_backup = backup_sqlite_volume(policy, project_slug, volume_name, db_path)
+            .await
+            .ok()
+            .map(|b| b.filename);
+
+        let mut child = docker_command()
+            .args([
+                "run",
+                "--rm",
+                "-i",
+                "-v",
+                &format!("{volume_name}:/vol"),
+                "alpine:3",
+                "sh",
+                "-c",
+                "mkdir -p \"$(dirname \"/vol/$1\")\" && cat > \"/vol/$1.tmp\" && mv -f \"/vol/$1.tmp\" \"/vol/$1\" && chmod 0666 \"/vol/$1\" && rm -f \"/vol/$1-wal\" \"/vol/$1-shm\"",
+                "--",
+                &rel_file,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| RpcError {
+                code: RpcErrorCode::RuntimeError,
+                message: format!("failed spawning sqlite volume writer: {err}"),
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(payload).await.map_err(io_err)?;
+            stdin.shutdown().await.map_err(io_err)?;
+        }
+
+        let out = child.wait_with_output().await.map_err(io_err)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(RpcError {
+                code: RpcErrorCode::RuntimeError,
+                message: format!(
+                    "failed writing sqlite database into '{volume_name}/{rel_file}': {}",
+                    stderr.trim()
+                ),
+            });
+        }
+
+        let detail = format!(
+            "Installed SQLite database ({} bytes) into {volume_name}:{db_path}{}",
+            payload.len(),
+            pre_backup
+                .as_deref()
+                .map(|f| format!(" (previous file backed up to {f})"))
+                .unwrap_or_default()
+        );
+        Ok((pre_backup, detail))
+    }
+    .await;
+
+    if stopped_project {
+        let _ =
+            deploy::execute_project_lifecycle(policy, project_slug, ServiceActionKind::Start, None)
+                .await;
+    }
+
+    install_res
+}
+
+async fn reassign_public_ownership(
+    container_name: &str,
+    superuser_pw: &str,
+    db_name: &str,
+    target_role: &str,
+) -> Result<(), RpcError> {
+    let sql = format!(
+        "GRANT ALL ON SCHEMA public TO \"{role}\";\n\
+         ALTER SCHEMA public OWNER TO \"{role}\";\n\
+         DO $$\n\
+         DECLARE r RECORD;\n\
+         BEGIN\n\
+           FOR r IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP\n\
+             EXECUTE format('ALTER TABLE public.%I OWNER TO %I', r.tablename, '{role}');\n\
+           END LOOP;\n\
+           FOR r IN SELECT sequencename FROM pg_sequences WHERE schemaname = 'public' LOOP\n\
+             EXECUTE format('ALTER SEQUENCE public.%I OWNER TO %I', r.sequencename, '{role}');\n\
+           END LOOP;\n\
+           FOR r IN SELECT viewname FROM pg_views WHERE schemaname = 'public' LOOP\n\
+             EXECUTE format('ALTER VIEW public.%I OWNER TO %I', r.viewname, '{role}');\n\
+           END LOOP;\n\
+           FOR r IN SELECT matviewname FROM pg_matviews WHERE schemaname = 'public' LOOP\n\
+             EXECUTE format('ALTER MATERIALIZED VIEW public.%I OWNER TO %I', r.matviewname, '{role}');\n\
+           END LOOP;\n\
+         END $$;\n",
+        role = target_role
+    );
+    exec_psql_on_db(container_name, superuser_pw, db_name, &sql).await?;
+    Ok(())
+}
+
+pub fn validate_sqlite_volume_name(vol_name: &str) -> Result<(), RpcError> {
+    if !vol_name.starts_with("rustops_sqlite_")
+        || vol_name.len() < 16
+        || vol_name.len() > 63
+        || !vol_name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: format!(
+                "invalid sqlite volume name '{vol_name}' (must start with 'rustops_sqlite_')"
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_sqlite_backup_filename(filename: &str) -> Result<(), RpcError> {
+    if filename.len() < 5
+        || filename.len() > 160
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || !(filename.ends_with(".db")
+            || filename.ends_with(".sqlite")
+            || filename.ends_with(".sqlite3"))
+        || !filename
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: format!(
+                "invalid sqlite backup filename '{filename}' (expected alphanumeric .db/.sqlite/.sqlite3 filename)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_external_postgres_url(url: &str) -> Result<&str, RpcError> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://"))
+        || trimmed.len() < 16
+        || trimmed.len() > 1024
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: "external_url must be a valid single-line postgres:// or postgresql:// URL"
+                .to_owned(),
+        });
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_sqlite_magic(bytes: &[u8]) -> Result<(), RpcError> {
+    if bytes.len() < 100 || !bytes.starts_with(SQLITE_MAGIC_HEADER) {
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: "file is not a valid SQLite 3 database (missing 'SQLite format 3' header)"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_pg_upload_payload(bytes: &[u8], is_sql: bool) -> Result<(), RpcError> {
+    if bytes.is_empty() {
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: "uploaded PostgreSQL backup file is empty".to_owned(),
+        });
+    }
+    if is_sql {
+        if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+            return Err(RpcError {
+                code: RpcErrorCode::InvalidRequest,
+                message: "uploaded .sql file must be valid UTF-8 text without NUL bytes".to_owned(),
+            });
+        }
+    } else if !bytes.starts_with(PG_DUMP_MAGIC_HEADER) {
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: "uploaded .dump file is not a valid PostgreSQL custom archive (missing PGDMP header)"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_project_slug_ident(slug: &str) -> Result<(), RpcError> {
+    if slug.is_empty()
+        || slug.len() > 96
+        || !slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: "project_slug must be alphanumeric with '-' or '_'".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn sqlite_rel_path_within_volume(db_path: &str) -> Result<String, RpcError> {
+    let mount_dir = validate_sqlite_container_path(db_path).map_err(|msg| RpcError {
+        code: RpcErrorCode::InvalidRequest,
+        message: msg,
+    })?;
+    let trimmed = db_path.trim();
+    let rel = trimmed
+        .strip_prefix(&mount_dir)
+        .unwrap_or("")
+        .trim_start_matches('/');
+    if rel.is_empty() || rel.contains('/') || rel.contains("..") {
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: format!("invalid sqlite database filename in path '{db_path}'"),
+        });
+    }
+    Ok(rel.to_owned())
+}
+
+fn sanitize_backup_label(label: &str) -> String {
+    let clean: String = label
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_matches('_');
+    let truncated: String = trimmed.chars().take(48).collect();
+    if truncated.is_empty() {
+        "db".to_owned()
+    } else {
+        truncated
+    }
+}
+
+fn validate_staged_upload_file(policy: &PolicyEngine, raw_path: &str) -> Result<PathBuf, RpcError> {
+    let mut allowed_roots = policy.config().discovery.allow_scan_roots.clone();
+    let default_staging = PathBuf::from(DEFAULT_STAGING_ROOT);
+    if !allowed_roots.iter().any(|r| r == &default_staging) {
+        allowed_roots.push(default_staging);
+    }
+    let canonical = policy.validate_path_within_roots(Path::new(raw_path), &allowed_roots)?;
+    let meta = fs::symlink_metadata(&canonical).map_err(|_| RpcError {
+        code: RpcErrorCode::NotFound,
+        message: format!("staged upload '{}' not found", canonical.display()),
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "staged upload path must be a regular file".to_owned(),
+        });
+    }
+    if meta.len() > MAX_IMPORT_BYTES {
+        return Err(RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: format!(
+                "staged upload exceeds maximum size of {} bytes",
+                MAX_IMPORT_BYTES
+            ),
+        });
+    }
+    Ok(canonical)
 }
 
 /// Runs an in-container command (such as database migrations) inside a deployed project's Compose service.
@@ -1189,6 +2101,108 @@ pub fn resolve_pg_backup_dir(policy: &PolicyEngine) -> PathBuf {
     resolve_shared_postgres_dir(policy).join("backups")
 }
 
+pub fn resolve_sqlite_backup_dir(policy: &PolicyEngine) -> PathBuf {
+    resolve_infra_root(policy).join("sqlite").join("backups")
+}
+
+async fn list_sqlite_volumes() -> Vec<SqliteVolumeInfo> {
+    let Ok(out) = docker_command()
+        .args([
+            "volume",
+            "ls",
+            "--filter",
+            "name=rustops_sqlite_",
+            "--format",
+            "{{.Name}}",
+        ])
+        .output()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| s.starts_with("rustops_sqlite_"))
+        .map(ToOwned::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|volume_name| {
+            let slug = volume_name
+                .strip_prefix("rustops_sqlite_")
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            SqliteVolumeInfo {
+                volume_name,
+                project_slug: slug,
+            }
+        })
+        .collect()
+}
+
+fn list_sqlite_backups(backup_dir: &Path) -> Vec<SqliteBackupInfo> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(backup_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if validate_sqlite_backup_filename(fname).is_err() {
+            continue;
+        }
+        let stem = fname
+            .strip_suffix(".sqlite3")
+            .or_else(|| fname.strip_suffix(".sqlite"))
+            .or_else(|| fname.strip_suffix(".db"))
+            .unwrap_or(fname);
+        let parts: Vec<&str> = stem.split("__").collect();
+        let (project_slug, volume_name, created_at) = if parts.len() >= 3 {
+            (
+                parts[0].to_owned(),
+                parts[1].to_owned(),
+                parts[2].to_owned(),
+            )
+        } else {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_default();
+            (stem.to_owned(), format!("rustops_sqlite_{stem}"), mtime)
+        };
+        out.push(SqliteBackupInfo {
+            filename: fname.to_owned(),
+            project_slug,
+            volume_name,
+            size_bytes: meta.len(),
+            sha256_hex: String::new(),
+            created_at,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then(a.filename.cmp(&b.filename))
+    });
+    out
+}
+
 fn read_existing_superuser_password(infra_dir: &Path) -> Result<String, RpcError> {
     let env_path = infra_dir.join(".env");
     let content = fs::read_to_string(&env_path).map_err(|err| RpcError {
@@ -1319,6 +2333,15 @@ async fn exec_psql(
     superuser_pw: &str,
     sql_stdin: &str,
 ) -> Result<String, RpcError> {
+    exec_psql_on_db(container_name, superuser_pw, "postgres", sql_stdin).await
+}
+
+async fn exec_psql_on_db(
+    container_name: &str,
+    superuser_pw: &str,
+    db_name: &str,
+    sql_stdin: &str,
+) -> Result<String, RpcError> {
     // Pass PGPASSWORD via inherited env (-e PGPASSWORD with no value) and SQL via stdin so
     // neither superuser nor project passwords ever appear in process command lines.
     let mut child = docker_command()
@@ -1333,7 +2356,7 @@ async fn exec_psql(
             "-U",
             SHARED_POSTGRES_ADMIN_USER,
             "-d",
-            "postgres",
+            db_name,
             "-v",
             "ON_ERROR_STOP=1",
             "-tA",
@@ -1479,5 +2502,59 @@ mod tests {
             pw1, pw2,
             "existing superuser password must never be overwritten"
         );
+    }
+
+    #[test]
+    fn validates_sqlite_magic_pg_payloads_and_external_urls() {
+        let mut valid_sqlite = vec![0u8; 128];
+        valid_sqlite[..16].copy_from_slice(SQLITE_MAGIC_HEADER);
+        assert!(validate_sqlite_magic(&valid_sqlite).is_ok());
+        assert!(validate_sqlite_magic(b"not a sqlite file").is_err());
+
+        assert!(validate_pg_upload_payload(b"PGDMP\x01\x0e\x00", false).is_ok());
+        assert!(validate_pg_upload_payload(b"CREATE TABLE t(id int);", false).is_err());
+        assert!(validate_pg_upload_payload(b"CREATE TABLE t(id int);", true).is_ok());
+        assert!(validate_pg_upload_payload(b"CREATE\0TABLE", true).is_err());
+
+        assert!(validate_external_postgres_url("postgres://u:p@db.example.com:5432/app").is_ok());
+        assert!(validate_external_postgres_url("postgresql://u:p@10.0.0.2:5432/app").is_ok());
+        assert!(validate_external_postgres_url("mysql://u:p@db:3306/app").is_err());
+        assert!(validate_external_postgres_url("postgres://u:p@db/app\nDROP").is_err());
+
+        assert!(validate_sqlite_volume_name("rustops_sqlite_myapp").is_ok());
+        assert!(validate_sqlite_volume_name("other_vol").is_err());
+        assert!(validate_sqlite_backup_filename("myapp__rustops_sqlite_myapp__1700000.db").is_ok());
+        assert!(validate_sqlite_backup_filename("../evil.db").is_err());
+        assert_eq!(
+            sqlite_rel_path_within_volume("/data/app.db").unwrap(),
+            "app.db"
+        );
+    }
+
+    #[test]
+    fn delete_postgres_and_sqlite_backup_removes_regular_file_and_blocks_traversal() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = PolicyConfig::strict_deny_default();
+        cfg.adopt_boundaries
+            .allow_compose_roots
+            .push(tmp.path().join("releases"));
+        let engine = PolicyEngine::new(cfg, false);
+
+        let pg_dir = resolve_pg_backup_dir(&engine);
+        fs::create_dir_all(&pg_dir).unwrap();
+        let pg_file = pg_dir.join("rustops-postgres__app_a_123456__170000.dump");
+        fs::write(&pg_file, b"PGDMPtest").unwrap();
+        assert!(
+            delete_postgres_backup(&engine, "rustops-postgres__app_a_123456__170000.dump").is_ok()
+        );
+        assert!(!pg_file.exists());
+        assert!(delete_postgres_backup(&engine, "../escape.dump").is_err());
+
+        let sq_dir = resolve_sqlite_backup_dir(&engine);
+        fs::create_dir_all(&sq_dir).unwrap();
+        let sq_file = sq_dir.join("demo__rustops_sqlite_demo__170000.db");
+        fs::write(&sq_file, b"SQLite format 3\0").unwrap();
+        assert!(delete_sqlite_backup(&engine, "demo__rustops_sqlite_demo__170000.db").is_ok());
+        assert!(!sq_file.exists());
     }
 }

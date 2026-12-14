@@ -1811,12 +1811,83 @@ export interface PostgresBackupInfo {
   created_at: string;
 }
 
+export interface SqliteVolumeInfo {
+  volume_name: string;
+  project_slug: string | null;
+}
+
+export interface SqliteBackupInfo {
+  filename: string;
+  project_slug: string;
+  volume_name: string;
+  size_bytes: number;
+  sha256_hex: string;
+  created_at: string;
+}
+
 export interface InfraSnapshot {
   network: SharedNetworkStatus;
   shared_postgres: PostgresServerStatus;
   dedicated_postgres: PostgresServerStatus[];
   backups: PostgresBackupInfo[];
   backup_dir: string;
+  sqlite_volumes: SqliteVolumeInfo[];
+  sqlite_backups: SqliteBackupInfo[];
+  sqlite_backup_dir: string;
+}
+
+export interface ProjectDatabaseConnectionResponse {
+  project_slug: string;
+  db_mode: ProjectDbMode;
+  env_key: string;
+  configured: boolean;
+  connection_url: string | null;
+  stack_reference: string;
+  in_stack: boolean;
+  shared_network_required: boolean;
+  internal_host: string | null;
+  managed_db_name: string | null;
+  sqlite_volume: string | null;
+}
+
+export interface RotateDatabasePasswordResponse {
+  rotated: boolean;
+  env_key: string;
+  host: string;
+  port: number;
+  database: string;
+  connection_url: string;
+  note: string;
+}
+
+export interface MigrateDatabasePayload {
+  target_mode: 'shared_postgres' | 'dedicated_postgres' | 'external';
+  external_url?: string;
+  stop_app?: boolean;
+  redeploy_after?: boolean;
+}
+
+export interface UploadSqliteResponse {
+  imported: boolean;
+  project: ProjectView;
+  volume_name: string;
+  mount_dir: string;
+  db_path: string;
+  env_key: string;
+  env_value: string;
+  size_bytes: number;
+  pre_backup_filename: string | null;
+  detail: string;
+}
+
+export interface UploadPostgresResponse {
+  imported: boolean;
+  project: ProjectView;
+  container_name: string;
+  db_name: string;
+  backup_filename: string;
+  size_bytes: number;
+  detail: string;
 }
 
 export interface InfraOverviewResponse {
@@ -1892,6 +1963,248 @@ export async function restorePostgresDatabase(
     method: 'POST',
     body: JSON.stringify({ container_name, db_name, backup_filename, confirm: true }),
   });
+}
+
+export async function deletePostgresBackup(
+  filename: string,
+): Promise<{ deleted: boolean; filename: string }> {
+  return apiFetch<{ deleted: boolean; filename: string }>(
+    `/api/v1/infra/postgres/backups/${encodeURIComponent(filename)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function dropPostgresDatabase(payload: {
+  container_name: string;
+  db_name: string;
+  confirm_name: string;
+  drop_role?: boolean;
+  remove_dedicated_container?: boolean;
+  backup_first?: boolean;
+}): Promise<{
+  dropped: boolean;
+  container_name: string;
+  db_name: string;
+  removed_container: boolean;
+  backup_filename: string | null;
+  detail: string;
+}> {
+  return apiFetch('/api/v1/infra/postgres/drop', {
+    method: 'POST',
+    body: JSON.stringify({ ...payload, confirm: true }),
+  });
+}
+
+export async function getProjectDatabaseConnection(
+  projectIdOrSlug: string,
+): Promise<ProjectDatabaseConnectionResponse> {
+  return apiFetch<ProjectDatabaseConnectionResponse>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/database/connection`,
+  );
+}
+
+export async function rotateProjectDatabasePassword(
+  projectIdOrSlug: string,
+): Promise<RotateDatabasePasswordResponse> {
+  return apiFetch<RotateDatabasePasswordResponse>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/database/rotate-password`,
+    { method: 'POST', body: JSON.stringify({}) },
+  );
+}
+
+export async function migrateProjectDatabase(
+  projectIdOrSlug: string,
+  payload: MigrateDatabasePayload,
+): Promise<{ job: JobRecord }> {
+  return apiFetch<{ job: JobRecord }>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/database/migrate-target`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function uploadProjectSqlite(
+  projectIdOrSlug: string,
+  file: File,
+  options: { path?: string; env_key?: string; format?: SqliteUrlFormat } = {},
+): Promise<UploadSqliteResponse> {
+  const params = new URLSearchParams();
+  if (options.path) params.set('path', options.path);
+  if (options.env_key) params.set('env_key', options.env_key);
+  if (options.format) params.set('format', options.format);
+  const qs = params.toString();
+  return apiFetch<UploadSqliteResponse>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/database/upload-sqlite${qs ? `?${qs}` : ''}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    },
+  );
+}
+
+export async function uploadProjectPostgres(
+  projectIdOrSlug: string,
+  file: File,
+  options: { target_mode?: 'shared_postgres' | 'dedicated_postgres' } = {},
+): Promise<UploadPostgresResponse> {
+  const params = new URLSearchParams();
+  if (file.name) params.set('filename', file.name);
+  if (options.target_mode) params.set('target_mode', options.target_mode);
+  const qs = params.toString();
+  return apiFetch<UploadPostgresResponse>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/database/upload-postgres${qs ? `?${qs}` : ''}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    },
+  );
+}
+
+export async function backupSqliteVolume(
+  project_slug: string,
+  db_path?: string,
+): Promise<{ backup: SqliteBackupInfo }> {
+  return apiFetch<{ backup: SqliteBackupInfo }>('/api/v1/infra/sqlite/backup', {
+    method: 'POST',
+    body: JSON.stringify({ project_slug, db_path }),
+  });
+}
+
+export function sqliteBackupDownloadUrl(filename: string): string {
+  return `/api/v1/infra/sqlite/backups/${encodeURIComponent(filename)}`;
+}
+
+export async function restoreSqliteBackup(
+  project_slug: string,
+  backup_filename: string,
+  db_path?: string,
+): Promise<{ restored: boolean; pre_backup_filename: string | null; detail: string }> {
+  return apiFetch<{ restored: boolean; pre_backup_filename: string | null; detail: string }>(
+    '/api/v1/infra/sqlite/restore',
+    {
+      method: 'POST',
+      body: JSON.stringify({ project_slug, backup_filename, db_path, confirm: true }),
+    },
+  );
+}
+
+export async function deleteSqliteBackup(
+  filename: string,
+): Promise<{ deleted: boolean; filename: string }> {
+  return apiFetch<{ deleted: boolean; filename: string }>(
+    `/api/v1/infra/sqlite/backups/${encodeURIComponent(filename)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export type CronActionKind = 'project_command' | 'postgres_backup' | 'sqlite_backup';
+
+export interface CronJobView {
+  id: string;
+  name: string;
+  schedule: string;
+  timezone: string;
+  enabled: boolean;
+  action_kind: CronActionKind;
+  project_id: string | null;
+  payload_json: Record<string, unknown>;
+  prevent_overlap: boolean;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  last_status: string | null;
+  last_job_id: string | null;
+  last_error: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CronRunView {
+  id: string;
+  cron_job_id: string;
+  job_id: string | null;
+  trigger_kind: string;
+  status: string;
+  output_snippet: string | null;
+  error_message: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export async function listCronJobs(signal?: AbortSignal): Promise<{ cron_jobs: CronJobView[] }> {
+  return apiFetch<{ cron_jobs: CronJobView[] }>('/api/v1/cron-jobs', { signal });
+}
+
+export async function previewCronSchedule(
+  schedule: string,
+  count = 5,
+): Promise<{ schedule: string; timezone: string; next_runs: string[] }> {
+  return apiFetch<{ schedule: string; timezone: string; next_runs: string[] }>(
+    '/api/v1/cron-jobs/preview',
+    {
+      method: 'POST',
+      body: JSON.stringify({ schedule, count }),
+    },
+  );
+}
+
+export async function createCronJob(payload: {
+  name: string;
+  schedule: string;
+  enabled?: boolean;
+  action_kind: CronActionKind;
+  project_id?: string | null;
+  payload_json: Record<string, unknown>;
+  prevent_overlap?: boolean;
+}): Promise<{ cron_job: CronJobView }> {
+  return apiFetch<{ cron_job: CronJobView }>('/api/v1/cron-jobs', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateCronJob(
+  id: string,
+  payload: {
+    name?: string;
+    schedule?: string;
+    enabled?: boolean;
+    project_id?: string | null;
+    payload_json?: Record<string, unknown>;
+    prevent_overlap?: boolean;
+  },
+): Promise<{ cron_job: CronJobView }> {
+  return apiFetch<{ cron_job: CronJobView }>(`/api/v1/cron-jobs/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteCronJob(id: string): Promise<{ deleted: boolean }> {
+  return apiFetch<{ deleted: boolean }>(`/api/v1/cron-jobs/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function runCronJobNow(id: string): Promise<{ job: JobRecord; run: CronRunView }> {
+  return apiFetch<{ job: JobRecord; run: CronRunView }>(
+    `/api/v1/cron-jobs/${encodeURIComponent(id)}/run`,
+    { method: 'POST', body: JSON.stringify({}) },
+  );
+}
+
+export async function listCronJobRuns(
+  id: string,
+  signal?: AbortSignal,
+): Promise<{ runs: CronRunView[] }> {
+  return apiFetch<{ runs: CronRunView[] }>(
+    `/api/v1/cron-jobs/${encodeURIComponent(id)}/runs`,
+    { signal },
+  );
 }
 
 export async function applyProjectDatabaseWizard(

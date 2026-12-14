@@ -2,6 +2,7 @@ pub mod audit;
 pub mod auth;
 pub mod backup;
 pub mod credentials;
+pub mod cron;
 pub mod deploy;
 pub mod discovery;
 pub mod events;
@@ -17,7 +18,7 @@ use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, Extension, FromRef, FromRequestParts, Request};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, FromRef, FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -250,6 +251,28 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(infra::apply_project_database_wizard),
         )
         .route(
+            "/api/v1/projects/{id}/database/connection",
+            get(infra::get_project_database_connection),
+        )
+        .route(
+            "/api/v1/projects/{id}/database/rotate-password",
+            post(infra::rotate_project_database_password),
+        )
+        .route(
+            "/api/v1/projects/{id}/database/migrate-target",
+            post(infra::trigger_project_database_migrate),
+        )
+        .route(
+            "/api/v1/projects/{id}/database/upload-sqlite",
+            post(infra::upload_project_sqlite)
+                .layer(DefaultBodyLimit::max(infra::MAX_DB_UPLOAD_BYTES)),
+        )
+        .route(
+            "/api/v1/projects/{id}/database/upload-postgres",
+            post(infra::upload_project_postgres)
+                .layer(DefaultBodyLimit::max(infra::MAX_DB_UPLOAD_BYTES)),
+        )
+        .route(
             "/api/v1/projects/{id}/migrate",
             post(infra::run_project_migration),
         )
@@ -264,12 +287,38 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/v1/infra/postgres/backups/{filename}",
-            get(infra::download_postgres_backup),
+            get(infra::download_postgres_backup).delete(infra::delete_postgres_backup),
         )
         .route(
             "/api/v1/infra/postgres/restore",
             post(infra::restore_postgres),
         )
+        .route(
+            "/api/v1/infra/postgres/drop",
+            post(infra::drop_postgres_database),
+        )
+        .route("/api/v1/infra/sqlite/backup", post(infra::backup_sqlite))
+        .route(
+            "/api/v1/infra/sqlite/backups/{filename}",
+            get(infra::download_sqlite_backup).delete(infra::delete_sqlite_backup),
+        )
+        .route("/api/v1/infra/sqlite/restore", post(infra::restore_sqlite))
+        .route(
+            "/api/v1/cron-jobs",
+            get(cron::list_cron_jobs).post(cron::create_cron_job),
+        )
+        .route(
+            "/api/v1/cron-jobs/preview",
+            post(cron::preview_cron_schedule),
+        )
+        .route(
+            "/api/v1/cron-jobs/{id}",
+            get(cron::get_cron_job)
+                .patch(cron::update_cron_job)
+                .delete(cron::delete_cron_job),
+        )
+        .route("/api/v1/cron-jobs/{id}/run", post(cron::run_cron_job_now))
+        .route("/api/v1/cron-jobs/{id}/runs", get(cron::list_cron_job_runs))
         .route(
             "/api/v1/projects/{id}/secrets",
             get(deploy::list_project_secrets).post(deploy::set_project_secret),

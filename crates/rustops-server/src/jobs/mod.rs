@@ -1,3 +1,5 @@
+pub mod cron;
+pub mod db_migrate;
 pub mod deploy;
 pub mod discovery_scan;
 pub mod stack_deploy;
@@ -93,6 +95,10 @@ impl JobRunner {
 
     pub fn lease_owner(&self) -> &str {
         &self.lease_owner
+    }
+
+    pub fn staging_root(&self) -> &std::path::Path {
+        &self.staging_root
     }
 
     pub fn wake(&self) {
@@ -400,6 +406,29 @@ impl JobRunner {
                     &self.events,
                     &self.cipher,
                     &self.staging_root,
+                    job,
+                    cancel,
+                )
+                .await
+            }
+            "database.migrate" => {
+                db_migrate::execute_database_migrate(
+                    &self.db,
+                    self.agent.as_ref(),
+                    &self.events,
+                    &self.cipher,
+                    self,
+                    job,
+                    cancel,
+                )
+                .await
+            }
+            "cron.execute" => {
+                cron::execute_cron_job(
+                    &self.db,
+                    self.agent.as_ref(),
+                    &self.events,
+                    &self.cipher,
                     job,
                     cancel,
                 )

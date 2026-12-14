@@ -3,15 +3,25 @@
   import {
     ApiClientError,
     backupPostgresDatabase,
+    backupSqliteVolume,
+    deletePostgresBackup,
+    deleteSqliteBackup,
+    dropPostgresDatabase,
     ensureSharedPostgres,
     formatBytes,
     getInfraOverview,
+    getProjectDatabaseConnection,
     isAbortError,
     postgresBackupDownloadUrl,
     restorePostgresDatabase,
+    restoreSqliteBackup,
+    sqliteBackupDownloadUrl,
     type InfraSnapshot,
     type PostgresBackupInfo,
     type PostgresDatabaseInfo,
+    type ProjectDatabaseConnectionResponse,
+    type SqliteBackupInfo,
+    type SqliteVolumeInfo,
   } from '../lib/api';
 
   type ViewState = 'loading' | 'error' | 'synced';
@@ -24,9 +34,10 @@
 
   let startingShared = $state(false);
   let backingUpKey = $state<string | null>(null);
+  let deletingBackupKey = $state<string | null>(null);
   let copiedKey = $state<string | null>(null);
 
-  // Restore confirmation dialog
+  // Restore confirmation dialog (Postgres)
   let restoreDialogEl: HTMLDialogElement | undefined = $state();
   let cancelRestoreBtnEl: HTMLButtonElement | undefined = $state();
   let restoreTarget = $state<{
@@ -35,6 +46,27 @@
     backup_filename: string;
   } | null>(null);
   let restoring = $state(false);
+
+  // Drop Postgres DB dialog (requires exact typed name)
+  let dropDialogEl: HTMLDialogElement | undefined = $state();
+  let cancelDropBtnEl: HTMLButtonElement | undefined = $state();
+  let dropTarget = $state<PostgresDatabaseInfo | null>(null);
+  let dropConfirmName = $state('');
+  let dropBackupFirst = $state(true);
+  let dropRemoveContainer = $state(false);
+  let dropping = $state(false);
+
+  // Connection String Reveal dialog
+  let connDialogEl: HTMLDialogElement | undefined = $state();
+  let connModalInfo = $state<ProjectDatabaseConnectionResponse | null>(null);
+  let loadingConnSlug = $state<string | null>(null);
+
+  // SQLite restore dialog
+  let sqliteRestoreDialogEl: HTMLDialogElement | undefined = $state();
+  let cancelSqliteRestoreBtnEl: HTMLButtonElement | undefined = $state();
+  let sqliteRestoreTarget = $state<SqliteBackupInfo | null>(null);
+  let sqliteRestorePath = $state('/data/app.db');
+  let restoringSqlite = $state(false);
 
   let controller: AbortController | null = null;
   let reqSeq = 0;
@@ -167,6 +199,163 @@
       }, 1600);
     } catch {
       // Clipboard unavailable
+    }
+  }
+
+  async function handleDeletePgBackup(filename: string) {
+    if (deletingBackupKey) return;
+    deletingBackupKey = filename;
+    feedback = null;
+    try {
+      await deletePostgresBackup(filename);
+      feedback = { kind: 'ok', text: `Deleted PostgreSQL backup ${filename}.` };
+      await loadInfra(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed deleting backup.',
+      };
+    } finally {
+      deletingBackupKey = null;
+    }
+  }
+
+  function openDropDialog(db: PostgresDatabaseInfo) {
+    dropTarget = db;
+    dropConfirmName = '';
+    dropBackupFirst = true;
+    dropRemoveContainer = db.mode === 'dedicated';
+    if (dropDialogEl && !dropDialogEl.open) {
+      dropDialogEl.showModal();
+      queueMicrotask(() => cancelDropBtnEl?.focus());
+    }
+  }
+
+  function closeDropDialog() {
+    if (dropDialogEl?.open) dropDialogEl.close();
+    dropTarget = null;
+  }
+
+  async function confirmDropDb() {
+    if (!dropTarget || dropping) return;
+    dropping = true;
+    feedback = null;
+    try {
+      const res = await dropPostgresDatabase({
+        container_name: dropTarget.container_name,
+        db_name: dropTarget.name,
+        confirm_name: dropConfirmName.trim(),
+        drop_role: true,
+        remove_dedicated_container: dropTarget.mode === 'dedicated' && dropRemoveContainer,
+        backup_first: dropBackupFirst,
+      });
+      feedback = { kind: 'ok', text: res.detail };
+      closeDropDialog();
+      await loadInfra(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed dropping database.',
+      };
+    } finally {
+      dropping = false;
+    }
+  }
+
+  async function openConnectionDialog(projectSlug: string) {
+    if (loadingConnSlug) return;
+    loadingConnSlug = projectSlug;
+    feedback = null;
+    try {
+      connModalInfo = await getProjectDatabaseConnection(projectSlug);
+      if (connDialogEl && !connDialogEl.open) {
+        connDialogEl.showModal();
+      }
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed fetching connection string.',
+      };
+    } finally {
+      loadingConnSlug = null;
+    }
+  }
+
+  async function handleBackupSqlite(vol: SqliteVolumeInfo) {
+    const slug = vol.project_slug;
+    if (!slug || backingUpKey) return;
+    const key = `sqlite:${vol.volume_name}`;
+    backingUpKey = key;
+    feedback = null;
+    try {
+      const res = await backupSqliteVolume(slug);
+      feedback = {
+        kind: 'ok',
+        text: `SQLite backup created: ${res.backup.filename} (${formatBytes(res.backup.size_bytes)})`,
+      };
+      await loadInfra(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'SQLite backup failed.',
+      };
+    } finally {
+      backingUpKey = null;
+    }
+  }
+
+  function openSqliteRestoreDialog(b: SqliteBackupInfo) {
+    sqliteRestoreTarget = b;
+    sqliteRestorePath = '/data/app.db';
+    if (sqliteRestoreDialogEl && !sqliteRestoreDialogEl.open) {
+      sqliteRestoreDialogEl.showModal();
+      queueMicrotask(() => cancelSqliteRestoreBtnEl?.focus());
+    }
+  }
+
+  function closeSqliteRestoreDialog() {
+    if (sqliteRestoreDialogEl?.open) sqliteRestoreDialogEl.close();
+    sqliteRestoreTarget = null;
+  }
+
+  async function confirmSqliteRestore() {
+    if (!sqliteRestoreTarget || restoringSqlite) return;
+    restoringSqlite = true;
+    feedback = null;
+    try {
+      const res = await restoreSqliteBackup(
+        sqliteRestoreTarget.project_slug,
+        sqliteRestoreTarget.filename,
+        sqliteRestorePath.trim() || '/data/app.db',
+      );
+      feedback = { kind: 'ok', text: res.detail };
+      closeSqliteRestoreDialog();
+      await loadInfra(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'SQLite restore failed.',
+      };
+    } finally {
+      restoringSqlite = false;
+    }
+  }
+
+  async function handleDeleteSqliteBackup(filename: string) {
+    if (deletingBackupKey) return;
+    deletingBackupKey = filename;
+    feedback = null;
+    try {
+      await deleteSqliteBackup(filename);
+      feedback = { kind: 'ok', text: `Deleted SQLite backup ${filename}.` };
+      await loadInfra(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed deleting SQLite backup.',
+      };
+    } finally {
+      deletingBackupKey = null;
     }
   }
 
@@ -390,14 +579,34 @@
                   </td>
                   <td class="py-3 px-4 mono-tabular">{db.active_connections}</td>
                   <td class="py-3 px-4 text-right whitespace-nowrap">
-                    <button
-                      type="button"
-                      class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60"
-                      onclick={() => handleBackupDb(db)}
-                      disabled={backingUpKey !== null}
-                    >
-                      {backingUpKey === rowKey ? 'Dumping…' : 'Backup (pg_dump)'}
-                    </button>
+                    <div class="inline-flex items-center gap-1.5">
+                      {#if db.project_slug}
+                        <button
+                          type="button"
+                          class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
+                          onclick={() => openConnectionDialog(db.project_slug!)}
+                          disabled={loadingConnSlug !== null}
+                        >
+                          {loadingConnSlug === db.project_slug ? 'Loading…' : 'Conn URL'}
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
+                        onclick={() => handleBackupDb(db)}
+                        disabled={backingUpKey !== null}
+                      >
+                        {backingUpKey === rowKey ? 'Dumping…' : 'Backup'}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium"
+                        style="color: var(--err); border-color: var(--err-border);"
+                        onclick={() => openDropDialog(db)}
+                      >
+                        Drop
+                      </button>
+                    </div>
                   </td>
                 </tr>
               {/each}
@@ -468,6 +677,15 @@
                       >
                         Restore
                       </button>
+                      <button
+                        type="button"
+                        class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
+                        style="color: var(--err); border-color: var(--err-border);"
+                        disabled={deletingBackupKey !== null}
+                        onclick={() => handleDeletePgBackup(b.filename)}
+                      >
+                        {deletingBackupKey === b.filename ? 'Deleting…' : 'Delete'}
+                      </button>
                     </div>
                   </td>
                 </tr>
@@ -475,6 +693,128 @@
             </tbody>
           </table>
         </div>
+      {/if}
+    </section>
+
+    <!-- SQLite Persistent Volumes & Backups -->
+    <section class="panel-card overflow-hidden">
+      <div class="px-5 py-4 border-b flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold">SQLite Persistent Volumes &amp; Backups</h2>
+          <p class="text-xs mt-0.5" style="color: var(--muted);">
+            Named Docker volumes (<code>rustops_sqlite_*</code>) and downloadable <code>.db</code>
+            snapshots. Upload a <code>.db</code> file from any project's Database tab.
+          </p>
+        </div>
+        <span
+          class="rounded-full border px-2.5 py-0.5 text-[11px] mono-tabular self-start sm:self-auto"
+          style="background-color: var(--surface-elevated); color: var(--muted);"
+        >
+          {(infra.sqlite_volumes ?? []).length} volume{(infra.sqlite_volumes ?? []).length === 1
+            ? ''
+            : 's'}
+        </span>
+      </div>
+
+      {#if (infra.sqlite_volumes ?? []).length === 0 && (infra.sqlite_backups ?? []).length === 0}
+        <div class="p-6 text-center text-xs" style="color: var(--muted);">
+          No managed SQLite volumes or backups yet. Select <strong>SQLite</strong> or upload a
+          <code>.db</code> file in a project's <strong>Database &amp; Stack</strong> tab.
+        </div>
+      {:else}
+        {#if (infra.sqlite_volumes ?? []).length > 0}
+          <div class="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 border-b">
+            {#each infra.sqlite_volumes as vol (vol.volume_name)}
+              {@const vKey = `sqlite:${vol.volume_name}`}
+              <div
+                class="panel-card p-3.5 flex items-center justify-between gap-3"
+                style="background-color: var(--bg);"
+              >
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold mono-tabular truncate">{vol.volume_name}</div>
+                  <div class="text-[11px] mt-0.5" style="color: var(--muted);">
+                    {vol.project_slug
+                      ? `Project: ${projectNames[vol.project_slug] ?? vol.project_slug}`
+                      : 'Unlinked volume'}
+                  </div>
+                </div>
+                {#if vol.project_slug}
+                  <button
+                    type="button"
+                    class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium shrink-0 disabled:opacity-60"
+                    disabled={backingUpKey !== null}
+                    onclick={() => handleBackupSqlite(vol)}
+                  >
+                    {backingUpKey === vKey ? 'Dumping…' : 'Backup (.db)'}
+                  </button>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if (infra.sqlite_backups ?? []).length > 0}
+          <div class="table-scroll-region">
+            <table class="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr
+                  class="border-b text-[11px] uppercase tracking-wider"
+                  style="color: var(--muted); background-color: var(--bg);"
+                >
+                  <th class="py-2.5 px-4 font-medium">SQLite Snapshot</th>
+                  <th class="py-2.5 px-4 font-medium">Project / Volume</th>
+                  <th class="py-2.5 px-4 font-medium">Size</th>
+                  <th class="py-2.5 px-4 font-medium">Created</th>
+                  <th class="py-2.5 px-4 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y">
+                {#each infra.sqlite_backups as sb (sb.filename)}
+                  <tr class="table-row">
+                    <td class="py-3 px-4 mono-tabular wrap-anywhere">{sb.filename}</td>
+                    <td class="py-3 px-4 mono-tabular">
+                      <div>{projectNames[sb.project_slug] ?? sb.project_slug}</div>
+                      <div class="text-[11px]" style="color: var(--muted);">{sb.volume_name}</div>
+                    </td>
+                    <td class="py-3 px-4 mono-tabular whitespace-nowrap">
+                      {formatBytes(sb.size_bytes)}
+                    </td>
+                    <td class="py-3 px-4 mono-tabular whitespace-nowrap" style="color: var(--muted);">
+                      {formatUnixTs(sb.created_at)}
+                    </td>
+                    <td class="py-3 px-4 text-right whitespace-nowrap">
+                      <div class="inline-flex items-center gap-1.5">
+                        <a
+                          href={sqliteBackupDownloadUrl(sb.filename)}
+                          class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium"
+                        >
+                          Download
+                        </a>
+                        <button
+                          type="button"
+                          class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium"
+                          style="color: var(--warn); border-color: var(--warn-border);"
+                          onclick={() => openSqliteRestoreDialog(sb)}
+                        >
+                          Restore
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
+                          style="color: var(--err); border-color: var(--err-border);"
+                          disabled={deletingBackupKey !== null}
+                          onclick={() => handleDeleteSqliteBackup(sb.filename)}
+                        >
+                          {deletingBackupKey === sb.filename ? 'Deleting…' : 'Delete'}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
       {/if}
     </section>
 
@@ -612,6 +952,208 @@
           onclick={confirmRestore}
         >
           {restoring ? 'Restoring…' : 'Confirm Restore'}
+        </button>
+      </div>
+    </div>
+  {/if}
+</dialog>
+
+<!-- Native <dialog> Drop PostgreSQL Database Modal -->
+<dialog
+  bind:this={dropDialogEl}
+  class="ro-modal"
+  aria-labelledby="drop-db-title"
+  onclose={() => {
+    if (dropDialogEl) dropDialogEl.returnValue = '';
+    dropTarget = null;
+  }}
+>
+  {#if dropTarget}
+    <div class="p-5 space-y-4">
+      <div class="space-y-1">
+        <h1 id="drop-db-title" class="text-base font-semibold" style="color: var(--err);">
+          Drop PostgreSQL Database?
+        </h1>
+        <p class="text-xs leading-relaxed" style="color: var(--muted);">
+          Permanently drops <strong class="mono-tabular">{dropTarget.name}</strong> from
+          <code class="mono-tabular">{dropTarget.container_name}</code>. Type the exact database name
+          below to confirm.
+        </p>
+      </div>
+
+      <div class="space-y-3 text-xs">
+        <label class="block space-y-1">
+          <span class="text-[11px]" style="color: var(--muted);">
+            Type <code>{dropTarget.name}</code> to confirm
+          </span>
+          <input
+            type="text"
+            class="ro-input w-full rounded-lg px-3 py-2 text-xs mono-tabular"
+            bind:value={dropConfirmName}
+            placeholder={dropTarget.name}
+          />
+        </label>
+
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input type="checkbox" bind:checked={dropBackupFirst} />
+          <span>Take a final <code>pg_dump</code> safety backup before dropping (recommended)</span>
+        </label>
+
+        {#if dropTarget.mode === 'dedicated'}
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" bind:checked={dropRemoveContainer} />
+            <span>Also remove dedicated container &amp; volume (<code>{dropTarget.container_name}</code>)</span>
+          </label>
+        {/if}
+      </div>
+
+      <div class="flex items-center justify-end gap-2 pt-2 border-t">
+        <button
+          bind:this={cancelDropBtnEl}
+          type="button"
+          class="btn-secondary rounded-lg px-3.5 py-2 text-xs font-medium"
+          disabled={dropping}
+          onclick={closeDropDialog}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          class="rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-60"
+          style="background-color: var(--err); color: #ffffff;"
+          disabled={dropping || dropConfirmName.trim() !== dropTarget.name}
+          onclick={confirmDropDb}
+        >
+          {dropping ? 'Dropping…' : 'Confirm Drop'}
+        </button>
+      </div>
+    </div>
+  {/if}
+</dialog>
+
+<!-- Native <dialog> Connection String Reveal Modal -->
+<dialog
+  bind:this={connDialogEl}
+  class="ro-modal"
+  aria-labelledby="conn-modal-title"
+  onclose={() => {
+    if (connDialogEl) connDialogEl.returnValue = '';
+    connModalInfo = null;
+  }}
+>
+  {#if connModalInfo}
+    <div class="p-5 space-y-4 text-xs">
+      <div class="space-y-1">
+        <h1 id="conn-modal-title" class="text-base font-semibold">
+          Connection String — {connModalInfo.project_slug}
+        </h1>
+        <p style="color: var(--muted);">
+          Share privately with other projects attached to <code>rustops-shared</code>. Reveal event
+          was recorded in the Audit Log.
+        </p>
+      </div>
+
+      {#if connModalInfo.connection_url}
+        <div class="space-y-1.5">
+          <div class="text-[11px]" style="color: var(--muted);">
+            Internal URL (<code>{connModalInfo.env_key}</code>)
+          </div>
+          <div class="flex items-center gap-2">
+            <code
+              class="flex-1 rounded-lg border px-3 py-2 text-[11px] mono-tabular overflow-x-auto select-all"
+              style="background-color: var(--bg);"
+            >
+              {connModalInfo.connection_url}
+            </code>
+            <button
+              type="button"
+              class="btn-secondary rounded-lg px-3 py-2 text-xs shrink-0"
+              onclick={() => copyText('modal-url', connModalInfo!.connection_url!)}
+            >
+              {copiedKey === 'modal-url' ? 'Copied' : 'Copy'}
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      <div class="flex items-center justify-between gap-2 rounded-lg border px-3 py-2" style="background-color: var(--bg);">
+        <div class="truncate">
+          <span style="color: var(--muted);">Stack ref:</span>
+          <code class="ml-1 mono-tabular">{connModalInfo.stack_reference}</code>
+        </div>
+        <button
+          type="button"
+          class="btn-secondary rounded-md px-2 py-1 text-[11px] shrink-0"
+          onclick={() => copyText('modal-ref', connModalInfo!.stack_reference)}
+        >
+          {copiedKey === 'modal-ref' ? 'Copied' : 'Copy Ref'}
+        </button>
+      </div>
+
+      <div class="flex justify-end pt-2 border-t">
+        <button
+          type="button"
+          class="btn-primary rounded-lg px-3.5 py-2 text-xs font-medium"
+          onclick={() => connDialogEl?.close()}
+        >
+          Done
+        </button>
+      </div>
+    </div>
+  {/if}
+</dialog>
+
+<!-- Native <dialog> SQLite Restore Confirmation Modal -->
+<dialog
+  bind:this={sqliteRestoreDialogEl}
+  class="ro-modal"
+  aria-labelledby="sqlite-restore-title"
+  onclose={() => {
+    if (sqliteRestoreDialogEl) sqliteRestoreDialogEl.returnValue = '';
+    sqliteRestoreTarget = null;
+  }}
+>
+  {#if sqliteRestoreTarget}
+    <div class="p-5 space-y-4 text-xs">
+      <div class="space-y-1">
+        <h1 id="sqlite-restore-title" class="text-base font-semibold">
+          Restore SQLite Snapshot?
+        </h1>
+        <p class="leading-relaxed" style="color: var(--muted);">
+          Stops <strong class="mono-tabular">{sqliteRestoreTarget.project_slug}</strong> briefly,
+          snapshots the current file, installs <code>{sqliteRestoreTarget.filename}</code> into
+          <code>{sqliteRestoreTarget.volume_name}</code>, clears stale WAL/SHM files, and restarts.
+        </p>
+      </div>
+
+      <label class="block space-y-1">
+        <span class="text-[11px]" style="color: var(--muted);">Target SQLite Path in Container</span>
+        <input
+          type="text"
+          class="ro-input w-full rounded-lg px-3 py-2 text-xs mono-tabular"
+          bind:value={sqliteRestorePath}
+          placeholder="/data/app.db"
+        />
+      </label>
+
+      <div class="flex items-center justify-end gap-2 pt-2 border-t">
+        <button
+          bind:this={cancelSqliteRestoreBtnEl}
+          type="button"
+          class="btn-secondary rounded-lg px-3.5 py-2 text-xs font-medium"
+          disabled={restoringSqlite}
+          onclick={closeSqliteRestoreDialog}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          class="rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-60"
+          style="background-color: var(--err); color: #ffffff;"
+          disabled={restoringSqlite}
+          onclick={confirmSqliteRestore}
+        >
+          {restoringSqlite ? 'Restoring…' : 'Confirm Restore'}
         </button>
       </div>
     </div>

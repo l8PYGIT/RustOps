@@ -1,10 +1,19 @@
 <script lang="ts">
   import {
+    backupSqliteVolume,
+    formatBytes,
+    getProjectDatabaseConnection,
+    migrateProjectDatabase,
+    rotateProjectDatabasePassword,
     runProjectMigration,
     updateProject,
+    uploadProjectPostgres,
+    uploadProjectSqlite,
     type ApplyDatabaseWizardResponse,
+    type ProjectDatabaseConnectionResponse,
     type ProjectView,
     type RunMigrationResponse,
+    type SqliteUrlFormat,
     type StackComponent,
   } from './api';
   import DatabaseWizardModal from './DatabaseWizardModal.svelte';
@@ -47,6 +56,36 @@
   let migrationResult = $state<RunMigrationResponse | null>(null);
   let migrationError = $state<string | null>(null);
 
+  // Connection string, rotation, DB migration, and file upload state
+  let connInfo = $state<ProjectDatabaseConnectionResponse | null>(null);
+  let loadingConn = $state(false);
+  let showRawUrl = $state(false);
+  let rotatingPw = $state(false);
+  let confirmRotate = $state(false);
+  let dbOpsFeedback = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  let copiedField = $state<string | null>(null);
+
+  // PostgreSQL migration modal
+  let migrateDialogEl: HTMLDialogElement | undefined = $state();
+  let migrateCancelBtnEl: HTMLButtonElement | undefined = $state();
+  let migrateTargetMode = $state<'shared_postgres' | 'dedicated_postgres' | 'external'>(
+    'dedicated_postgres',
+  );
+  let migrateExternalUrl = $state('');
+  let migrateStopApp = $state(true);
+  let migrateRedeployAfter = $state(true);
+  let migratingDb = $state(false);
+
+  // Direct file upload (SQLite .db or Postgres .dump/.sql)
+  let showUploadPanel = $state(false);
+  let uploadKind = $state<'sqlite' | 'postgres'>('sqlite');
+  let uploadSqlitePath = $state('/data/app.db');
+  let uploadSqliteFormat = $state<SqliteUrlFormat>('file');
+  let uploadPgTargetMode = $state<'shared_postgres' | 'dedicated_postgres'>('shared_postgres');
+  let uploadFile = $state<File | null>(null);
+  let uploadingFile = $state(false);
+  let backingUpSqlite = $state(false);
+
   function toEditable(comp: StackComponent): EditableComponent {
     const hasImage = Boolean(comp.image && comp.image.trim().length > 0);
     return {
@@ -72,6 +111,15 @@
       stackFeedback = null;
       migrationResult = null;
       migrationError = null;
+      connInfo = null;
+      showRawUrl = false;
+      confirmRotate = false;
+      dbOpsFeedback = null;
+      uploadFile = null;
+      uploadKind = project.db_mode === 'sqlite' ? 'sqlite' : 'postgres';
+      uploadSqliteFormat = project.sqlite_format || 'file';
+      uploadPgTargetMode =
+        project.db_mode === 'dedicated_postgres' ? 'dedicated_postgres' : 'shared_postgres';
     }
   });
 
@@ -349,6 +397,167 @@
       // ignore
     }
   }
+
+  async function copyDbField(key: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedField = key;
+      setTimeout(() => {
+        if (copiedField === key) copiedField = null;
+      }, 1600);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleRevealConnection() {
+    if (loadingConn) return;
+    loadingConn = true;
+    dbOpsFeedback = null;
+    try {
+      connInfo = await getProjectDatabaseConnection(project.slug);
+      showRawUrl = true;
+    } catch (err) {
+      dbOpsFeedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed loading database connection info.',
+      };
+    } finally {
+      loadingConn = false;
+    }
+  }
+
+  async function handleRotatePassword() {
+    if (rotatingPw) return;
+    rotatingPw = true;
+    dbOpsFeedback = null;
+    try {
+      const res = await rotateProjectDatabasePassword(project.slug);
+      confirmRotate = false;
+      if (connInfo) {
+        connInfo = { ...connInfo, connection_url: res.connection_url, configured: true };
+      }
+      dbOpsFeedback = { kind: 'ok', text: res.note };
+    } catch (err) {
+      dbOpsFeedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed rotating database password.',
+      };
+    } finally {
+      rotatingPw = false;
+    }
+  }
+
+  function openMigrateDialog() {
+    dbOpsFeedback = null;
+    migrateTargetMode =
+      project.db_mode === 'dedicated_postgres' ? 'shared_postgres' : 'dedicated_postgres';
+    migrateExternalUrl = '';
+    migrateStopApp = true;
+    migrateRedeployAfter = true;
+    if (migrateDialogEl && !migrateDialogEl.open) {
+      migrateDialogEl.showModal();
+      queueMicrotask(() => migrateCancelBtnEl?.focus());
+    }
+  }
+
+  function closeMigrateDialog() {
+    if (migrateDialogEl?.open) {
+      migrateDialogEl.close();
+    }
+  }
+
+  async function submitMigrateDatabase(e: SubmitEvent) {
+    e.preventDefault();
+    if (migratingDb) return;
+    if (migrateTargetMode === 'external' && !migrateExternalUrl.trim()) {
+      dbOpsFeedback = {
+        kind: 'err',
+        text: 'Enter a target postgres:// or postgresql:// URL.',
+      };
+      return;
+    }
+    migratingDb = true;
+    dbOpsFeedback = null;
+    try {
+      const res = await migrateProjectDatabase(project.slug, {
+        target_mode: migrateTargetMode,
+        external_url: migrateTargetMode === 'external' ? migrateExternalUrl.trim() : undefined,
+        stop_app: migrateStopApp,
+        redeploy_after: migrateRedeployAfter,
+      });
+      closeMigrateDialog();
+      dbOpsFeedback = {
+        kind: 'ok',
+        text: `PostgreSQL migration job queued (${res.job.id}). Check Jobs for live progress; source database will be preserved until you manually drop it.`,
+      };
+    } catch (err) {
+      dbOpsFeedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed starting PostgreSQL migration.',
+      };
+    } finally {
+      migratingDb = false;
+    }
+  }
+
+  async function handleFileUpload(e: SubmitEvent) {
+    e.preventDefault();
+    if (uploadingFile || !uploadFile) return;
+    uploadingFile = true;
+    dbOpsFeedback = null;
+    try {
+      if (uploadKind === 'sqlite') {
+        const res = await uploadProjectSqlite(project.slug, uploadFile, {
+          path: uploadSqlitePath.trim() || '/data/app.db',
+          format: uploadSqliteFormat,
+        });
+        dbOpsFeedback = {
+          kind: 'ok',
+          text: `${res.detail} (${res.env_key}=${res.env_value})`,
+        };
+        onProjectUpdated(res.project);
+      } else {
+        const res = await uploadProjectPostgres(project.slug, uploadFile, {
+          target_mode: uploadPgTargetMode,
+        });
+        dbOpsFeedback = {
+          kind: 'ok',
+          text: `${res.detail} (saved backup: ${res.backup_filename})`,
+        };
+        onProjectUpdated(res.project);
+      }
+      uploadFile = null;
+      connInfo = null;
+    } catch (err) {
+      dbOpsFeedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Database upload failed.',
+      };
+    } finally {
+      uploadingFile = false;
+    }
+  }
+
+  async function handleQuickSqliteBackup() {
+    if (backingUpSqlite) return;
+    backingUpSqlite = true;
+    dbOpsFeedback = null;
+    try {
+      const res = await backupSqliteVolume(project.slug, uploadSqlitePath.trim() || '/data/app.db');
+      dbOpsFeedback = {
+        kind: 'ok',
+        text: `SQLite backup created: ${res.backup.filename} (${formatBytes(res.backup.size_bytes)})`,
+      };
+    } catch (err) {
+      dbOpsFeedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'SQLite backup failed.',
+      };
+    } finally {
+      backingUpSqlite = false;
+    }
+  }
 </script>
 
 <div class="space-y-5">
@@ -462,7 +671,385 @@
         {/if}
       </div>
     {/if}
+
+    <!-- Cross-Project Connection String, Postgres Migration & File Import Controls -->
+    <div class="pt-3 border-t space-y-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+          onclick={handleRevealConnection}
+          disabled={loadingConn}
+        >
+          {loadingConn ? 'Loading…' : connInfo ? 'Refresh Connection Info' : 'Connection String'}
+        </button>
+
+        {#if project.db_mode === 'shared_postgres' || project.db_mode === 'dedicated_postgres' || project.db_mode === 'external'}
+          <button
+            type="button"
+            class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium"
+            onclick={openMigrateDialog}
+          >
+            Migrate PostgreSQL…
+          </button>
+        {/if}
+
+        {#if project.db_mode === 'sqlite'}
+          <button
+            type="button"
+            class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+            onclick={handleQuickSqliteBackup}
+            disabled={backingUpSqlite}
+          >
+            {backingUpSqlite ? 'Snapshotting…' : 'Backup SQLite (.db)'}
+          </button>
+        {/if}
+
+        <button
+          type="button"
+          class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium"
+          onclick={() => (showUploadPanel = !showUploadPanel)}
+        >
+          {showUploadPanel ? 'Hide File Import' : 'Upload SQLite / PG Backup'}
+        </button>
+
+        {#if project.db_mode === 'shared_postgres' || project.db_mode === 'dedicated_postgres'}
+          {#if !confirmRotate}
+            <button
+              type="button"
+              class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium"
+              style="color: var(--warn); border-color: var(--warn-border);"
+              onclick={() => (confirmRotate = true)}
+            >
+              Rotate DB Password
+            </button>
+          {:else}
+            <div class="inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium"
+                disabled={rotatingPw}
+                onclick={() => (confirmRotate = false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                class="rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
+                style="background-color: var(--warn); color: #09090b;"
+                disabled={rotatingPw}
+                onclick={handleRotatePassword}
+              >
+                {rotatingPw ? 'Rotating…' : 'Confirm Rotate'}
+              </button>
+            </div>
+          {/if}
+        {/if}
+      </div>
+
+      {#if dbOpsFeedback}
+        <div
+          role="status"
+          aria-live="polite"
+          class="rounded-lg border px-3.5 py-2.5 text-xs flex items-center justify-between gap-3 wrap-anywhere"
+          style={dbOpsFeedback.kind === 'ok'
+            ? 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);'
+            : 'background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);'}
+        >
+          <span>{dbOpsFeedback.text}</span>
+          <button
+            type="button"
+            class="underline shrink-0 text-[11px]"
+            onclick={() => (dbOpsFeedback = null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      {/if}
+
+      {#if connInfo}
+        <div class="panel-card p-3.5 space-y-2.5 text-xs" style="background-color: var(--bg);">
+          <div class="flex items-center justify-between gap-2">
+            <div class="font-medium">
+              Cross-Project Connection Details
+              <span class="font-normal ml-1" style="color: var(--muted);">
+                ({connInfo.env_key})
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              {#if connInfo.connection_url}
+                <button
+                  type="button"
+                  class="btn-secondary rounded-md px-2 py-0.5 text-[11px]"
+                  onclick={() => (showRawUrl = !showRawUrl)}
+                >
+                  {showRawUrl ? 'Mask' : 'Reveal'}
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="btn-secondary rounded-md px-2 py-0.5 text-[11px]"
+                onclick={() => (connInfo = null)}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+
+          {#if connInfo.connection_url}
+            <div class="space-y-1">
+              <div class="text-[11px]" style="color: var(--muted);">
+                Internal Connection String (for other projects on <code>rustops-shared</code>):
+              </div>
+              <div class="flex items-center gap-2">
+                <code
+                  class="flex-1 rounded border px-2.5 py-1.5 text-[11px] mono-tabular overflow-x-auto select-all"
+                  style="background-color: var(--surface); color: var(--text);"
+                >
+                  {showRawUrl
+                    ? connInfo.connection_url
+                    : '••••••••••••••••••••••••••••••••••••••••'}
+                </code>
+                <button
+                  type="button"
+                  class="btn-secondary rounded-md px-2.5 py-1.5 text-[11px] shrink-0"
+                  onclick={() => copyDbField('url', connInfo!.connection_url!)}
+                >
+                  {copiedField === 'url' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            </div>
+          {:else}
+            <p class="text-[11px]" style="color: var(--muted);">
+              No <code>{connInfo.env_key}</code> secret stored yet. Run the Database Wizard or deploy
+              once to provision.
+            </p>
+          {/if}
+
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t">
+            <div class="text-[11px] min-w-0" style="color: var(--muted);">
+              App Stack reference:
+              <code class="mono-tabular" style="color: var(--text);">{connInfo.stack_reference}</code>
+            </div>
+            <button
+              type="button"
+              class="btn-secondary rounded-md px-2 py-0.5 text-[11px] shrink-0"
+              onclick={() => copyDbField('ref', connInfo!.stack_reference)}
+            >
+              {copiedField === 'ref' ? 'Copied' : 'Copy Ref'}
+            </button>
+          </div>
+
+          {#if connInfo.shared_network_required}
+            <p class="text-[11px]" style="color: var(--muted);">
+              Any consumer project connecting to <code>{connInfo.internal_host}</code> must enable
+              <code>shared_network = true</code> (DB ports are never exposed to the public internet).
+            </p>
+          {/if}
+        </div>
+      {/if}
+
+      {#if showUploadPanel}
+        <form
+          class="panel-card p-4 space-y-3 text-xs"
+          style="background-color: var(--bg);"
+          onsubmit={handleFileUpload}
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="font-medium">Upload &amp; Set Database File</div>
+              <p class="text-[11px] mt-0.5" style="color: var(--muted);">
+                Upload an existing <code>.db/.sqlite</code> file into this project's persistent SQLite
+                volume, or restore a PostgreSQL <code>.dump/.sql</code> backup directly.
+              </p>
+            </div>
+            <div class="inline-flex rounded-lg border p-0.5" style="background-color: var(--surface);">
+              <button
+                type="button"
+                class="rounded-md px-2.5 py-1 text-[11px] font-medium"
+                style={uploadKind === 'sqlite'
+                  ? 'background-color: var(--accent); color: #fff;'
+                  : 'color: var(--muted);'}
+                onclick={() => {
+                  uploadKind = 'sqlite';
+                  uploadFile = null;
+                }}
+              >
+                SQLite (.db)
+              </button>
+              <button
+                type="button"
+                class="rounded-md px-2.5 py-1 text-[11px] font-medium"
+                style={uploadKind === 'postgres'
+                  ? 'background-color: var(--accent); color: #fff;'
+                  : 'color: var(--muted);'}
+                onclick={() => {
+                  uploadKind = 'postgres';
+                  uploadFile = null;
+                }}
+              >
+                PostgreSQL (.dump / .sql)
+              </button>
+            </div>
+          </div>
+
+          {#if uploadKind === 'sqlite'}
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label class="block space-y-1">
+                <span class="text-[11px]" style="color: var(--muted);">Container SQLite Path</span>
+                <input
+                  type="text"
+                  class="ro-input w-full rounded-lg px-3 py-1.5 text-xs mono-tabular"
+                  bind:value={uploadSqlitePath}
+                  placeholder="/data/app.db"
+                />
+              </label>
+              <label class="block space-y-1">
+                <span class="text-[11px]" style="color: var(--muted);">URL Format</span>
+                <select
+                  class="ro-input w-full rounded-lg px-3 py-1.5 text-xs"
+                  bind:value={uploadSqliteFormat}
+                >
+                  <option value="file">Prisma / Drizzle (file:/data/app.db)</option>
+                  <option value="sqlite">Rust SQLx / Go (sqlite:///data/app.db)</option>
+                  <option value="sqlalchemy">Python / SQLAlchemy (sqlite:////data/app.db)</option>
+                  <option value="raw">Raw Path (/data/app.db)</option>
+                </select>
+              </label>
+            </div>
+          {:else}
+            <label class="block space-y-1 max-w-xs">
+              <span class="text-[11px]" style="color: var(--muted);">Target PostgreSQL Server</span>
+              <select
+                class="ro-input w-full rounded-lg px-3 py-1.5 text-xs"
+                bind:value={uploadPgTargetMode}
+              >
+                <option value="shared_postgres">Shared PostgreSQL (rustops-postgres)</option>
+                <option value="dedicated_postgres">
+                  Dedicated PostgreSQL (rustops-pg-{project.slug.replace(/_/g, '-')})
+                </option>
+              </select>
+            </label>
+          {/if}
+
+          <div class="flex flex-col sm:flex-row sm:items-center gap-3">
+            <input
+              type="file"
+              accept={uploadKind === 'sqlite' ? '.db,.sqlite,.sqlite3' : '.dump,.sql'}
+              class="text-xs flex-1"
+              onchange={(ev) => {
+                const input = ev.currentTarget as HTMLInputElement;
+                uploadFile = input.files?.[0] ?? null;
+              }}
+            />
+            <button
+              type="submit"
+              class="btn-primary rounded-lg px-3.5 py-1.5 text-xs font-medium disabled:opacity-60 shrink-0"
+              disabled={!uploadFile || uploadingFile}
+            >
+              {uploadingFile
+                ? 'Uploading & Installing…'
+                : uploadKind === 'sqlite'
+                  ? 'Upload & Set SQLite'
+                  : 'Upload & Restore Postgres'}
+            </button>
+          </div>
+        </form>
+      {/if}
+    </div>
   </section>
+
+  <!-- PostgreSQL Migration Dialog -->
+  <dialog
+    bind:this={migrateDialogEl}
+    class="ro-modal"
+    aria-labelledby="migrate-db-title"
+    onclose={() => {
+      if (migrateDialogEl) migrateDialogEl.returnValue = '';
+    }}
+  >
+    <form method="POST" onsubmit={submitMigrateDatabase} class="p-5 space-y-4">
+      <div class="space-y-1">
+        <h1 id="migrate-db-title" class="text-base font-semibold">
+          Migrate PostgreSQL Data ({project.slug})
+        </h1>
+        <p class="text-xs leading-relaxed" style="color: var(--muted);">
+          Runs a durable background job: <code>pg_dump -Fc</code> → provision target →
+          <code>pg_restore</code> with role ownership → update <code>DATABASE_URL</code>. Your
+          source database stays intact until you manually drop it.
+        </p>
+      </div>
+
+      <div class="space-y-3 text-xs">
+        <div class="rounded-lg border px-3 py-2" style="background-color: var(--bg);">
+          <span style="color: var(--muted);">Current mode:</span>
+          <strong class="ml-1 mono-tabular">{project.db_mode}</strong>
+        </div>
+
+        <label class="block space-y-1">
+          <span class="text-[11px] font-medium" style="color: var(--muted);">Target Server</span>
+          <select
+            class="ro-input w-full rounded-lg px-3 py-2 text-xs"
+            bind:value={migrateTargetMode}
+          >
+            {#if project.db_mode !== 'shared_postgres'}
+              <option value="shared_postgres">Shared PostgreSQL (rustops-postgres)</option>
+            {/if}
+            {#if project.db_mode !== 'dedicated_postgres'}
+              <option value="dedicated_postgres">
+                Dedicated PostgreSQL (rustops-pg-{project.slug.replace(/_/g, '-')})
+              </option>
+            {/if}
+            <option value="external">External PostgreSQL URL</option>
+          </select>
+        </label>
+
+        {#if migrateTargetMode === 'external'}
+          <label class="block space-y-1">
+            <span class="text-[11px] font-medium" style="color: var(--muted);">
+              Target External PostgreSQL URL
+            </span>
+            <input
+              type="password"
+              class="ro-input w-full rounded-lg px-3 py-2 text-xs mono-tabular"
+              bind:value={migrateExternalUrl}
+              placeholder="postgres://user:pass@host:5432/dbname"
+              required
+            />
+          </label>
+        {/if}
+
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input type="checkbox" bind:checked={migrateStopApp} />
+          <span>Stop app container briefly during dump/restore (prevents lost writes)</span>
+        </label>
+
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input type="checkbox" bind:checked={migrateRedeployAfter} />
+          <span>Redeploy project automatically after updating <code>DATABASE_URL</code></span>
+        </label>
+      </div>
+
+      <div class="flex items-center justify-end gap-2 pt-2 border-t">
+        <button
+          bind:this={migrateCancelBtnEl}
+          type="button"
+          class="btn-secondary rounded-lg px-3.5 py-2 text-xs font-medium"
+          disabled={migratingDb}
+          onclick={closeMigrateDialog}
+        >
+          Cancel
+        </button>
+        <button
+          type="submit"
+          class="btn-primary rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-60"
+          disabled={migratingDb}
+        >
+          {migratingDb ? 'Queuing Migration…' : 'Start Migration Job'}
+        </button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Multi-Part Stack Builder (Docker Compose-like) -->
   <form class="panel-card p-5 space-y-4" onsubmit={handleSaveStack}>

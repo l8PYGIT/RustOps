@@ -286,6 +286,58 @@ pub enum AgentOperation {
         container_name: String,
         db_name: String,
         backup_filename: String,
+        #[serde(default)]
+        target_role: Option<String>,
+    },
+    DeletePostgresBackup {
+        filename: String,
+    },
+    ImportPostgresBackup {
+        staged_path: String,
+        container_name: String,
+        db_name: String,
+        #[serde(default)]
+        target_role: Option<String>,
+        #[serde(default)]
+        original_filename: Option<String>,
+    },
+    DumpExternalPostgres {
+        external_url: String,
+        label: String,
+    },
+    RestoreExternalPostgres {
+        external_url: String,
+        backup_filename: String,
+    },
+    DropPostgresDatabase {
+        container_name: String,
+        db_name: String,
+        #[serde(default)]
+        db_role: Option<String>,
+        #[serde(default)]
+        remove_dedicated_container: bool,
+        #[serde(default)]
+        backup_first: bool,
+    },
+    BackupSqliteVolume {
+        project_slug: String,
+        volume_name: String,
+        db_path: String,
+    },
+    RestoreSqliteBackup {
+        project_slug: String,
+        volume_name: String,
+        db_path: String,
+        backup_filename: String,
+    },
+    ImportSqliteDatabase {
+        project_slug: String,
+        volume_name: String,
+        db_path: String,
+        staged_path: String,
+    },
+    DeleteSqliteBackup {
+        filename: String,
     },
     RunProjectCommand {
         project_slug: String,
@@ -594,6 +646,27 @@ pub enum AgentResponse {
         backup_filename: String,
         detail: String,
     },
+    PostgresBackupDeleted {
+        filename: String,
+    },
+    PostgresDatabaseDropped {
+        container_name: String,
+        db_name: String,
+        removed_container: bool,
+        backup_filename: Option<String>,
+        detail: String,
+    },
+    SqliteBackupCreated(SqliteBackupInfo),
+    SqliteRestored {
+        project_slug: String,
+        volume_name: String,
+        db_path: String,
+        pre_backup_filename: Option<String>,
+        detail: String,
+    },
+    SqliteBackupDeleted {
+        filename: String,
+    },
     ProjectCommandResult {
         exit_code: i32,
         stdout: String,
@@ -732,12 +805,34 @@ pub struct PostgresBackupInfo {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqliteVolumeInfo {
+    pub volume_name: String,
+    pub project_slug: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqliteBackupInfo {
+    pub filename: String,
+    pub project_slug: String,
+    pub volume_name: String,
+    pub size_bytes: u64,
+    pub sha256_hex: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InfraSnapshot {
     pub network: SharedNetworkStatus,
     pub shared_postgres: PostgresServerStatus,
     pub dedicated_postgres: Vec<PostgresServerStatus>,
     pub backups: Vec<PostgresBackupInfo>,
     pub backup_dir: String,
+    #[serde(default)]
+    pub sqlite_volumes: Vec<SqliteVolumeInfo>,
+    #[serde(default)]
+    pub sqlite_backups: Vec<SqliteBackupInfo>,
+    #[serde(default)]
+    pub sqlite_backup_dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -14,9 +14,10 @@ use rustops_protocol::{
     PostgresServerStatus, ProjectDirSummary, RpcError, RpcErrorCode, RpcRequestEnvelope,
     RpcResponseEnvelope, Runtime, SHARED_DOCKER_NETWORK, SHARED_POSTGRES_HOST,
     SHARED_POSTGRES_PORT, ServiceActionKind, ServiceLogsPage, ServiceMetrics, ServiceStatus,
-    SharedNetworkMember, SharedNetworkStatus, SupervisorActionKind, SupervisorActionResult,
-    SupervisorConfigFile, SupervisorConfigFileSummary, SupervisorDaemonInfo, SupervisorLogChunk,
-    SupervisorLogStream, SupervisorProcessInfo, SupervisorSnapshot, read_frame, write_frame,
+    SharedNetworkMember, SharedNetworkStatus, SqliteBackupInfo, SqliteVolumeInfo,
+    SupervisorActionKind, SupervisorActionResult, SupervisorConfigFile,
+    SupervisorConfigFileSummary, SupervisorDaemonInfo, SupervisorLogChunk, SupervisorLogStream,
+    SupervisorProcessInfo, SupervisorSnapshot, read_frame, write_frame,
 };
 use tokio::net::UnixStream;
 
@@ -158,6 +159,9 @@ struct FakeAgentState {
     activated_releases: Vec<String>,
     provisioned_postgres: Vec<(String, String, String, PostgresMode)>,
     postgres_backups: Vec<PostgresBackupInfo>,
+    sqlite_volumes: Vec<SqliteVolumeInfo>,
+    sqlite_backups: Vec<SqliteBackupInfo>,
+    backup_seq: u64,
     command_runs: Vec<(String, Option<String>, String)>,
     supervisor_processes: Vec<SupervisorProcessInfo>,
     supervisor_configs: BTreeMap<String, String>,
@@ -208,6 +212,9 @@ impl FakeAgentClient {
                 activated_releases: Vec::new(),
                 provisioned_postgres: Vec::new(),
                 postgres_backups: Vec::new(),
+                sqlite_volumes: Vec::new(),
+                sqlite_backups: Vec::new(),
+                backup_seq: 0,
                 command_runs: Vec::new(),
                 supervisor_processes: default_fake_supervisor_processes(),
                 supervisor_configs: default_fake_supervisor_configs(),
@@ -645,19 +652,24 @@ impl AgentClient for FakeAgentClient {
                     dedicated_postgres: dedicated_servers,
                     backups: guard.postgres_backups.clone(),
                     backup_dir: "/tmp/rustops-fake-pg-backups".to_owned(),
+                    sqlite_volumes: guard.sqlite_volumes.clone(),
+                    sqlite_backups: guard.sqlite_backups.clone(),
+                    sqlite_backup_dir: "/tmp/rustops-fake-sqlite-backups".to_owned(),
                 }))
             }
             AgentOperation::BackupPostgresDatabase {
                 container_name,
                 db_name,
             } => {
+                guard.backup_seq += 1;
+                let ts = 1_700_000_000 + guard.backup_seq;
                 let info = PostgresBackupInfo {
-                    filename: format!("{container_name}__{db_name}__1700000000.dump"),
+                    filename: format!("{container_name}__{db_name}__{ts}.dump"),
                     db_name,
                     container_name,
                     size_bytes: 4096,
                     sha256_hex: "deadbeef0123456789".to_owned(),
-                    created_at: "1700000000".to_owned(),
+                    created_at: ts.to_string(),
                 };
                 guard.postgres_backups.push(info.clone());
                 Ok(AgentResponse::PostgresBackupCreated(info))
@@ -666,12 +678,242 @@ impl AgentClient for FakeAgentClient {
                 container_name,
                 db_name,
                 backup_filename,
+                ..
             } => Ok(AgentResponse::PostgresRestored {
                 detail: format!("fake restored {backup_filename} into {container_name}/{db_name}"),
                 container_name,
                 db_name,
                 backup_filename,
             }),
+            AgentOperation::DeletePostgresBackup { filename } => {
+                let before = guard.postgres_backups.len();
+                guard.postgres_backups.retain(|b| b.filename != filename);
+                if guard.postgres_backups.len() == before {
+                    return Err(RpcError {
+                        code: RpcErrorCode::NotFound,
+                        message: format!("fake backup '{filename}' not found"),
+                    });
+                }
+                Ok(AgentResponse::PostgresBackupDeleted { filename })
+            }
+            AgentOperation::ImportPostgresBackup {
+                staged_path,
+                container_name,
+                db_name,
+                original_filename,
+                ..
+            } => {
+                let bytes = std::fs::read(&staged_path).map_err(|err| RpcError {
+                    code: RpcErrorCode::NotFound,
+                    message: format!("fake staged upload missing: {err}"),
+                })?;
+                let is_sql = original_filename
+                    .as_deref()
+                    .map(|s| s.to_ascii_lowercase().ends_with(".sql"))
+                    .unwrap_or_else(|| !bytes.starts_with(b"PGDMP"));
+                if !is_sql && !bytes.starts_with(b"PGDMP") {
+                    return Err(RpcError {
+                        code: RpcErrorCode::InvalidRequest,
+                        message: "missing PGDMP header".to_owned(),
+                    });
+                }
+                guard.backup_seq += 1;
+                let ts = 1_700_000_000 + guard.backup_seq;
+                let ext = if is_sql { "sql" } else { "dump" };
+                let backup_filename = format!("{container_name}__{db_name}__upload_{ts}.{ext}");
+                guard.postgres_backups.push(PostgresBackupInfo {
+                    filename: backup_filename.clone(),
+                    db_name: db_name.clone(),
+                    container_name: container_name.clone(),
+                    size_bytes: bytes.len() as u64,
+                    sha256_hex: "fakeimport".to_owned(),
+                    created_at: ts.to_string(),
+                });
+                Ok(AgentResponse::PostgresRestored {
+                    detail: format!(
+                        "fake imported {} bytes into {container_name}/{db_name}",
+                        bytes.len()
+                    ),
+                    container_name,
+                    db_name,
+                    backup_filename,
+                })
+            }
+            AgentOperation::DumpExternalPostgres {
+                external_url,
+                label,
+            } => {
+                if !(external_url.starts_with("postgres://")
+                    || external_url.starts_with("postgresql://"))
+                {
+                    return Err(RpcError {
+                        code: RpcErrorCode::InvalidRequest,
+                        message: "invalid external postgres url".to_owned(),
+                    });
+                }
+                guard.backup_seq += 1;
+                let ts = 1_700_000_000 + guard.backup_seq;
+                let info = PostgresBackupInfo {
+                    filename: format!("external__{label}__{ts}.dump"),
+                    db_name: label,
+                    container_name: "external".to_owned(),
+                    size_bytes: 2048,
+                    sha256_hex: "fakeextdump".to_owned(),
+                    created_at: ts.to_string(),
+                };
+                guard.postgres_backups.push(info.clone());
+                Ok(AgentResponse::PostgresBackupCreated(info))
+            }
+            AgentOperation::RestoreExternalPostgres {
+                external_url,
+                backup_filename,
+            } => {
+                if !(external_url.starts_with("postgres://")
+                    || external_url.starts_with("postgresql://"))
+                {
+                    return Err(RpcError {
+                        code: RpcErrorCode::InvalidRequest,
+                        message: "invalid external postgres url".to_owned(),
+                    });
+                }
+                Ok(AgentResponse::PostgresRestored {
+                    container_name: "external".to_owned(),
+                    db_name: "external".to_owned(),
+                    detail: format!("fake restored {backup_filename} into external postgres"),
+                    backup_filename,
+                })
+            }
+            AgentOperation::DropPostgresDatabase {
+                container_name,
+                db_name,
+                remove_dedicated_container,
+                backup_first,
+                ..
+            } => {
+                let backup_filename = if backup_first {
+                    guard.backup_seq += 1;
+                    let ts = 1_700_000_000 + guard.backup_seq;
+                    let fname = format!("{container_name}__{db_name}__{ts}.dump");
+                    guard.postgres_backups.push(PostgresBackupInfo {
+                        filename: fname.clone(),
+                        db_name: db_name.clone(),
+                        container_name: container_name.clone(),
+                        size_bytes: 4096,
+                        sha256_hex: "fakedropbackup".to_owned(),
+                        created_at: ts.to_string(),
+                    });
+                    Some(fname)
+                } else {
+                    None
+                };
+                let target_mode = if container_name == SHARED_POSTGRES_HOST {
+                    PostgresMode::Shared
+                } else {
+                    PostgresMode::Dedicated
+                };
+                guard
+                    .provisioned_postgres
+                    .retain(|(_, db, _, mode)| !(db == &db_name && *mode == target_mode));
+                let removed_container =
+                    target_mode == PostgresMode::Dedicated && remove_dedicated_container;
+                Ok(AgentResponse::PostgresDatabaseDropped {
+                    detail: format!("fake dropped {container_name}/{db_name}"),
+                    container_name,
+                    db_name,
+                    removed_container,
+                    backup_filename,
+                })
+            }
+            AgentOperation::BackupSqliteVolume {
+                project_slug,
+                volume_name,
+                ..
+            } => {
+                guard.backup_seq += 1;
+                let ts = 1_700_000_000 + guard.backup_seq;
+                if !guard
+                    .sqlite_volumes
+                    .iter()
+                    .any(|v| v.volume_name == volume_name)
+                {
+                    guard.sqlite_volumes.push(SqliteVolumeInfo {
+                        volume_name: volume_name.clone(),
+                        project_slug: Some(project_slug.clone()),
+                    });
+                }
+                let info = SqliteBackupInfo {
+                    filename: format!("{project_slug}__{volume_name}__{ts}.db"),
+                    project_slug,
+                    volume_name,
+                    size_bytes: 8192,
+                    sha256_hex: "fakesqlitebackup".to_owned(),
+                    created_at: ts.to_string(),
+                };
+                guard.sqlite_backups.push(info.clone());
+                Ok(AgentResponse::SqliteBackupCreated(info))
+            }
+            AgentOperation::RestoreSqliteBackup {
+                project_slug,
+                volume_name,
+                db_path,
+                backup_filename,
+            } => Ok(AgentResponse::SqliteRestored {
+                detail: format!(
+                    "fake restored SQLite {backup_filename} into {volume_name}:{db_path}"
+                ),
+                project_slug,
+                volume_name,
+                db_path,
+                pre_backup_filename: None,
+            }),
+            AgentOperation::ImportSqliteDatabase {
+                project_slug,
+                volume_name,
+                db_path,
+                staged_path,
+            } => {
+                let bytes = std::fs::read(&staged_path).map_err(|err| RpcError {
+                    code: RpcErrorCode::NotFound,
+                    message: format!("fake staged sqlite upload missing: {err}"),
+                })?;
+                if bytes.len() < 100 || !bytes.starts_with(b"SQLite format 3\0") {
+                    return Err(RpcError {
+                        code: RpcErrorCode::InvalidRequest,
+                        message: "file is not a valid SQLite 3 database".to_owned(),
+                    });
+                }
+                if !guard
+                    .sqlite_volumes
+                    .iter()
+                    .any(|v| v.volume_name == volume_name)
+                {
+                    guard.sqlite_volumes.push(SqliteVolumeInfo {
+                        volume_name: volume_name.clone(),
+                        project_slug: Some(project_slug.clone()),
+                    });
+                }
+                Ok(AgentResponse::SqliteRestored {
+                    detail: format!(
+                        "fake imported SQLite ({} bytes) into {volume_name}:{db_path}",
+                        bytes.len()
+                    ),
+                    project_slug,
+                    volume_name,
+                    db_path,
+                    pre_backup_filename: None,
+                })
+            }
+            AgentOperation::DeleteSqliteBackup { filename } => {
+                let before = guard.sqlite_backups.len();
+                guard.sqlite_backups.retain(|b| b.filename != filename);
+                if guard.sqlite_backups.len() == before {
+                    return Err(RpcError {
+                        code: RpcErrorCode::NotFound,
+                        message: format!("fake sqlite backup '{filename}' not found"),
+                    });
+                }
+                Ok(AgentResponse::SqliteBackupDeleted { filename })
+            }
             AgentOperation::RunProjectCommand {
                 project_slug,
                 service,

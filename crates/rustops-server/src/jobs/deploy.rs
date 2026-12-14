@@ -1782,7 +1782,7 @@ pub fn derive_managed_pg_ident(project_slug: &str) -> String {
     format!("app_{prefix}_{suffix}")
 }
 
-fn generate_pg_password() -> String {
+pub fn generate_pg_password() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut buf = [0u8; 32];
     OsRng.fill_bytes(&mut buf);

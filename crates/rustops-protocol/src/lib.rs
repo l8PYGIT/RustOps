@@ -34,8 +34,9 @@ pub use rpc::{
     OperationState, OperationStatusView, PolicySummaryView, PostgresBackupInfo,
     PostgresDatabaseInfo, PostgresServerStatus, RegistryAuth, RpcError, RpcErrorCode,
     RpcRequestEnvelope, RpcResponseEnvelope, ServiceActionKind, ServiceLogsPage, ServiceMetrics,
-    SharedNetworkMember, SharedNetworkStatus, SystemOptimizeReport, SystemOptimizeRequest,
-    docker_config_registry_key, normalize_registry_host,
+    SharedNetworkMember, SharedNetworkStatus, SqliteBackupInfo, SqliteVolumeInfo,
+    SystemOptimizeReport, SystemOptimizeRequest, docker_config_registry_key,
+    normalize_registry_host,
 };
 pub use supervisor::{
     SupervisorActionKind, SupervisorActionResult, SupervisorConfigFile,
