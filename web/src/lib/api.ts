@@ -596,6 +596,8 @@ export type ProjectDbMode =
   | 'sqlite'
   | 'external';
 
+export type SqliteUrlFormat = 'file' | 'sqlite' | 'sqlalchemy' | 'raw';
+
 export interface StackComponent {
   name: string;
   context?: string | null;
@@ -625,6 +627,7 @@ export interface ProjectView {
   credential_id: string | null;
   db_mode: ProjectDbMode;
   db_env_key: string | null;
+  sqlite_format: SqliteUrlFormat | null;
   shared_network: boolean;
   network_alias: string | null;
   migrate_command: string | null;
@@ -670,6 +673,7 @@ export interface CreateProjectPayload {
   git_token?: string;
   db_mode?: ProjectDbMode;
   db_env_key?: string;
+  sqlite_format?: SqliteUrlFormat;
   shared_network?: boolean;
   network_alias?: string;
   migrate_command?: string;
@@ -693,6 +697,7 @@ export interface UpdateProjectPayload {
   git_token?: string;
   db_mode?: ProjectDbMode;
   db_env_key?: string;
+  sqlite_format?: SqliteUrlFormat;
   shared_network?: boolean;
   network_alias?: string;
   migrate_command?: string;
@@ -1751,6 +1756,7 @@ export interface ApplyDatabaseWizardPayload {
   db_env_key?: string;
   external_url?: string;
   sqlite_path?: string;
+  sqlite_format?: SqliteUrlFormat;
   sqlite_value?: string;
   shared_network?: boolean;
   network_alias?: string;

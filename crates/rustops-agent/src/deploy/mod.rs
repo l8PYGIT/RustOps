@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use rustops_protocol::{
     HealthcheckKind, ManifestComponent, RpcError, RpcErrorCode, Runtime, SHARED_DOCKER_NETWORK,
-    STACK_NETWORK_PREFIX, ServiceActionKind, ServiceStatus, validate_manifest_components,
-    validate_network_alias, validate_ssrf_safe_healthcheck, validate_stack_network_name,
+    STACK_NETWORK_PREFIX, ServiceActionKind, ServiceStatus, redact_multiline_logs,
+    validate_manifest_components, validate_network_alias, validate_ssrf_safe_healthcheck,
+    validate_stack_network_name,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -1186,6 +1187,119 @@ pub async fn execute_project_lifecycle(
         status,
         format!("{verb} project '{project_slug}' ({compose_project})"),
     ))
+}
+
+/// Captures the last `tail_lines` lines of `docker compose -p rustops-<slug> logs --tail <N> --no-color`,
+/// redacting project secret values before returning over RPC.
+pub async fn fetch_project_compose_logs(
+    policy: &PolicyEngine,
+    project_slug: &str,
+    tail_lines: u32,
+    explicit_compose_file: Option<&str>,
+    redact_values: &[String],
+) -> Result<String, RpcError> {
+    validate_identifier(project_slug, "project_slug")?;
+    if policy.strict_deny_mode() {
+        return Err(RpcError {
+            code: RpcErrorCode::PolicyDenied,
+            message: "project logs denied in strict-deny fallback mode".to_owned(),
+        });
+    }
+
+    let base_root = policy
+        .config()
+        .adopt_boundaries
+        .allow_compose_roots
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("/srv/rustops/releases"));
+    let current_dir = base_root.join(project_slug).join("current");
+    if !current_dir.is_dir() {
+        return Err(RpcError {
+            code: RpcErrorCode::NotFound,
+            message: format!("project '{project_slug}' has no active release"),
+        });
+    }
+
+    let cf_rel = if current_dir.join(GENERATED_COMPOSE_FILE).is_file() {
+        GENERATED_COMPOSE_FILE.to_owned()
+    } else {
+        find_compose_file(&current_dir, explicit_compose_file).ok_or_else(|| RpcError {
+            code: RpcErrorCode::UnsupportedRuntime,
+            message: format!("project '{project_slug}' does not use a Docker Compose release"),
+        })?
+    };
+    let cf_path = safe_join_relative(&current_dir, &cf_rel)?;
+    let compose_project = format!("rustops-{project_slug}");
+    let network_override = current_dir.join(GENERATED_NETWORK_OVERRIDE_FILE);
+    let has_network_override = network_override.is_file() && cf_rel != GENERATED_COMPOSE_FILE;
+    let tail = tail_lines.clamp(1, 200);
+
+    let mut args = vec![
+        "compose".to_owned(),
+        "-p".to_owned(),
+        compose_project,
+        "-f".to_owned(),
+        cf_path.display().to_string(),
+    ];
+    if has_network_override {
+        args.push("-f".to_owned());
+        args.push(network_override.display().to_string());
+    }
+    args.push("logs".to_owned());
+    args.push("--tail".to_owned());
+    args.push(tail.to_string());
+    args.push("--no-color".to_owned());
+
+    let runtime_home = resolve_writable_docker_home();
+    let docker_config = runtime_home.join(".docker");
+    let xdg_config = runtime_home.join(".config");
+    let xdg_cache = runtime_home.join(".cache");
+    for dir in [&runtime_home, &docker_config, &xdg_config, &xdg_cache] {
+        let _ = fs::create_dir_all(dir);
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let out = Command::new("docker")
+        .env("HOME", &runtime_home)
+        .env("DOCKER_CONFIG", &docker_config)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .args(&args)
+        .current_dir(&current_dir)
+        .output()
+        .await
+        .map_err(|err| RpcError {
+            code: RpcErrorCode::RuntimeError,
+            message: format!("failed executing docker compose logs: {err}"),
+        })?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut combined = String::new();
+    if !stdout.trim().is_empty() {
+        combined.push_str(stdout.trim_end());
+    }
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(stderr.trim_end());
+    }
+
+    if !out.status.success() && combined.is_empty() {
+        return Err(RpcError {
+            code: RpcErrorCode::RuntimeError,
+            message: format!(
+                "docker compose logs failed for '{}' (exit {:?})",
+                project_slug,
+                out.status.code()
+            ),
+        });
+    }
+
+    let redacted = redact_multiline_logs(&combined, redact_values);
+    Ok(truncate_log(&redacted))
 }
 
 fn resolve_effective_alias(project_slug: &str, explicit: Option<&str>) -> Result<String, RpcError> {

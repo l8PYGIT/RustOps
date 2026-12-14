@@ -456,6 +456,26 @@ async fn dispatch_operation(
             .await?;
             Ok(AgentResponse::ServiceActionResult { status, message })
         }
+        AgentOperation::FetchProjectLogs {
+            project_slug,
+            tail_lines,
+            compose_file,
+            redact_values,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let logs = deploy::fetch_project_compose_logs(
+                &engine,
+                &project_slug,
+                tail_lines,
+                compose_file.as_deref(),
+                &redact_values,
+            )
+            .await?;
+            Ok(AgentResponse::ProjectLogs { logs })
+        }
         AgentOperation::RemoveStackNetwork { network_name } => {
             let (removed, message) = crate::infra::remove_stack_network(&network_name).await?;
             Ok(AgentResponse::StackNetworkRemoved {

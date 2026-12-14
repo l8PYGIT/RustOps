@@ -10,7 +10,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rustops_protocol::{
     AgentOperation, AgentResponse, PROTOCOL_VERSION, PostgresMode, RpcErrorCode,
-    RpcRequestEnvelope, validate_network_alias, validate_sqlite_container_path,
+    RpcRequestEnvelope, SqliteUrlFormat, validate_network_alias, validate_sqlite_container_path,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -47,6 +47,8 @@ pub struct ApplyDatabaseWizardRequest {
     pub external_url: Option<String>,
     #[serde(default)]
     pub sqlite_path: Option<String>,
+    #[serde(default)]
+    pub sqlite_format: Option<String>,
     #[serde(default)]
     pub sqlite_value: Option<String>,
     #[serde(default)]
@@ -422,6 +424,15 @@ pub async fn apply_project_database_wizard(
         None => None,
     };
 
+    let parsed_sqlite_format = match req.sqlite_format.as_deref() {
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => Some(Some(
+            SqliteUrlFormat::parse(raw).map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+        )),
+        None => None,
+    };
+    let sqlite_format_patch = parsed_sqlite_format.map(|opt| opt.map(|f| f.as_str().to_owned()));
+
     let network_alias = match req.network_alias.as_deref() {
         Some(raw) if raw.trim().is_empty() => Some(None),
         Some(raw) => {
@@ -469,6 +480,7 @@ pub async fn apply_project_database_wizard(
         UpdateProject {
             db_mode: Some(db_mode.clone()),
             db_env_key,
+            sqlite_format: sqlite_format_patch,
             shared_network: effective_shared_net,
             network_alias,
             migrate_command,
@@ -495,19 +507,18 @@ pub async fn apply_project_database_wizard(
             .unwrap_or("/data/app.db");
         let mount_dir = validate_sqlite_container_path(sq_path)
             .map_err(|msg| ApiError::bad_request(&request_id, msg))?;
+        let eff_fmt = updated
+            .sqlite_format
+            .as_deref()
+            .and_then(|s| SqliteUrlFormat::parse(s).ok())
+            .unwrap_or_else(|| SqliteUrlFormat::default_for_env_key(&env_key));
         let sq_val = req
             .sqlite_value
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .unwrap_or_else(|| {
-                if env_key.ends_with("_URL") {
-                    format!("file:{sq_path}")
-                } else {
-                    sq_path.to_owned()
-                }
-            });
+            .unwrap_or_else(|| eff_fmt.format_path(sq_path));
         SecretRepo::upsert(
             &state.db.writer,
             &state.cipher,
@@ -526,7 +537,9 @@ pub async fn apply_project_database_wizard(
             "volume": vol_name,
             "mount_dir": mount_dir,
             "path": sq_path,
-            "detail": format!("Configured persistent SQLite volume {vol_name}:{mount_dir} -> {env_key}"),
+            "format": eff_fmt.as_str(),
+            "value": sq_val,
+            "detail": format!("Configured persistent SQLite volume {vol_name}:{mount_dir} -> {env_key} ({})", eff_fmt.as_str()),
         });
     } else if db_mode == "external"
         && let Some(ext_url) = req

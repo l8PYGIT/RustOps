@@ -3,6 +3,7 @@ pub mod domain;
 pub mod framing;
 pub mod manifest;
 pub mod policy;
+pub mod redact;
 pub mod rpc;
 pub mod supervisor;
 
@@ -17,14 +18,16 @@ pub use framing::{FramingError, read_frame, write_frame};
 pub use manifest::{
     HealthcheckKind, ManifestComponent, ManifestError, ManifestServices, PostgresMode,
     PostgresServiceSpec, ProjectManifest, SHARED_DOCKER_NETWORK, SHARED_POSTGRES_HOST,
-    SHARED_POSTGRES_PORT, STACK_NETWORK_PREFIX, SqliteServiceSpec, stack_network_name,
-    validate_manifest_components, validate_network_alias, validate_sqlite_container_path,
-    validate_ssrf_safe_healthcheck, validate_stack_network_name, validate_stack_slug,
+    SHARED_POSTGRES_PORT, STACK_NETWORK_PREFIX, SqliteServiceSpec, SqliteUrlFormat,
+    stack_network_name, validate_manifest_components, validate_network_alias,
+    validate_sqlite_container_path, validate_ssrf_safe_healthcheck, validate_stack_network_name,
+    validate_stack_slug,
 };
 pub use policy::{
     AdoptBoundariesConfig, BuildPolicyConfig, DiscoveryPolicyConfig, PolicyConfig,
     PolicyParseError, ProtectedPolicyConfig, RpcPolicyConfig,
 };
+pub use redact::{redact_log_line, redact_multiline_logs};
 pub use rpc::{
     AgentOperation, AgentResponse, CertbotCertInfo, HostInfoSnapshot, InfraSnapshot,
     LegacyNginxFile, LegacyNginxSite, LogEntry, NginxSiteSpec, NginxSslMode, OperationState,

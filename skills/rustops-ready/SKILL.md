@@ -17,13 +17,13 @@ Prepare any single repository—or set of interconnected repositories—so it pa
 4. If **`rustops.toml`** exists at the repo root (non-symlink), `rustops-server` parses and validates it and merges it with any explicit UI overrides configured in **Project → Database & Services** (Database Wizard & Multi-Part Services Builder):
    - **Shared PostgreSQL** (`[services] postgres = true` or `mode = "shared"`): boots the single memory-tuned `rustops-postgres` container on `rustops-shared` (volume `rustops_shared_pgdata`, no host port conflict), creates an isolated database and role (`app_<slug>_<6hex>`) with `REVOKE ALL FROM PUBLIC`, encrypts & saves `DATABASE_URL` in project secrets, and injects it **before** `[env].required` validation.
    - **Dedicated PostgreSQL** (`[services.postgres] mode = "dedicated"`): boots an isolated per-project `rustops-pg-<slug>` container with its own named volume `rustops_pg_<slug>`, creates `app_<slug>_<6hex>`, and injects encrypted `DATABASE_URL`.
-   - **Persistent SQLite** (`[services] sqlite = true` or `[services.sqlite]`): mounts named Docker volume `rustops_sqlite_<slug>` onto the parent directory (default `/data`) across single-`Dockerfile`, multi-part `[[components]]`, and custom `compose.yml` stacks, and injects `DATABASE_URL=file:/data/app.db` (or custom key/format) before `[env].required`.
+   - **Persistent SQLite** (`[services] sqlite = true` or `[services.sqlite]`): mounts named Docker volume `rustops_sqlite_<slug>` onto the parent directory (default `/data`) across single-`Dockerfile`, multi-part `[[components]]`, and custom `compose.yml` stacks, and injects the configured SQLite URL format (`format = "file"` → `file:<path>`, `"sqlite"` → `sqlite://<path>`, `"sqlalchemy"` → `sqlite:///<path>`, `"raw"` → `<path>`; defaults to `file:` for `*_URL` keys and `raw` otherwise) before `[env].required`.
    - **External DB override**: if the user manually sets an external `DATABASE_URL` (or selects **External** in the Database Wizard), managed provisioning is skipped and the external URL is preserved.
    - **Least-Privilege Dual Networking (App Stacks):** When a project belongs to an **isolated App Stack** (`network_mode = "isolated"`), RustOps creates & attaches an isolated Docker bridge **`rustops-stack-<stack_slug>`** with stack-scoped DNS alias (`http://<alias>:<port>`), so two stacks (`shop-prod` & `shop-staging`) can both use `alias = "api"` without colliding. If the member also uses Managed PostgreSQL, RustOps attaches an **aliasless DB-only leg** to `rustops-shared` without exposing the service globally.
    - Fails fast if any key in `[env].required` is still missing, or if `[network].alias` uses a reserved name (`shared`, `rustops-*`, `postgres`, `localhost`, etc.) or collides within its network scope (stack-scoped for isolated stacks; global for `rustops-shared`).
 5. `rustops-agent` copies files (skipping `.git`, `.venv`, `target`, `node_modules`, and symlinks) into an immutable release directory `/srv/rustops/stacks/<slug>/releases/<release_id>/`, writes resolved runtime secrets to `.env` (`0600`), generates `docker-compose.rustops.yml` (for `[[components]]`, `Dockerfile`, Node, or Static) or `docker-compose.rustops-network.yml` (non-invasive override for custom `compose.yml` attaching `rustops-stack-<slug>`, `rustops-shared`, and/or `rustops_sqlite_<slug>`), validates Compose security policy, swaps the `current` symlink atomically, and runs `docker compose -p rustops-<slug> up -d --build --remove-orphans` (with an isolated writable Docker home under `/run/rustops-agent/docker-home`).
 6. **Post-Activate Migrations:** If `[deployment].migrate_command` (or the UI Wizard migration command) is set, RustOps runs it inside the primary container (`docker compose exec -T <primary> sh -lc "<cmd>"`) with redacted logs. You can also trigger it on-demand via **Project → Database & Services → Run Migration Now**.
-7. **Healthcheck, Fingerprint & Auto-Rollback:** Optional SSRF-safe HTTP/TCP/Process healthcheck runs. On success, RustOps records `active_env_fingerprint` (SHA-256) to detect **Env changed** drift later. On failure, RustOps automatically rolls back to the previous release (without touching database schemas).
+7. **Healthcheck, Crash Logs, Fingerprint & Auto-Rollback:** Optional SSRF-safe HTTP/TCP/Process healthcheck runs. On success, RustOps records `active_env_fingerprint` (SHA-256) to detect **Env changed** drift later. On failure, `rustops-agent` captures the last 40 lines of `docker compose logs --no-color` (redacting project secrets), appends them to the deployment log, and then automatically rolls back to the previous release (without touching database schemas).
 8. **Auto-Subdomain Nginx Provisioning:** If **Domains → Auto-Subdomain Defaults** is enabled (`base_domain`) and the project has a port, RustOps provisions `https://<subdomain-or-slug>.<base_domain>` with `nginx -t` validation and atomic rollback.
 9. **Multi-Repo App Stack Orchestration (`Projects & Stacks`):** Related repositories grouped into an App Stack can be deployed & controlled **both independently** (per-project `Deploy / Start / Restart / Stop` and Git webhooks) **and together**:
    - **Deploy Changed (Smart):** Deploys members strictly sequentially in ascending `deploy_order` (protecting VPS RAM/CPU), checks `git ls-remote` + `env_fingerprint` to skip unchanged healthy members in <1s, and enforces **Fail-Fast** gating if an upstream member fails healthcheck.
@@ -167,7 +167,8 @@ subdomain = "notes"
 [services.sqlite]
 enabled = true
 path = "/data/app.db"    # parent dir /data is mounted to named volume rustops_sqlite_notes_app
-env = "DATABASE_URL"     # injects file:/data/app.db (or use env = "DATABASE_PATH" for raw /data/app.db)
+env = "DATABASE_URL"
+format = "file"          # optional: "file" (file:/data/app.db), "sqlite" (sqlite:///data/app.db), "sqlalchemy" (sqlite:////data/app.db), or "raw" (/data/app.db)
 
 [env]
 required = ["DATABASE_URL"]
@@ -177,7 +178,11 @@ type = "http"
 path = "/health"
 timeout_secs = 5
 ```
-> Format hint: If `env` ends with `_URL` (like `DATABASE_URL`), RustOps defaults to `file:/data/app.db` (Prisma/Drizzle). For Python SQLAlchemy (`sqlite:////data/app.db`) or raw paths (`DATABASE_PATH=/data/app.db`), pick the format preset in **Project → Database & Services → Database Wizard**.
+> Format presets (`[services.sqlite].format` or **Project → Database & Services → Database Wizard → URL Format**):
+> - `file` → `file:/data/app.db` (Prisma / Drizzle; default when `env` ends with `_URL`)
+> - `sqlite` → `sqlite:///data/app.db` (Rust SQLx / Go)
+> - `sqlalchemy` → `sqlite:////data/app.db` (Python SQLAlchemy)
+> - `raw` → `/data/app.db` (raw path consumers; default when `env` does not end with `_URL`)
 
 ##### Scenario D — External Database (Supabase / Neon / RDS / Host Postgres)
 ```toml

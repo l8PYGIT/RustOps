@@ -21,6 +21,7 @@ pub struct ProjectRecord {
     pub credential_id: Option<String>,
     pub db_mode: String,
     pub db_env_key: Option<String>,
+    pub sqlite_format: Option<String>,
     pub shared_network: bool,
     pub network_alias: Option<String>,
     pub migrate_command: Option<String>,
@@ -48,6 +49,7 @@ pub struct NewProject {
     pub credential_id: Option<String>,
     pub db_mode: String,
     pub db_env_key: Option<String>,
+    pub sqlite_format: Option<String>,
     pub shared_network: bool,
     pub network_alias: Option<String>,
     pub migrate_command: Option<String>,
@@ -69,6 +71,7 @@ pub struct UpdateProject {
     pub credential_id: Option<Option<String>>,
     pub db_mode: Option<String>,
     pub db_env_key: Option<Option<String>>,
+    pub sqlite_format: Option<Option<String>>,
     pub shared_network: Option<bool>,
     pub network_alias: Option<Option<String>>,
     pub migrate_command: Option<Option<String>>,
@@ -154,10 +157,10 @@ impl ProjectRepo {
             INSERT INTO projects (
                 id, slug, name, ownership, working_dir, repository_url, branch,
                 runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
-                db_mode, db_env_key, shared_network, network_alias, migrate_command, stack_services_json,
+                db_mode, db_env_key, sqlite_format, shared_network, network_alias, migrate_command, stack_services_json,
                 stack_id, deploy_order, created_at, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?22)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?23)
             "#,
         )
         .bind(&id)
@@ -175,6 +178,7 @@ impl ProjectRepo {
         .bind(&new.credential_id)
         .bind(&db_mode)
         .bind(&new.db_env_key)
+        .bind(&new.sqlite_format)
         .bind(if new.shared_network { 1i64 } else { 0i64 })
         .bind(&new.network_alias)
         .bind(&new.migrate_command)
@@ -201,6 +205,7 @@ impl ProjectRepo {
             credential_id: new.credential_id,
             db_mode,
             db_env_key: new.db_env_key,
+            sqlite_format: new.sqlite_format,
             shared_network: new.shared_network,
             network_alias: new.network_alias,
             migrate_command: new.migrate_command,
@@ -218,7 +223,7 @@ impl ProjectRepo {
             r#"
             SELECT id, slug, name, ownership, working_dir, repository_url, branch,
                    runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
-                   db_mode, db_env_key, shared_network, network_alias, migrate_command, stack_services_json,
+                   db_mode, db_env_key, sqlite_format, shared_network, network_alias, migrate_command, stack_services_json,
                    stack_id, deploy_order, active_env_fingerprint, created_at, updated_at
             FROM projects
             ORDER BY name ASC
@@ -238,7 +243,7 @@ impl ProjectRepo {
             r#"
             SELECT id, slug, name, ownership, working_dir, repository_url, branch,
                    runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
-                   db_mode, db_env_key, shared_network, network_alias, migrate_command, stack_services_json,
+                   db_mode, db_env_key, sqlite_format, shared_network, network_alias, migrate_command, stack_services_json,
                    stack_id, deploy_order, active_env_fingerprint, created_at, updated_at
             FROM projects
             WHERE stack_id = ?1
@@ -260,7 +265,7 @@ impl ProjectRepo {
             r#"
             SELECT id, slug, name, ownership, working_dir, repository_url, branch,
                    runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
-                   db_mode, db_env_key, shared_network, network_alias, migrate_command, stack_services_json,
+                   db_mode, db_env_key, sqlite_format, shared_network, network_alias, migrate_command, stack_services_json,
                    stack_id, deploy_order, active_env_fingerprint, created_at, updated_at
             FROM projects
             WHERE id = ?1 OR slug = ?1
@@ -360,6 +365,7 @@ impl ProjectRepo {
         let credential_id = patch.credential_id.unwrap_or(existing.credential_id);
         let db_mode = patch.db_mode.unwrap_or(existing.db_mode);
         let db_env_key = patch.db_env_key.unwrap_or(existing.db_env_key);
+        let sqlite_format = patch.sqlite_format.unwrap_or(existing.sqlite_format);
         let shared_network = patch.shared_network.unwrap_or(existing.shared_network);
         let network_alias = patch.network_alias.unwrap_or(existing.network_alias);
         let migrate_command = patch.migrate_command.unwrap_or(existing.migrate_command);
@@ -387,13 +393,14 @@ impl ProjectRepo {
                 credential_id = ?10,
                 db_mode = ?11,
                 db_env_key = ?12,
-                shared_network = ?13,
-                network_alias = ?14,
-                migrate_command = ?15,
-                stack_services_json = ?16,
-                stack_id = ?17,
-                deploy_order = ?18,
-                updated_at = ?19
+                sqlite_format = ?13,
+                shared_network = ?14,
+                network_alias = ?15,
+                migrate_command = ?16,
+                stack_services_json = ?17,
+                stack_id = ?18,
+                deploy_order = ?19,
+                updated_at = ?20
             WHERE id = ?1
             "#,
         )
@@ -409,6 +416,7 @@ impl ProjectRepo {
         .bind(&credential_id)
         .bind(&db_mode)
         .bind(&db_env_key)
+        .bind(&sqlite_format)
         .bind(if shared_network { 1i64 } else { 0i64 })
         .bind(&network_alias)
         .bind(&migrate_command)
@@ -565,6 +573,7 @@ fn row_to_project(row: sqlx::sqlite::SqliteRow) -> Result<ProjectRecord, DbError
         credential_id: row.try_get("credential_id")?,
         db_mode: row.try_get("db_mode")?,
         db_env_key: row.try_get("db_env_key")?,
+        sqlite_format: row.try_get("sqlite_format")?,
         shared_network: shared_net != 0,
         network_alias: row.try_get("network_alias")?,
         migrate_command: row.try_get("migrate_command")?,

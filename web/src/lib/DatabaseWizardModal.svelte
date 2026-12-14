@@ -5,6 +5,7 @@
     type ApplyDatabaseWizardResponse,
     type ProjectDbMode,
     type ProjectView,
+    type SqliteUrlFormat,
   } from './api';
 
   interface Props {
@@ -27,7 +28,7 @@
   let externalUrl = $state('');
   let showExternalUrl = $state(false);
   let sqlitePath = $state('/data/app.db');
-  let sqliteFormat = $state<'file' | 'sqlalchemy' | 'raw'>('file');
+  let sqliteFormat = $state<SqliteUrlFormat>('file');
   let sharedNetwork = $state(true);
   let networkAlias = $state('');
   let migrateCommand = $state('');
@@ -88,6 +89,21 @@
     { label: 'Django', cmd: 'python manage.py migrate --noinput' },
   ];
 
+  const SQLITE_FORMAT_OPTIONS: Array<{
+    id: SqliteUrlFormat;
+    label: string;
+    hint: string;
+  }> = [
+    { id: 'file', label: 'Prisma / Drizzle (file:)', hint: 'file:/data/app.db' },
+    { id: 'sqlite', label: 'Rust SQLx / Go (sqlite://)', hint: 'sqlite:///data/app.db' },
+    {
+      id: 'sqlalchemy',
+      label: 'Python / SQLAlchemy (sqlite:///)',
+      hint: 'sqlite:////data/app.db',
+    },
+    { id: 'raw', label: 'Raw Path (<path>)', hint: '/data/app.db' },
+  ];
+
   let wasOpen = false;
 
   // Sync dialog open/close with native showModal() and seed form state once per open transition.
@@ -105,7 +121,7 @@
       externalUrl = '';
       showExternalUrl = false;
       sqlitePath = '/data/app.db';
-      sqliteFormat = envKey.endsWith('_URL') ? 'file' : 'raw';
+      sqliteFormat = project.sqlite_format || (envKey.endsWith('_URL') ? 'file' : 'raw');
       sharedNetwork =
         project.shared_network ||
         initialMode === 'shared_postgres' ||
@@ -171,6 +187,7 @@
   let computedSqliteValue = $derived.by(() => {
     const clean = sqlitePath.trim() || '/data/app.db';
     if (sqliteFormat === 'file') return `file:${clean}`;
+    if (sqliteFormat === 'sqlite') return `sqlite://${clean}`;
     if (sqliteFormat === 'sqlalchemy') return `sqlite:///${clean}`;
     return clean;
   });
@@ -201,10 +218,12 @@
     } else if (dbMode === 'sqlite') {
       const k = envKey.trim() || 'DATABASE_URL';
       const p = sqlitePath.trim() || '/data/app.db';
+      const defaultFmt: SqliteUrlFormat = k.endsWith('_URL') ? 'file' : 'raw';
       lines.push('', '[services.sqlite]');
       lines.push('enabled = true');
       if (p !== '/data/app.db') lines.push(`path = "${p}"`);
       if (k !== 'DATABASE_URL') lines.push(`env = "${k}"`);
+      if (sqliteFormat !== defaultFmt) lines.push(`format = "${sqliteFormat}"`);
     }
     if (dbMode !== 'none') {
       const k = envKey.trim() || 'DATABASE_URL';
@@ -246,6 +265,7 @@
         db_env_key: dbMode === 'none' ? '' : envKey.trim() || 'DATABASE_URL',
         external_url: dbMode === 'external' ? externalUrl.trim() : undefined,
         sqlite_path: dbMode === 'sqlite' ? sqlitePath.trim() || '/data/app.db' : undefined,
+        sqlite_format: dbMode === 'sqlite' ? sqliteFormat : undefined,
         sqlite_value: dbMode === 'sqlite' ? computedSqliteValue : undefined,
         shared_network: sharedNetwork,
         network_alias: sharedNetwork ? networkAlias.trim().toLowerCase() : '',
@@ -448,50 +468,26 @@
             </div>
 
             <div class="space-y-1.5">
-              <span class="block text-xs font-medium">Connection String Format</span>
-              <div class="flex flex-wrap gap-1.5">
-                <button
-                  type="button"
-                  class="btn-secondary rounded-md px-2.5 py-1 text-[11px]"
-                  style={sqliteFormat === 'file'
-                    ? 'background-color: var(--accent-soft); border-color: var(--accent-border);'
-                    : ''}
-                  onclick={() => {
-                    sqliteFormat = 'file';
-                    envKey = 'DATABASE_URL';
-                  }}
-                >
-                  Prisma / Drizzle (file:)
-                </button>
-                <button
-                  type="button"
-                  class="btn-secondary rounded-md px-2.5 py-1 text-[11px]"
-                  style={sqliteFormat === 'sqlalchemy'
-                    ? 'background-color: var(--accent-soft); border-color: var(--accent-border);'
-                    : ''}
-                  onclick={() => {
-                    sqliteFormat = 'sqlalchemy';
-                    envKey = 'DATABASE_URL';
-                  }}
-                >
-                  Python / SQLAlchemy (sqlite:///)
-                </button>
-                <button
-                  type="button"
-                  class="btn-secondary rounded-md px-2.5 py-1 text-[11px]"
-                  style={sqliteFormat === 'raw'
-                    ? 'background-color: var(--accent-soft); border-color: var(--accent-border);'
-                    : ''}
-                  onclick={() => {
-                    sqliteFormat = 'raw';
-                    envKey = 'DATABASE_PATH';
-                  }}
-                >
-                  Raw File Path (/data/app.db)
-                </button>
+              <span class="block text-xs font-medium">URL Format</span>
+              <div class="flex flex-wrap gap-1.5" role="group" aria-label="SQLite URL Format">
+                {#each SQLITE_FORMAT_OPTIONS as opt (opt.id)}
+                  <button
+                    type="button"
+                    aria-pressed={sqliteFormat === opt.id}
+                    class="btn-secondary rounded-md px-2.5 py-1 text-[11px]"
+                    style={sqliteFormat === opt.id
+                      ? 'background-color: var(--accent-soft); border-color: var(--accent-border);'
+                      : ''}
+                    onclick={() => {
+                      sqliteFormat = opt.id;
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                {/each}
               </div>
               <div class="text-[11px] mono-tabular wrap-anywhere" style="color: var(--muted);">
-                Injects: <code>{envKey || 'DATABASE_URL'}={computedSqliteValue}</code>
+                Injects: <code>{envKey.trim() || 'DATABASE_URL'}={computedSqliteValue}</code>
               </div>
             </div>
           </div>

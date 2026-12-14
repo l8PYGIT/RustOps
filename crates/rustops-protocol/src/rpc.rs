@@ -147,6 +147,15 @@ pub enum AgentOperation {
         #[serde(default)]
         compose_file: Option<String>,
     },
+    FetchProjectLogs {
+        project_slug: String,
+        #[serde(default = "default_project_log_tail")]
+        tail_lines: u32,
+        #[serde(default)]
+        compose_file: Option<String>,
+        #[serde(default)]
+        redact_values: Vec<String>,
+    },
     RemoveStackNetwork {
         network_name: String,
     },
@@ -285,6 +294,10 @@ fn default_true() -> bool {
 
 fn default_proxy_read_timeout() -> u32 {
     120
+}
+
+fn default_project_log_tail() -> u32 {
+    40
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -475,6 +488,9 @@ pub enum AgentResponse {
         stdout: String,
         stderr: String,
         service: String,
+    },
+    ProjectLogs {
+        logs: String,
     },
     StackNetworkRemoved {
         network_name: String,

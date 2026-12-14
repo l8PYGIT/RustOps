@@ -153,6 +153,7 @@ struct FakeAgentState {
     discovery_snapshot: DiscoverySnapshot,
     service_statuses: HashMap<(Runtime, String), ServiceStatus>,
     service_logs: HashMap<(Runtime, String), Vec<LogEntry>>,
+    project_logs: HashMap<String, String>,
     healthcheck_healthy: bool,
     activated_releases: Vec<String>,
     provisioned_postgres: Vec<(String, String, String, PostgresMode)>,
@@ -202,6 +203,7 @@ impl FakeAgentClient {
                 discovery_snapshot: DiscoverySnapshot::default(),
                 service_statuses: HashMap::new(),
                 service_logs: HashMap::new(),
+                project_logs: HashMap::new(),
                 healthcheck_healthy: true,
                 activated_releases: Vec::new(),
                 provisioned_postgres: Vec::new(),
@@ -255,6 +257,11 @@ impl FakeAgentClient {
     ) {
         let mut guard = self.state.lock().expect("fake agent mutex poisoned");
         guard.service_logs.insert((runtime, target.into()), entries);
+    }
+
+    pub fn set_project_logs(&self, project_slug: impl Into<String>, logs: impl Into<String>) {
+        let mut guard = self.state.lock().expect("fake agent mutex poisoned");
+        guard.project_logs.insert(project_slug.into(), logs.into());
     }
 
     pub fn set_healthcheck_healthy(&self, healthy: bool) {
@@ -497,6 +504,19 @@ impl AgentClient for FakeAgentClient {
                     status,
                     message: format!("fake {} project '{project_slug}'", action.as_str()),
                 })
+            }
+            AgentOperation::FetchProjectLogs {
+                project_slug,
+                redact_values,
+                ..
+            } => {
+                let raw = guard
+                    .project_logs
+                    .get(&project_slug)
+                    .cloned()
+                    .unwrap_or_default();
+                let logs = rustops_protocol::redact_multiline_logs(&raw, &redact_values);
+                Ok(AgentResponse::ProjectLogs { logs })
             }
             AgentOperation::RemoveStackNetwork { network_name } => {
                 Ok(AgentResponse::StackNetworkRemoved {

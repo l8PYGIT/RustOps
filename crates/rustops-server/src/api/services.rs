@@ -6,7 +6,8 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use rustops_protocol::{
     AgentOperation, AgentResponse, ManifestComponent, Ownership, PROTOCOL_VERSION, RpcErrorCode,
-    RpcRequestEnvelope, ServiceActionKind, validate_manifest_components, validate_network_alias,
+    RpcRequestEnvelope, ServiceActionKind, SqliteUrlFormat, validate_manifest_components,
+    validate_network_alias,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -55,6 +56,8 @@ pub struct CreateProjectRequest {
     #[serde(default)]
     pub db_env_key: Option<String>,
     #[serde(default)]
+    pub sqlite_format: Option<String>,
+    #[serde(default)]
     pub shared_network: Option<bool>,
     #[serde(default)]
     pub network_alias: Option<String>,
@@ -84,6 +87,7 @@ pub struct UpdateProjectRequest {
     pub git_token: Option<String>,
     pub db_mode: Option<String>,
     pub db_env_key: Option<String>,
+    pub sqlite_format: Option<String>,
     pub shared_network: Option<bool>,
     pub network_alias: Option<String>,
     pub migrate_command: Option<String>,
@@ -256,6 +260,20 @@ pub async fn create_project(
         ),
         None => None,
     };
+    let sqlite_format = match req
+        .sqlite_format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            SqliteUrlFormat::parse(raw)
+                .map_err(|msg| ApiError::bad_request(&request_id, msg))?
+                .as_str()
+                .to_owned(),
+        ),
+        None => None,
+    };
     let network_alias = match req
         .network_alias
         .as_deref()
@@ -325,6 +343,7 @@ pub async fn create_project(
             credential_id,
             db_mode,
             db_env_key,
+            sqlite_format,
             shared_network,
             network_alias,
             migrate_command,
@@ -517,6 +536,16 @@ pub async fn update_project(
         )),
         None => None,
     };
+    let sqlite_format = match req.sqlite_format.as_deref() {
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => Some(Some(
+            SqliteUrlFormat::parse(raw)
+                .map_err(|msg| ApiError::bad_request(&request_id, msg))?
+                .as_str()
+                .to_owned(),
+        )),
+        None => None,
+    };
     let network_alias = match req.network_alias.as_deref() {
         Some(raw) if raw.trim().is_empty() => Some(None),
         Some(raw) => Some(Some(
@@ -587,6 +616,7 @@ pub async fn update_project(
         credential_id,
         db_mode,
         db_env_key,
+        sqlite_format,
         shared_network: req.shared_network,
         network_alias,
         migrate_command,

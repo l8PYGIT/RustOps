@@ -126,6 +126,70 @@ pub struct ManifestServices {
     pub sqlite: Option<SqliteServiceSpec>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SqliteUrlFormat {
+    /// `file:<path>` (e.g. `file:/data/app.db` for Prisma / Drizzle / libSQL).
+    File,
+    /// `sqlite://<path>` (e.g. `sqlite:///data/app.db` for Rust SQLx / Go).
+    Sqlite,
+    /// `sqlite:///<path>` (e.g. `sqlite:////data/app.db` for Python SQLAlchemy).
+    Sqlalchemy,
+    /// `<path>` (e.g. `/data/app.db` for raw filesystem path consumers).
+    Raw,
+}
+
+impl SqliteUrlFormat {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "file" => Ok(Self::File),
+            "sqlite" => Ok(Self::Sqlite),
+            "sqlalchemy" => Ok(Self::Sqlalchemy),
+            "raw" => Ok(Self::Raw),
+            other => Err(format!(
+                "sqlite format '{other}' must be one of: file, sqlite, sqlalchemy, raw"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Sqlite => "sqlite",
+            Self::Sqlalchemy => "sqlalchemy",
+            Self::Raw => "raw",
+        }
+    }
+
+    /// Backward-compatible default: `file:<path>` when the env key ends with `_URL`, otherwise raw `<path>`.
+    pub fn default_for_env_key(env_key: &str) -> Self {
+        if env_key.trim().ends_with("_URL") {
+            Self::File
+        } else {
+            Self::Raw
+        }
+    }
+
+    /// Formats a validated container path (e.g. `/data/app.db`) into the env var value.
+    pub fn format_path(self, path: &str) -> String {
+        let clean = path.trim();
+        match self {
+            Self::File => format!("file:{clean}"),
+            Self::Sqlite => format!("sqlite://{clean}"),
+            Self::Sqlalchemy => format!("sqlite:///{clean}"),
+            Self::Raw => clean.to_owned(),
+        }
+    }
+
+    /// Returns true if `value` exactly equals one of the 4 standard RustOps presets for `path`.
+    pub fn matches_any_preset(value: &str, path: &str) -> bool {
+        let v = value.trim();
+        [Self::File, Self::Sqlite, Self::Sqlalchemy, Self::Raw]
+            .into_iter()
+            .any(|fmt| fmt.format_path(path) == v)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SqliteServiceSpec {
@@ -137,6 +201,8 @@ pub enum SqliteServiceSpec {
         env: Option<String>,
         #[serde(default)]
         path: Option<String>,
+        #[serde(default)]
+        format: Option<String>,
     },
 }
 
@@ -168,6 +234,24 @@ impl SqliteServiceSpec {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("/data/app.db"),
         }
+    }
+
+    /// Returns the explicit `SqliteUrlFormat` configured in `[services.sqlite]`, if any.
+    pub fn url_format(&self) -> Option<SqliteUrlFormat> {
+        match self {
+            Self::Enabled(_) => None,
+            Self::Config { format, .. } => format
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| SqliteUrlFormat::parse(s).ok()),
+        }
+    }
+
+    /// Returns the effective `SqliteUrlFormat`, falling back to backward-compatible `_URL` inference.
+    pub fn effective_format(&self) -> SqliteUrlFormat {
+        self.url_format()
+            .unwrap_or_else(|| SqliteUrlFormat::default_for_env_key(self.env_key()))
     }
 }
 
@@ -373,6 +457,15 @@ impl ProjectManifest {
             .map(|sq| (sq.env_key(), sq.db_path()))
     }
 
+    /// Returns the explicitly configured `[services.sqlite].format` when SQLite is enabled.
+    pub fn sqlite_format(&self) -> Option<SqliteUrlFormat> {
+        self.services
+            .sqlite
+            .as_ref()
+            .filter(|sq| sq.is_enabled())
+            .and_then(SqliteServiceSpec::url_format)
+    }
+
     pub fn validate(&self) -> Result<(), ManifestError> {
         if self.schema_version != 1 {
             return Err(ManifestError::Validation(format!(
@@ -501,7 +594,10 @@ impl ProjectManifest {
                 )));
             }
         }
-        if let Some(SqliteServiceSpec::Config { env, path, .. }) = &self.services.sqlite {
+        if let Some(SqliteServiceSpec::Config {
+            env, path, format, ..
+        }) = &self.services.sqlite
+        {
             if let Some(raw_env) = env {
                 let k = raw_env.trim();
                 if k.is_empty()
@@ -521,6 +617,12 @@ impl ProjectManifest {
             }
             if let Some(raw_path) = path {
                 validate_sqlite_container_path(raw_path).map_err(ManifestError::Validation)?;
+            }
+            if let Some(raw_fmt) = format {
+                let trimmed = raw_fmt.trim();
+                if !trimmed.is_empty() {
+                    SqliteUrlFormat::parse(trimmed).map_err(ManifestError::Validation)?;
+                }
             }
         }
         for key in &self.env.required {
@@ -1214,6 +1316,7 @@ depends_on = ["ghost"]
         let sq_bool = "schema_version = 1\n[project]\nname = \"bot\"\n[services]\nsqlite = true\n";
         let ms1 = ProjectManifest::from_toml_str(sq_bool).expect("valid bool sqlite");
         assert_eq!(ms1.sqlite_spec(), Some(("DATABASE_URL", "/data/app.db")));
+        assert_eq!(ms1.sqlite_format(), None);
 
         let sq_cfg = "schema_version = 1\n[project]\nname = \"bot\"\n[services.sqlite]\nenabled = true\nenv = \"DATABASE_PATH\"\npath = \"/data/bot.sqlite\"\n";
         let ms2 = ProjectManifest::from_toml_str(sq_cfg).expect("valid config sqlite");
@@ -1221,6 +1324,47 @@ depends_on = ["ghost"]
             ms2.sqlite_spec(),
             Some(("DATABASE_PATH", "/data/bot.sqlite"))
         );
+        assert_eq!(ms2.sqlite_format(), None);
+
+        // SQLite explicit URL format presets (file, sqlite, sqlalchemy, raw)
+        for (raw_fmt, expected_fmt, expected_val) in [
+            ("file", SqliteUrlFormat::File, "file:/data/app.db"),
+            ("sqlite", SqliteUrlFormat::Sqlite, "sqlite:///data/app.db"),
+            (
+                "sqlalchemy",
+                SqliteUrlFormat::Sqlalchemy,
+                "sqlite:////data/app.db",
+            ),
+            ("raw", SqliteUrlFormat::Raw, "/data/app.db"),
+        ] {
+            let toml = format!(
+                "schema_version = 1\n[project]\nname = \"bot\"\n[services.sqlite]\nenabled = true\nenv = \"DATABASE_URL\"\npath = \"/data/app.db\"\nformat = \"{raw_fmt}\"\n"
+            );
+            let m = ProjectManifest::from_toml_str(&toml).expect("valid sqlite format");
+            assert_eq!(m.sqlite_format(), Some(expected_fmt));
+            assert_eq!(expected_fmt.format_path("/data/app.db"), expected_val);
+        }
+
+        // Backward-compatible default format inference
+        assert_eq!(
+            SqliteUrlFormat::default_for_env_key("DATABASE_URL"),
+            SqliteUrlFormat::File
+        );
+        assert_eq!(
+            SqliteUrlFormat::default_for_env_key("DATABASE_URL").format_path("/data/app.db"),
+            "file:/data/app.db"
+        );
+        assert_eq!(
+            SqliteUrlFormat::default_for_env_key("SQLITE_PATH"),
+            SqliteUrlFormat::Raw
+        );
+        assert_eq!(
+            SqliteUrlFormat::default_for_env_key("SQLITE_PATH").format_path("/data/app.db"),
+            "/data/app.db"
+        );
+
+        let sq_bad_fmt = "schema_version = 1\n[project]\nname = \"bot\"\n[services.sqlite]\nformat = \"postgres\"\n";
+        assert!(ProjectManifest::from_toml_str(sq_bad_fmt).is_err());
 
         let sq_bad = "schema_version = 1\n[project]\nname = \"bot\"\n[services.sqlite]\npath = \"/etc/app.db\"\n";
         assert!(ProjectManifest::from_toml_str(sq_bad).is_err());

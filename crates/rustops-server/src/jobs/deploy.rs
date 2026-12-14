@@ -7,8 +7,8 @@ use rand::rngs::OsRng;
 use rustops_protocol::{
     AgentOperation, AgentResponse, HealthcheckKind, NginxSiteSpec, NginxSslMode, PROTOCOL_VERSION,
     PostgresMode, ProjectManifest, RpcError, RpcErrorCode, RpcRequestEnvelope,
-    SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, stack_network_name, validate_network_alias,
-    validate_sqlite_container_path,
+    SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, SqliteUrlFormat, stack_network_name,
+    validate_network_alias, validate_sqlite_container_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -27,7 +27,7 @@ use crate::deploy::{
 };
 use crate::events::{EVENT_AUDIT_CREATED, EVENT_DEPLOYMENT_UPDATED, EventBus};
 use crate::jobs::JobRunnerError;
-use crate::redact::redact_log_line;
+use crate::redact::{redact_log_line, redact_multiline_logs};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployJobPayload {
@@ -398,66 +398,94 @@ pub async fn execute_deploy_payload(
     }
 
     // 2c-sqlite. Resolve persistent SQLite volume + default env injection when sqlite mode is active.
-    let desired_sqlite: Option<(String, String)> = if project.db_mode == "sqlite" {
-        let key = project
-            .db_env_key
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("DATABASE_URL")
-            .to_owned();
-        let path_from_env = env_vars
-            .iter()
-            .find(|(k, _)| k == &key)
-            .and_then(|(_, v)| extract_sqlite_path_from_value(v));
-        let path = path_from_env
-            .or_else(|| {
-                loaded_manifest
-                    .as_ref()
-                    .and_then(ProjectManifest::sqlite_spec)
-                    .map(|(_, p)| p.to_owned())
-            })
-            .unwrap_or_else(|| "/data/app.db".to_owned());
-        Some((key, path))
-    } else if project.db_mode == "auto" {
-        loaded_manifest
-            .as_ref()
-            .and_then(ProjectManifest::sqlite_spec)
-            .map(|(k, p)| {
-                let effective_key = project
-                    .db_env_key
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(k)
-                    .to_owned();
-                (effective_key, p.to_owned())
-            })
-    } else {
-        None
-    };
+    let project_sqlite_fmt = project
+        .sqlite_format
+        .as_deref()
+        .and_then(|s| SqliteUrlFormat::parse(s).ok());
+    let manifest_sqlite_fmt = loaded_manifest
+        .as_ref()
+        .and_then(ProjectManifest::sqlite_format);
+    let desired_sqlite: Option<(String, String, Option<SqliteUrlFormat>)> =
+        if project.db_mode == "sqlite" {
+            let key = project
+                .db_env_key
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("DATABASE_URL")
+                .to_owned();
+            let path_from_env = env_vars
+                .iter()
+                .find(|(k, _)| k == &key)
+                .and_then(|(_, v)| extract_sqlite_path_from_value(v));
+            let path = path_from_env
+                .or_else(|| {
+                    loaded_manifest
+                        .as_ref()
+                        .and_then(ProjectManifest::sqlite_spec)
+                        .map(|(_, p)| p.to_owned())
+                })
+                .unwrap_or_else(|| "/data/app.db".to_owned());
+            let explicit_fmt = project_sqlite_fmt.or(manifest_sqlite_fmt);
+            Some((key, path, explicit_fmt))
+        } else if project.db_mode == "auto" {
+            loaded_manifest
+                .as_ref()
+                .and_then(ProjectManifest::sqlite_spec)
+                .map(|(k, p)| {
+                    let effective_key = project
+                        .db_env_key
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(k)
+                        .to_owned();
+                    let explicit_fmt = manifest_sqlite_fmt.or(project_sqlite_fmt);
+                    (effective_key, p.to_owned(), explicit_fmt)
+                })
+        } else {
+            None
+        };
 
     let mut effective_sqlite_volume: Option<(String, String)> = None;
-    if let Some((env_key, db_path)) = desired_sqlite {
+    if let Some((env_key, db_path, explicit_fmt)) = desired_sqlite {
         match validate_sqlite_container_path(&db_path) {
             Ok(mount_dir) => {
                 let vol_name = derive_sqlite_volume_name(&project.slug);
-                if !env_vars.iter().any(|(k, _)| k == &env_key) {
-                    let default_val = if env_key.ends_with("_URL") {
-                        format!("file:{db_path}")
-                    } else {
-                        db_path.clone()
-                    };
-                    SecretRepo::upsert(&db.writer, cipher, &project.id, &env_key, &default_val)
+                let effective_fmt =
+                    explicit_fmt.unwrap_or_else(|| SqliteUrlFormat::default_for_env_key(&env_key));
+                let formatted_val = effective_fmt.format_path(&db_path);
+                if let Some((_, existing_val)) = env_vars.iter_mut().find(|(k, _)| k == &env_key) {
+                    if explicit_fmt.is_some()
+                        && existing_val.as_str() != formatted_val
+                        && SqliteUrlFormat::matches_any_preset(existing_val, &db_path)
+                    {
+                        SecretRepo::upsert(
+                            &db.writer,
+                            cipher,
+                            &project.id,
+                            &env_key,
+                            &formatted_val,
+                        )
                         .await?;
-                    env_vars.push((env_key.clone(), default_val));
+                        *existing_val = formatted_val;
+                        combined_logs.push(format!(
+                            "[services] updated {env_key} to '{}' SQLite URL format",
+                            effective_fmt.as_str()
+                        ));
+                    }
+                } else {
+                    SecretRepo::upsert(&db.writer, cipher, &project.id, &env_key, &formatted_val)
+                        .await?;
+                    env_vars.push((env_key.clone(), formatted_val));
                 }
                 combined_logs.push(format!(
-                    "[services] persistent SQLite volume {vol_name}:{mount_dir} ready -> {env_key}"
+                    "[services] persistent SQLite volume {vol_name}:{mount_dir} ready -> {env_key} (format={})",
+                    effective_fmt.as_str()
                 ));
                 effective_sqlite_volume = Some((vol_name, mount_dir));
             }
             Err(msg) => {
                 combined_logs.push(format!("[services] ERROR: {msg}"));
-                let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+                let safe_log = redact_multiline_logs(&combined_logs.join("\n"), &secret_values);
                 return fail_deploy(db, events, &payload.deployment_id, msg, Some(&safe_log)).await;
             }
         }
@@ -979,6 +1007,41 @@ pub async fn execute_deploy_payload(
         combined_logs.push(format!("[healthcheck] {target} -> {detail}"));
 
         if !healthy {
+            // Capture last ~40 lines of container logs BEFORE rolling back or marking failed
+            // so startup crashes (DB errors, missing env, panics) appear directly in Deploy Logs.
+            match agent
+                .call(RpcRequestEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: job_id.to_owned(),
+                    actor: actor.to_owned(),
+                    timeout_secs: Some(20),
+                    operation: AgentOperation::FetchProjectLogs {
+                        project_slug: project.slug.clone(),
+                        tail_lines: 40,
+                        compose_file: effective_compose.clone(),
+                        redact_values: secret_values.clone(),
+                    },
+                })
+                .await
+            {
+                Ok(AgentResponse::ProjectLogs { logs }) => {
+                    let trimmed = logs.trim();
+                    if !trimmed.is_empty() {
+                        let safe_crash_logs = redact_multiline_logs(trimmed, &secret_values);
+                        combined_logs.push(format!(
+                            "[container-logs] last 40 lines from rustops-{}:\n{safe_crash_logs}",
+                            project.slug
+                        ));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) if err.code == RpcErrorCode::UnsupportedRuntime => {}
+                Err(err) => {
+                    let safe_err = redact_log_line(&err.message, &secret_values);
+                    combined_logs.push(format!("[container-logs] unavailable: {safe_err}"));
+                }
+            }
+
             if effective_rollback && let Some(prev_rel) = payload.previous_release_id.as_deref() {
                 let _ = agent
                     .call(RpcRequestEnvelope {
@@ -999,7 +1062,7 @@ pub async fn execute_deploy_payload(
 
                 let msg = format!("healthcheck failed ({detail}); rolled back to {prev_rel}");
                 combined_logs.push(format!("[rollback] {msg}"));
-                let final_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+                let final_log = redact_multiline_logs(&combined_logs.join("\n"), &secret_values);
                 let _ = DeploymentRepo::update_progress(
                     &db.writer,
                     &payload.deployment_id,
@@ -1031,7 +1094,7 @@ pub async fn execute_deploy_payload(
                     message: msg,
                 }));
             }
-            let final_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+            let final_log = redact_multiline_logs(&combined_logs.join("\n"), &secret_values);
             return fail_deploy(
                 db,
                 events,
@@ -1511,7 +1574,10 @@ fn extract_sqlite_path_from_value(val: &str) -> Option<String> {
     let v = val.trim();
     let raw_path = v
         .strip_prefix("sqlite+aiosqlite:///")
-        .or_else(|| v.strip_prefix("sqlite:///"))
+        .filter(|s| s.starts_with('/'))
+        .or_else(|| v.strip_prefix("sqlite+aiosqlite://"))
+        .or_else(|| v.strip_prefix("sqlite:///").filter(|s| s.starts_with('/')))
+        .or_else(|| v.strip_prefix("sqlite://"))
         .or_else(|| v.strip_prefix("file:"))
         .unwrap_or(v);
     let clean = raw_path.split('?').next().unwrap_or(raw_path).trim();
@@ -1646,5 +1712,39 @@ mod tests {
             parse_managed_postgres_password(&wrong_db, &ident, &ident, SHARED_POSTGRES_HOST)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn extracts_sqlite_path_across_all_supported_url_formats() {
+        assert_eq!(
+            extract_sqlite_path_from_value("file:/data/app.db").as_deref(),
+            Some("/data/app.db")
+        );
+        assert_eq!(
+            extract_sqlite_path_from_value("file:/data/app.db?mode=rwc").as_deref(),
+            Some("/data/app.db")
+        );
+        assert_eq!(
+            extract_sqlite_path_from_value("sqlite:///data/app.db").as_deref(),
+            Some("/data/app.db")
+        );
+        assert_eq!(
+            extract_sqlite_path_from_value("sqlite:////data/app.db").as_deref(),
+            Some("/data/app.db")
+        );
+        assert_eq!(
+            extract_sqlite_path_from_value("sqlite+aiosqlite:////data/app.db").as_deref(),
+            Some("/data/app.db")
+        );
+        assert_eq!(
+            extract_sqlite_path_from_value("sqlite+aiosqlite:///data/app.db").as_deref(),
+            Some("/data/app.db")
+        );
+        assert_eq!(
+            extract_sqlite_path_from_value("/data/app.db").as_deref(),
+            Some("/data/app.db")
+        );
+        assert_eq!(extract_sqlite_path_from_value("sqlite://:memory:"), None);
+        assert_eq!(extract_sqlite_path_from_value("relative/app.db"), None);
     }
 }
