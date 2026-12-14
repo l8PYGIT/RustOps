@@ -477,7 +477,7 @@
           <code>depends_on</code>.
         </p>
       </div>
-      <div class="flex items-center gap-1.5 flex-wrap shrink-0">
+      <div class="flex items-center gap-1.5 flex-wrap max-w-full min-w-0">
         <button
           type="button"
           class="btn-secondary rounded-md px-2.5 py-1.5 text-xs font-medium"

@@ -39,6 +39,7 @@
     type StackDeployMode,
     type StackOverviewView,
   } from '../lib/api';
+  import ActionMenu from '../lib/ActionMenu.svelte';
   import StackBuilderPanel from '../lib/StackBuilderPanel.svelte';
   import StackCard from '../lib/StackCard.svelte';
   import StackModals, { type StackModalMode } from '../lib/StackModals.svelte';
@@ -882,59 +883,28 @@
       </div>
 
       {#if detail}
+        {@const projSlug = detail.project.slug}
         <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium disabled:opacity-60"
-            onclick={() => handleDeploy(detail!.project.slug)}
+            class="btn-primary h-8 rounded-md px-3.5 text-xs font-medium disabled:opacity-60"
+            onclick={() => handleDeploy(projSlug)}
             disabled={deploying}
           >
             {deploying ? 'Queueing…' : 'Deploy Now'}
           </button>
           <button
             type="button"
-            class="btn-secondary rounded-md px-2.5 py-2 text-xs font-medium disabled:opacity-60"
-            onclick={() => handleProjectLifecycle(detail!.project.slug, 'start')}
-            disabled={Boolean(busyProjectAction)}
-          >
-            Start
-          </button>
-          <button
-            type="button"
-            class="btn-secondary rounded-md px-2.5 py-2 text-xs font-medium disabled:opacity-60"
-            onclick={() => handleProjectLifecycle(detail!.project.slug, 'restart')}
+            class="btn-secondary h-8 rounded-md px-3 text-xs font-medium disabled:opacity-60"
+            onclick={() => handleProjectLifecycle(projSlug, 'restart')}
             disabled={Boolean(busyProjectAction)}
           >
             Restart
           </button>
-          <button
-            type="button"
-            class="btn-secondary rounded-md px-2.5 py-2 text-xs font-medium disabled:opacity-60"
-            onclick={() => handleProjectLifecycle(detail!.project.slug, 'stop')}
-            disabled={Boolean(busyProjectAction)}
-          >
-            Stop
-          </button>
-          <button
-            type="button"
-            class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
-            onclick={() => openProject(detail!.project.slug)}
-          >
-            Refresh
-          </button>
-          {#if !confirmDelete}
+          {#if confirmDelete}
             <button
               type="button"
-              class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
-              style="color: var(--err);"
-              onclick={() => (confirmDelete = true)}
-            >
-              Delete
-            </button>
-          {:else}
-            <button
-              type="button"
-              class="btn-secondary rounded-md px-3 py-2 text-xs font-medium disabled:opacity-60"
+              class="btn-secondary h-8 rounded-md px-3 text-xs font-medium disabled:opacity-60"
               style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
               onclick={handleDeleteProject}
               disabled={deleting}
@@ -943,11 +913,43 @@
             </button>
             <button
               type="button"
-              class="btn-secondary rounded-md px-2.5 py-2 text-xs font-medium"
+              class="btn-secondary h-8 rounded-md px-2.5 text-xs font-medium"
               onclick={() => (confirmDelete = false)}
             >
               Cancel
             </button>
+          {:else}
+            <ActionMenu
+              label={`More actions for ${detail.project.name}`}
+              items={[
+                {
+                  id: 'start',
+                  label: 'Start',
+                  disabled: Boolean(busyProjectAction),
+                  onSelect: () => handleProjectLifecycle(projSlug, 'start'),
+                },
+                {
+                  id: 'stop',
+                  label: 'Stop',
+                  tone: 'warn',
+                  disabled: Boolean(busyProjectAction),
+                  onSelect: () => handleProjectLifecycle(projSlug, 'stop'),
+                },
+                {
+                  id: 'refresh',
+                  label: 'Refresh',
+                  dividerBefore: true,
+                  onSelect: () => openProject(projSlug),
+                },
+                {
+                  id: 'delete',
+                  label: 'Delete Project…',
+                  tone: 'danger',
+                  dividerBefore: true,
+                  onSelect: () => (confirmDelete = true),
+                },
+              ]}
+            />
           {/if}
         </div>
       {/if}
@@ -2157,30 +2159,46 @@
                     </div>
                   </div>
 
-                  <div class="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t">
+                  <div class="flex items-center justify-end gap-2 pt-3 border-t">
                     <button
                       type="button"
-                      class="btn-secondary rounded-md px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
-                      onclick={() => handleProjectLifecycle(p.slug, 'restart')}
-                      disabled={Boolean(busyProjectAction)}
-                    >
-                      Restart
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
-                      onclick={() => openProject(p.slug)}
-                    >
-                      Manage
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-primary rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+                      class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
                       onclick={() => handleDeploy(p.slug)}
                       disabled={deploying}
                     >
                       Deploy
                     </button>
+                    <button
+                      type="button"
+                      class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
+                      onclick={() => openProject(p.slug)}
+                    >
+                      Manage
+                    </button>
+                    <ActionMenu
+                      label={`Lifecycle actions for ${p.name}`}
+                      compact
+                      disabled={Boolean(busyProjectAction)}
+                      items={[
+                        {
+                          id: 'start',
+                          label: 'Start',
+                          onSelect: () => handleProjectLifecycle(p.slug, 'start'),
+                        },
+                        {
+                          id: 'restart',
+                          label: 'Restart',
+                          onSelect: () => handleProjectLifecycle(p.slug, 'restart'),
+                        },
+                        {
+                          id: 'stop',
+                          label: 'Stop',
+                          tone: 'warn',
+                          dividerBefore: true,
+                          onSelect: () => handleProjectLifecycle(p.slug, 'stop'),
+                        },
+                      ]}
+                    />
                   </div>
                 </article>
               {/each}

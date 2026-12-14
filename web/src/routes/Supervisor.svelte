@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import ActionMenu from '../lib/ActionMenu.svelte';
   import {
     ApiClientError,
     createSupervisorInstance,
@@ -1368,19 +1369,10 @@ stdout_logfile=/var/log/supervisor/my-worker.out.log
                 </div>
 
                 {#if inst.daemon.available}
-                  <div class="flex flex-wrap items-center gap-1.5">
+                  <div class="flex flex-wrap items-center gap-1.5 max-w-full min-w-0">
                     <button
                       type="button"
-                      class="btn-secondary rounded-md px-2 py-1 text-[11px] font-medium disabled:opacity-60"
-                      disabled={busyKeys[`${inst.id}:reread:all`]}
-                      onclick={() => runAction(inst.id, 'reread')}
-                      title="Reload config files into memory without restarting processes"
-                    >
-                      Reread
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-secondary rounded-md px-2 py-1 text-[11px] font-medium disabled:opacity-60"
+                      class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
                       disabled={busyKeys[`${inst.id}:update:all`]}
                       onclick={() => runAction(inst.id, 'update')}
                       title="Apply config changes (stop/remove old, add/start new)"
@@ -1389,15 +1381,7 @@ stdout_logfile=/var/log/supervisor/my-worker.out.log
                     </button>
                     <button
                       type="button"
-                      class="btn-secondary rounded-md px-2 py-1 text-[11px] font-medium disabled:opacity-60"
-                      disabled={busyKeys[`${inst.id}:start_all:all`]}
-                      onclick={() => runAction(inst.id, 'start_all')}
-                    >
-                      Start All
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-secondary rounded-md px-2 py-1 text-[11px] font-medium disabled:opacity-60"
+                      class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
                       disabled={busyKeys[`${inst.id}:restart_all:all`]}
                       onclick={() => runAction(inst.id, 'restart_all')}
                     >
@@ -1407,7 +1391,7 @@ stdout_logfile=/var/log/supervisor/my-worker.out.log
                     {#if confirmDangerKey === `stop_all:${inst.id}`}
                       <button
                         type="button"
-                        class="rounded-md border px-2 py-1 text-[11px] font-semibold"
+                        class="h-7 rounded-md border px-2.5 text-xs font-semibold"
                         style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
                         onclick={() => runAction(inst.id, 'stop_all')}
                       >
@@ -1415,35 +1399,16 @@ stdout_logfile=/var/log/supervisor/my-worker.out.log
                       </button>
                       <button
                         type="button"
-                        class="text-[11px] px-1.5 py-1"
+                        class="h-7 text-xs px-2"
                         style="color: var(--muted);"
                         onclick={() => (confirmDangerKey = null)}
                       >
                         Cancel
                       </button>
-                    {:else}
+                    {:else if confirmDangerKey === `restart_daemon:${inst.id}`}
                       <button
                         type="button"
-                        class="btn-secondary rounded-md px-2 py-1 text-[11px] font-medium"
-                        onclick={() => (confirmDangerKey = `stop_all:${inst.id}`)}
-                      >
-                        Stop All
-                      </button>
-                    {/if}
-
-                    <button
-                      type="button"
-                      class="btn-secondary rounded-md px-2 py-1 text-[11px] font-medium disabled:opacity-60"
-                      disabled={busyKeys[`${inst.id}:clear_all_logs:all`]}
-                      onclick={() => runAction(inst.id, 'clear_all_logs')}
-                    >
-                      Clear Logs
-                    </button>
-
-                    {#if confirmDangerKey === `restart_daemon:${inst.id}`}
-                      <button
-                        type="button"
-                        class="rounded-md border px-2 py-1 text-[11px] font-semibold"
+                        class="h-7 rounded-md border px-2.5 text-xs font-semibold"
                         style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
                         onclick={() => runAction(inst.id, 'restart_daemon')}
                       >
@@ -1451,21 +1416,50 @@ stdout_logfile=/var/log/supervisor/my-worker.out.log
                       </button>
                       <button
                         type="button"
-                        class="text-[11px] px-1.5 py-1"
+                        class="h-7 text-xs px-2"
                         style="color: var(--muted);"
                         onclick={() => (confirmDangerKey = null)}
                       >
                         Cancel
                       </button>
                     {:else}
-                      <button
-                        type="button"
-                        class="btn-secondary rounded-md px-2 py-1 text-[11px] font-medium"
-                        onclick={() => (confirmDangerKey = `restart_daemon:${inst.id}`)}
-                        title="Restart the supervisord daemon itself"
-                      >
-                        Restart Daemon
-                      </button>
+                      <ActionMenu
+                        label={`More daemon actions for ${inst.name}`}
+                        compact
+                        items={[
+                          {
+                            id: 'reread',
+                            label: 'Reread Configs',
+                            disabled: Boolean(busyKeys[`${inst.id}:reread:all`]),
+                            onSelect: () => runAction(inst.id, 'reread'),
+                          },
+                          {
+                            id: 'start_all',
+                            label: 'Start All',
+                            disabled: Boolean(busyKeys[`${inst.id}:start_all:all`]),
+                            onSelect: () => runAction(inst.id, 'start_all'),
+                          },
+                          {
+                            id: 'clear_all_logs',
+                            label: 'Clear All Logs',
+                            disabled: Boolean(busyKeys[`${inst.id}:clear_all_logs:all`]),
+                            onSelect: () => runAction(inst.id, 'clear_all_logs'),
+                          },
+                          {
+                            id: 'stop_all',
+                            label: 'Stop All…',
+                            tone: 'warn',
+                            dividerBefore: true,
+                            onSelect: () => (confirmDangerKey = `stop_all:${inst.id}`),
+                          },
+                          {
+                            id: 'restart_daemon',
+                            label: 'Restart Daemon…',
+                            tone: 'danger',
+                            onSelect: () => (confirmDangerKey = `restart_daemon:${inst.id}`),
+                          },
+                        ]}
+                      />
                     {/if}
                   </div>
                 {/if}
@@ -1582,7 +1576,7 @@ stdout_logfile=/var/log/supervisor/my-worker.out.log
                         {#each grp.processes as proc (proc.full_name)}
                           {@const key = processKey(inst.id, proc.full_name)}
                           {@const isRunning = proc.statename.toUpperCase() === 'RUNNING'}
-                          <div class="table-row px-3 py-2.5 flex flex-wrap items-center justify-between gap-3">
+                          <div class="list-row px-4 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                             <div class="flex items-start gap-2.5 min-w-0 flex-1">
                               <input
                                 type="checkbox"
@@ -1644,7 +1638,7 @@ stdout_logfile=/var/log/supervisor/my-worker.out.log
                               </div>
                             </div>
 
-                            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <div class="flex flex-wrap items-center gap-1.5 max-w-full min-w-0">
                               {#if isRunning}
                                 <button
                                   type="button"

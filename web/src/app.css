@@ -223,7 +223,8 @@
   padding-top: env(safe-area-inset-top, 0px);
 }
 
-.table-row {
+.table-row,
+.list-row {
   transition: background-color 120ms ease;
 }
 
@@ -248,7 +249,8 @@
     color: var(--text);
   }
 
-  .table-row:hover {
+  .table-row:hover,
+  .list-row:hover {
     background-color: var(--row-hover);
   }
 }
@@ -345,7 +347,63 @@ dialog.ro-modal[open] {
   outline-offset: 2px;
 }
 
+.ro-menu {
+  position: fixed;
+  z-index: 60;
+  width: 11.75rem;
+  border-radius: 0.625rem;
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+  padding: 0.25rem;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.36);
+  transform-origin: top right;
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity 150ms var(--ease-out),
+    transform 150ms var(--ease-out);
+}
+
+.ro-menu[data-flipped="true"] {
+  transform-origin: bottom right;
+}
+
+@starting-style {
+  .ro-menu {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+}
+
+.ro-menu-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: flex-start;
+  border-radius: 0.4375rem;
+  padding: 0.4375rem 0.625rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  text-align: left;
+  transition:
+    background-color 120ms ease,
+    transform 120ms var(--ease-out);
+}
+
+.ro-menu-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ro-menu-item:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
 @media (hover: hover) and (pointer: fine) {
+  .ro-menu-item:hover:not(:disabled) {
+    background-color: var(--surface-elevated);
+  }
+
   .choice-card:not([data-selected="true"]):hover {
     border-color: var(--muted);
     background-color: var(--surface-elevated);
@@ -364,6 +422,8 @@ dialog.ro-modal[open] {
   .drawer-panel,
   .drawer-backdrop,
   .choice-card,
+  .ro-menu,
+  .ro-menu-item,
   dialog.ro-modal[open] {
     transition-property: background-color, border-color, color, opacity;
     transition-duration: 120ms;
@@ -373,7 +433,8 @@ dialog.ro-modal[open] {
   .btn-primary:active:not(:disabled),
   .btn-secondary:active:not(:disabled),
   .nav-link:active,
-  .choice-card:active {
+  .choice-card:active,
+  .ro-menu-item:active:not(:disabled) {
     transform: none;
   }
 }
