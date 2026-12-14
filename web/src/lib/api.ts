@@ -1179,6 +1179,36 @@ export async function rollbackDeployment(
   );
 }
 
+export async function cancelDeployment(
+  deploymentId: string,
+): Promise<{ deployment: DeploymentView; cancelled_job_id: string | null }> {
+  return apiFetch<{ deployment: DeploymentView; cancelled_job_id: string | null }>(
+    `/api/v1/deployments/${encodeURIComponent(deploymentId)}/cancel`,
+    { method: 'POST', body: JSON.stringify({}) },
+  );
+}
+
+export async function deleteDeployment(
+  deploymentId: string,
+): Promise<{ deleted: boolean; deployment_id: string; cancelled_job_id: string | null }> {
+  return apiFetch<{ deleted: boolean; deployment_id: string; cancelled_job_id: string | null }>(
+    `/api/v1/deployments/${encodeURIComponent(deploymentId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function clearQueuedDeployments(
+  projectId?: string,
+): Promise<{ cleared: number; deployment_ids: string[] }> {
+  return apiFetch<{ cleared: number; deployment_ids: string[] }>(
+    '/api/v1/deployments/clear-queued',
+    {
+      method: 'POST',
+      body: JSON.stringify(projectId ? { project_id: projectId } : {}),
+    },
+  );
+}
+
 export interface BackupView {
   id: string;
   kind: string;

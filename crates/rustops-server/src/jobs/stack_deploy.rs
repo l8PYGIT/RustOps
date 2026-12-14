@@ -242,6 +242,40 @@ pub async fn execute_stack_deploy(
                 )
                 .await;
             }
+            Err(JobRunnerError::Cancelled) => {
+                steps[idx].status = "aborted".to_owned();
+                steps[idx].reason = Some("Cancelled".to_owned());
+                steps[idx].duration_ms = Some(elapsed_ms);
+                for rem in &mut steps[idx + 1..] {
+                    rem.status = "aborted".to_owned();
+                    rem.reason = Some("Cancelled".to_owned());
+                }
+                publish_stack_progress(
+                    db,
+                    events,
+                    &job.id,
+                    &stack.id,
+                    &stack.slug,
+                    &payload.mode,
+                    &steps,
+                )
+                .await;
+                record_stack_audit(
+                    db,
+                    events,
+                    &job.created_by,
+                    "stack.deploy.cancelled",
+                    &stack.id,
+                    "cancelled",
+                    json!({
+                        "stack_slug": stack.slug,
+                        "cancelled_member": member.slug,
+                        "steps": steps,
+                    }),
+                )
+                .await;
+                return Err(JobRunnerError::Cancelled);
+            }
             Err(err) => {
                 let err_text = err.to_string();
                 steps[idx].status = "failed".to_owned();

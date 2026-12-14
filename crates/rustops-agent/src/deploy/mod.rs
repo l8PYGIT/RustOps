@@ -18,6 +18,7 @@ use rustops_protocol::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::policy_engine::PolicyEngine;
 use crate::runtime;
@@ -133,7 +134,14 @@ pub fn validate_compose_security(content: &str) -> Result<(), RpcError> {
 pub async fn stage_release(
     policy: &PolicyEngine,
     req: StageReleaseRequest<'_>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<StageReleaseOutput, RpcError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RpcError {
+            code: RpcErrorCode::Cancelled,
+            message: "deployment cancelled before staging".to_owned(),
+        });
+    }
     validate_identifier(req.project_slug, "project_slug")?;
     validate_identifier(req.release_id, "release_id")?;
 
@@ -378,27 +386,37 @@ pub async fn stage_release(
             "python" => {
                 if req.run_on_host_build && release_dir.join("pyproject.toml").is_file() {
                     let build_cfg = &policy.config().build;
-                    let out = Command::new("systemd-run")
-                        .args([
-                            "--wait",
-                            "--pipe",
-                            "--collect",
-                            "-p",
-                            "DynamicUser=yes",
-                            "-p",
-                            &format!("MemoryMax={}", build_cfg.memory_max),
-                            "-p",
-                            &format!("CPUQuota={}", build_cfg.cpu_quota),
-                            "-p",
-                            &format!("TasksMax={}", build_cfg.tasks_max),
-                            &format!("--working-directory={}", release_dir.display()),
-                            "uv",
-                            "sync",
-                            "--locked",
-                        ])
-                        .output()
-                        .await
-                        .map_err(io_err)?;
+                    let mut cmd = Command::new("systemd-run");
+                    cmd.args([
+                        "--wait",
+                        "--pipe",
+                        "--collect",
+                        "-p",
+                        "DynamicUser=yes",
+                        "-p",
+                        &format!("MemoryMax={}", build_cfg.memory_max),
+                        "-p",
+                        &format!("CPUQuota={}", build_cfg.cpu_quota),
+                        "-p",
+                        &format!("TasksMax={}", build_cfg.tasks_max),
+                        &format!("--working-directory={}", release_dir.display()),
+                        "uv",
+                        "sync",
+                        "--locked",
+                    ]);
+                    let out = run_cancellable_command(
+                        &mut cmd,
+                        cancel,
+                        "deployment cancelled during host build",
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        CancellableCmdError::Cancelled(msg) => RpcError {
+                            code: RpcErrorCode::Cancelled,
+                            message: msg,
+                        },
+                        CancellableCmdError::Io(e) => io_err(e),
+                    })?;
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     if !out.status.success() {
@@ -437,7 +455,14 @@ pub async fn stage_release(
 pub async fn activate_release(
     policy: &PolicyEngine,
     req: ActivateReleaseRequest<'_>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<ActivateReleaseOutput, RpcError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RpcError {
+            code: RpcErrorCode::Cancelled,
+            message: "deployment cancelled before activation".to_owned(),
+        });
+    }
     validate_identifier(req.project_slug, "project_slug")?;
     validate_identifier(req.release_id, "release_id")?;
 
@@ -541,11 +566,12 @@ pub async fn activate_release(
 
         // rustops-agent runs under systemd ProtectHome=yes + ProtectSystem=strict, so /root is
         // read-only. Give docker/buildx a private writable HOME & DOCKER_CONFIG under /run/rustops-agent
-        // (or temp_dir when unprivileged) without weakening systemd hardening.
+        // (tmpfs so scoped registry credentials never touch disk), while persisting build/CLI cache
+        // under <base_root>/.docker-cache when writable so BuildKit metadata survives restarts.
         let runtime_home = resolve_writable_docker_home();
         let default_docker_config = runtime_home.join(".docker");
         let xdg_config = runtime_home.join(".config");
-        let xdg_cache = runtime_home.join(".cache");
+        let xdg_cache = resolve_persistent_docker_cache(&base_root, &runtime_home);
         for dir in [
             &runtime_home,
             &default_docker_config,
@@ -582,24 +608,38 @@ pub async fn activate_release(
             .map(|g| g.dir().to_path_buf())
             .unwrap_or(default_docker_config);
 
-        let out = Command::new("docker")
+        let mut compose_cmd = Command::new("docker");
+        compose_cmd
             .env("HOME", &runtime_home)
             .env("DOCKER_CONFIG", &effective_docker_config)
             .env("XDG_CONFIG_HOME", &xdg_config)
             .env("XDG_CACHE_HOME", &xdg_cache)
+            .env("DOCKER_BUILDKIT", "1")
+            .env("COMPOSE_DOCKER_CLI_BUILD", "1")
             .args(&compose_args)
-            .current_dir(&current_link)
-            .output()
-            .await
-            .map_err(|err| RpcError {
+            .current_dir(&current_link);
+
+        let out = run_cancellable_command(
+            &mut compose_cmd,
+            cancel,
+            "deployment cancelled during docker compose build/activation",
+        )
+        .await
+        .map_err(|err| match err {
+            CancellableCmdError::Cancelled(msg) => RpcError {
+                code: RpcErrorCode::Cancelled,
+                message: msg,
+            },
+            CancellableCmdError::Io(e) => RpcError {
                 code: RpcErrorCode::RuntimeError,
                 message: redact_registry_output(
                     &format!(
-                        "failed executing docker compose (is Docker installed & running?): {err}"
+                        "failed executing docker compose (is Docker installed & running?): {e}"
                     ),
                     req.registry_auths,
                 ),
-            })?;
+            },
+        })?;
 
         // Immediately zero & delete scoped config.json once docker compose exits.
         drop(scoped_auth_guard);
@@ -794,7 +834,7 @@ fn generate_node_dockerfile(release_dir: &Path, port: u16) -> String {
         .unwrap_or(false);
     let build_line = if has_build { "RUN npm run build\n" } else { "" };
     format!(
-        "FROM node:22-alpine\nWORKDIR /app\nCOPY package*.json ./\nRUN if [ -f package-lock.json ]; then npm ci; else npm install; fi\nCOPY . .\n{build_line}ENV PORT={port}\nEXPOSE {port}\nCMD [\"npm\", \"start\"]\n"
+        "FROM node:22-alpine\nWORKDIR /app\nCOPY package*.json ./\nRUN if [ -f package-lock.json ]; then npm ci --prefer-offline --no-audit --no-fund; else npm install --prefer-offline --no-audit --no-fund; fi\nCOPY . .\n{build_line}ENV PORT={port}\nEXPOSE {port}\nCMD [\"npm\", \"start\"]\n"
     )
 }
 
@@ -1499,6 +1539,77 @@ pub(crate) fn resolve_writable_docker_home() -> PathBuf {
     std::env::temp_dir().join("rustops-agent-docker-home")
 }
 
+fn resolve_persistent_docker_cache(base_root: &Path, runtime_home: &Path) -> PathBuf {
+    let persistent = base_root.join(".docker-cache");
+    if fs::create_dir_all(&persistent).is_ok() {
+        return persistent;
+    }
+    runtime_home.join(".cache")
+}
+
+enum CancellableCmdError {
+    Cancelled(String),
+    Io(std::io::Error),
+}
+
+async fn run_cancellable_command(
+    cmd: &mut Command,
+    cancel: Option<&CancellationToken>,
+    cancel_msg: &str,
+) -> Result<std::process::Output, CancellableCmdError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CancellableCmdError::Cancelled(cancel_msg.to_owned()));
+    }
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(CancellableCmdError::Io)?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let status = if let Some(tok) = cancel {
+        tokio::select! {
+            biased;
+            _ = tok.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err(CancellableCmdError::Cancelled(cancel_msg.to_owned()));
+            }
+            res = child.wait() => res.map_err(CancellableCmdError::Io)?,
+        }
+    } else {
+        child.wait().await.map_err(CancellableCmdError::Io)?
+    };
+
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Builds a minimal Docker `config.json` (`{"auths":{"<registry>":{"auth":"<base64>"}}}`)
 /// normalizing `docker.io` aliases to `https://index.docker.io/v1/` and preserving `ghcr.io`
 /// and custom `host[:port]` registries.
@@ -1682,6 +1793,12 @@ fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<(), RpcError> {
             copy_dir_no_symlinks(&path, &target)?;
         } else if meta.is_file() {
             fs::copy(&path, &target).map_err(io_err)?;
+            // Preserve source mtime (best-effort) so Docker layer caching is not busted on every release copy.
+            if let Ok(mtime) = meta.modified()
+                && let Ok(dst_file) = OpenOptions::new().write(true).open(&target)
+            {
+                let _ = dst_file.set_modified(mtime);
+            }
         }
     }
     Ok(())
@@ -1989,5 +2106,54 @@ networks:
             !scoped_dir.exists(),
             "scoped auth directory must be removed after drop/failure"
         );
+    }
+
+    #[tokio::test]
+    async fn run_cancellable_command_kills_long_running_child_on_cancel() {
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let res = run_cancellable_command(&mut cmd, Some(&cancel), "cancelled sleep").await;
+        assert!(
+            matches!(res, Err(CancellableCmdError::Cancelled(ref msg)) if msg == "cancelled sleep"),
+            "expected cancellation error"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancellation must terminate child immediately, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn copy_dir_no_symlinks_preserves_file_mtime_and_node_dockerfile_uses_fast_npm_flags() {
+        let src = tempfile::TempDir::new().unwrap();
+        let dst = tempfile::TempDir::new().unwrap();
+        let fpath = src.path().join("package.json");
+        fs::write(&fpath, r#"{"scripts":{"build":"vite build"}}"#).unwrap();
+        let past = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        OpenOptions::new()
+            .write(true)
+            .open(&fpath)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+
+        copy_dir_no_symlinks(src.path(), dst.path()).unwrap();
+        let copied_mtime = fs::metadata(dst.path().join("package.json"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(copied_mtime, past);
+
+        let df = generate_node_dockerfile(dst.path(), 3000);
+        assert!(df.contains("--prefer-offline --no-audit --no-fund"));
     }
 }

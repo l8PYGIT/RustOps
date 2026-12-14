@@ -946,3 +946,225 @@ async fn registry_credentials_crud_masking_github_reuse_and_activate_rpc() {
     shutdown.cancel();
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn cancel_delete_and_clear_queued_deployments_stay_in_sync_with_jobs() {
+    let dir = TempDir::new().unwrap();
+    let app_src = dir.path().join("cancel-app");
+    std::fs::create_dir_all(&app_src).unwrap();
+    std::fs::write(app_src.join("index.html"), "<h1>hello</h1>\n").unwrap();
+
+    let db = DbPools::connect(&dir.path().join("cancel-deploy.db"))
+        .await
+        .unwrap();
+    let cipher = SecretsCipher::ephemeral();
+    let agent = Arc::new(FakeAgentClient::new());
+    let events = Arc::new(EventBus::new());
+    // Intentionally do NOT spawn JobRunner yet so enqueued deploys remain in `queued` state.
+    let jobs =
+        JobRunner::new(db.clone(), agent.clone(), (*events).clone()).with_cipher(cipher.clone());
+
+    let state = Arc::new(AppState {
+        db: db.clone(),
+        agent: agent.clone(),
+        events,
+        jobs: jobs.clone(),
+        cipher,
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        config: ServerConfig::default(),
+    });
+    let app = build_router(state);
+
+    for (slug, name) in [("alpha", "Alpha"), ("beta", "Beta")] {
+        let resp = app
+            .clone()
+            .oneshot(cli_json_req(
+                Method::POST,
+                "/api/v1/projects",
+                json!({
+                    "slug": slug,
+                    "name": name,
+                    "working_dir": app_src.display().to_string(),
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    async fn enqueue_dep(app: &axum::Router, slug: &str) -> (String, String) {
+        let resp = app
+            .clone()
+            .oneshot(cli_json_req(
+                Method::POST,
+                &format!("/api/v1/projects/{slug}/deploy"),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        (
+            body["deployment_id"].as_str().unwrap().to_owned(),
+            body["job_id"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    async fn fetch_json(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(PeerInfo::UnixCli { uid: 0 });
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, val)
+    }
+
+    // 1. Cancel a queued deployment via /api/v1/deployments/{id}/cancel -> both deployment & job become cancelled.
+    let (dep1, job1) = enqueue_dep(&app, "alpha").await;
+    let cancel_resp = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            &format!("/api/v1/deployments/{dep1}/cancel"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+    let cancel_body: serde_json::Value =
+        serde_json::from_slice(&cancel_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(cancel_body["deployment"]["state"], "cancelled");
+    assert_eq!(cancel_body["cancelled_job_id"], job1);
+
+    let (_, job1_view) = fetch_json(&app, &format!("/api/v1/jobs/{job1}")).await;
+    assert_eq!(job1_view["job"]["state"], "cancelled");
+
+    // Second cancel on terminal deployment returns 409 Conflict.
+    let repeat_cancel = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            &format!("/api/v1/deployments/{dep1}/cancel"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(repeat_cancel.status(), StatusCode::CONFLICT);
+
+    // Deleting a cancelled deployment succeeds cleanly.
+    let del_cancelled = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::DELETE,
+            &format!("/api/v1/deployments/{dep1}"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(del_cancelled.status(), StatusCode::OK);
+    let (status_after_del, _) = fetch_json(&app, &format!("/api/v1/deployments/{dep1}")).await;
+    assert_eq!(status_after_del, StatusCode::NOT_FOUND);
+
+    // 2. Cancelling from /api/v1/jobs/{id}/cancel ALSO syncs the linked deployment row to `cancelled`.
+    let (dep2, job2) = enqueue_dep(&app, "alpha").await;
+    let job_cancel_resp = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            &format!("/api/v1/jobs/{job2}/cancel"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(job_cancel_resp.status(), StatusCode::OK);
+    let (_, dep2_view) = fetch_json(&app, &format!("/api/v1/deployments/{dep2}")).await;
+    assert_eq!(dep2_view["deployment"]["state"], "cancelled");
+
+    // 3. Deleting a queued deployment directly cancels its job AND removes the deployment row.
+    let (dep3, job3) = enqueue_dep(&app, "alpha").await;
+    let del_queued = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::DELETE,
+            &format!("/api/v1/deployments/{dep3}"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(del_queued.status(), StatusCode::OK);
+    let (_, job3_view) = fetch_json(&app, &format!("/api/v1/jobs/{job3}")).await;
+    assert_eq!(job3_view["job"]["state"], "cancelled");
+
+    // 4. Bulk clear-queued scoped to project `alpha` removes alpha's queued deploys without touching beta's.
+    let (alpha_q1, alpha_j1) = enqueue_dep(&app, "alpha").await;
+    let (alpha_q2, alpha_j2) = enqueue_dep(&app, "alpha").await;
+    let (beta_q1, beta_j1) = enqueue_dep(&app, "beta").await;
+
+    let clear_alpha = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            "/api/v1/deployments/clear-queued",
+            json!({ "project_id": "alpha" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(clear_alpha.status(), StatusCode::OK);
+    let clear_body: serde_json::Value =
+        serde_json::from_slice(&clear_alpha.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(clear_body["cleared"], 2);
+
+    let (st_aq1, _) = fetch_json(&app, &format!("/api/v1/deployments/{alpha_q1}")).await;
+    let (st_aq2, _) = fetch_json(&app, &format!("/api/v1/deployments/{alpha_q2}")).await;
+    assert_eq!(st_aq1, StatusCode::NOT_FOUND);
+    assert_eq!(st_aq2, StatusCode::NOT_FOUND);
+    let (_, aj1) = fetch_json(&app, &format!("/api/v1/jobs/{alpha_j1}")).await;
+    let (_, aj2) = fetch_json(&app, &format!("/api/v1/jobs/{alpha_j2}")).await;
+    assert_eq!(aj1["job"]["state"], "cancelled");
+    assert_eq!(aj2["job"]["state"], "cancelled");
+
+    // Beta's queued deploy is untouched and runs to succeeded once JobRunner starts.
+    let (st_bq1, bq1_view) = fetch_json(&app, &format!("/api/v1/deployments/{beta_q1}")).await;
+    assert_eq!(st_bq1, StatusCode::OK);
+    assert_eq!(bq1_view["deployment"]["state"], "queued");
+
+    let shutdown = CancellationToken::new();
+    let handle = jobs.spawn(shutdown.clone());
+
+    for _ in 0..60 {
+        let (_, bj1) = fetch_json(&app, &format!("/api/v1/jobs/{beta_j1}")).await;
+        if bj1["job"]["state"] == "succeeded" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (_, bq1_done) = fetch_json(&app, &format!("/api/v1/deployments/{beta_q1}")).await;
+    assert_eq!(bq1_done["deployment"]["state"], "succeeded");
+
+    // Succeeded deployment cannot be deleted (preserves rollback history -> 409 Conflict).
+    let del_succeeded = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::DELETE,
+            &format!("/api/v1/deployments/{beta_q1}"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(del_succeeded.status(), StatusCode::CONFLICT);
+
+    // None of the cancelled/deleted alpha deployments were activated on the agent.
+    assert_eq!(agent.activated_releases().len(), 1);
+
+    shutdown.cancel();
+    let _ = handle.await;
+}

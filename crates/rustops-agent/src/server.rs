@@ -257,7 +257,7 @@ async fn process_request(
 
     let result = match tokio::time::timeout(
         Duration::from_secs(u64::from(timeout_secs)),
-        dispatch_operation(req.operation, policy, ops, started_at),
+        dispatch_operation(&req.request_id, req.operation, policy, ops, started_at),
     )
     .await
     {
@@ -275,7 +275,38 @@ async fn process_request(
     }
 }
 
+struct ActiveOpGuard {
+    ops: Arc<OperationRegistry>,
+    op_id: String,
+}
+
+impl Drop for ActiveOpGuard {
+    fn drop(&mut self) {
+        self.ops.remove(&self.op_id);
+    }
+}
+
+fn track_cancellable_op(
+    ops: &Arc<OperationRegistry>,
+    request_id: &str,
+    label: &str,
+) -> (Option<ActiveOpGuard>, Option<CancellationToken>) {
+    let id = request_id.trim();
+    if id.is_empty() {
+        return (None, None);
+    }
+    let tok = ops.register_running(id, Some(label.to_owned()));
+    (
+        Some(ActiveOpGuard {
+            ops: Arc::clone(ops),
+            op_id: id.to_owned(),
+        }),
+        Some(tok),
+    )
+}
+
 async fn dispatch_operation(
+    request_id: &str,
     op: AgentOperation,
     policy: &Arc<RwLock<PolicyEngine>>,
     ops: &Arc<OperationRegistry>,
@@ -416,6 +447,11 @@ async fn dispatch_operation(
             let sqlite_ref = sqlite_volume
                 .as_ref()
                 .map(|(v, m)| (v.as_str(), m.as_str()));
+            let (_op_guard, cancel_tok) = track_cancellable_op(
+                ops,
+                request_id,
+                &format!("staging release {project_slug}/{release_id}"),
+            );
             let staged = deploy::stage_release(
                 &engine,
                 deploy::StageReleaseRequest {
@@ -436,6 +472,7 @@ async fn dispatch_operation(
                     stack_alias: stack_alias.as_deref(),
                     shared_network_expose_alias,
                 },
+                cancel_tok.as_ref(),
             )
             .await?;
             Ok(AgentResponse::ReleaseStaged {
@@ -781,6 +818,11 @@ async fn dispatch_operation(
                 let guard = policy.read().expect("policy lock poisoned");
                 guard.clone()
             };
+            let (_op_guard, cancel_tok) = track_cancellable_op(
+                ops,
+                request_id,
+                &format!("activating release {project_slug}/{release_id}"),
+            );
             let activated = deploy::activate_release(
                 &engine,
                 deploy::ActivateReleaseRequest {
@@ -792,6 +834,7 @@ async fn dispatch_operation(
                     compose_file: compose_file.as_deref(),
                     registry_auths: &registry_auths,
                 },
+                cancel_tok.as_ref(),
             )
             .await?;
             Ok(AgentResponse::ReleaseActivated {

@@ -3,8 +3,11 @@
   import {
     ApiClientError,
     bulkSetProjectSecrets,
+    cancelDeployment,
+    clearQueuedDeployments,
     createDomain,
     createProject,
+    deleteDeployment,
     deleteDomain,
     deleteProject,
     deleteProjectSecret,
@@ -423,6 +426,86 @@
       };
     } finally {
       deploying = false;
+    }
+  }
+
+  let cancellingDeployIds = $state<Record<string, boolean>>({});
+  let deletingDeployIds = $state<Record<string, boolean>>({});
+  let clearingProjectQueued = $state(false);
+  let projectQueuedCount = $derived(
+    detail ? detail.deployments.filter((d) => d.state === 'queued').length : 0,
+  );
+
+  function isDeployCancellable(state: string): boolean {
+    return state === 'queued' || state === 'cloning' || state === 'staging' || state === 'activating';
+  }
+
+  function isDeployDeletable(state: string): boolean {
+    return state === 'queued' || state === 'cancelled' || state === 'failed' || state === 'rolled_back';
+  }
+
+  async function handleCancelDeployment(deploymentId: string) {
+    if (!selectedSlug || cancellingDeployIds[deploymentId]) return;
+    cancellingDeployIds = { ...cancellingDeployIds, [deploymentId]: true };
+    feedback = null;
+    try {
+      await cancelDeployment(deploymentId);
+      feedback = { kind: 'ok', text: `Deployment ${deploymentId} cancelled.` };
+      await openProject(selectedSlug, true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to cancel deployment.',
+      };
+    } finally {
+      const next = { ...cancellingDeployIds };
+      delete next[deploymentId];
+      cancellingDeployIds = next;
+    }
+  }
+
+  async function handleDeleteDeployment(deploymentId: string) {
+    if (!selectedSlug || deletingDeployIds[deploymentId]) return;
+    deletingDeployIds = { ...deletingDeployIds, [deploymentId]: true };
+    feedback = null;
+    try {
+      await deleteDeployment(deploymentId);
+      if (expandedLogId === deploymentId) expandedLogId = null;
+      feedback = { kind: 'ok', text: `Deployment ${deploymentId} removed.` };
+      await openProject(selectedSlug, true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to remove deployment.',
+      };
+    } finally {
+      const next = { ...deletingDeployIds };
+      delete next[deploymentId];
+      deletingDeployIds = next;
+    }
+  }
+
+  async function handleClearProjectQueued() {
+    if (!selectedSlug || !detail || clearingProjectQueued || projectQueuedCount === 0) return;
+    clearingProjectQueued = true;
+    feedback = null;
+    try {
+      const res = await clearQueuedDeployments(detail.project.id);
+      feedback = {
+        kind: 'ok',
+        text:
+          res.cleared === 0
+            ? 'No queued deployments to clear.'
+            : `Cleared ${res.cleared} queued ${res.cleared === 1 ? 'deployment' : 'deployments'}.`,
+      };
+      await openProject(selectedSlug, true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to clear queued deployments.',
+      };
+    } finally {
+      clearingProjectQueued = false;
     }
   }
 
@@ -1053,6 +1136,22 @@
           </div>
         {:else}
           <div class="space-y-3">
+            {#if projectQueuedCount > 0}
+              <div class="flex items-center justify-between gap-3 rounded-md border px-3.5 py-2.5 text-xs" style="background-color: var(--surface-elevated);">
+                <span class="tabular-nums" style="color: var(--muted);">
+                  {projectQueuedCount} queued {projectQueuedCount === 1 ? 'deployment' : 'deployments'} waiting in queue.
+                </span>
+                <button
+                  type="button"
+                  class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                  style="border-color: var(--err-border); color: var(--err);"
+                  disabled={clearingProjectQueued}
+                  onclick={handleClearProjectQueued}
+                >
+                  {clearingProjectQueued ? 'Clearing…' : `Clear Queued (${projectQueuedCount})`}
+                </button>
+              </div>
+            {/if}
             {#each detail.deployments as dep (dep.id)}
               <article class="panel-card p-4 space-y-3">
                 <div class="flex flex-wrap items-center justify-between gap-3">
@@ -1078,6 +1177,28 @@
                   </div>
 
                   <div class="flex items-center gap-2">
+                    {#if isDeployCancellable(dep.state)}
+                      <button
+                        type="button"
+                        class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                        style="border-color: var(--warn-border); color: var(--warn);"
+                        disabled={Boolean(cancellingDeployIds[dep.id])}
+                        onclick={() => handleCancelDeployment(dep.id)}
+                      >
+                        {cancellingDeployIds[dep.id] ? 'Cancelling…' : 'Cancel'}
+                      </button>
+                    {/if}
+                    {#if isDeployDeletable(dep.state)}
+                      <button
+                        type="button"
+                        class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                        style="border-color: var(--err-border); color: var(--err);"
+                        disabled={Boolean(deletingDeployIds[dep.id])}
+                        onclick={() => handleDeleteDeployment(dep.id)}
+                      >
+                        {deletingDeployIds[dep.id] ? 'Removing…' : 'Remove'}
+                      </button>
+                    {/if}
                     {#if dep.build_log}
                       <button
                         type="button"

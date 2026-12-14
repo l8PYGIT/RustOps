@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::redact::redact_log_line;
 
@@ -14,6 +16,12 @@ const GIT_CLONE_TIMEOUT_SECS: u64 = 180;
 pub struct GitCloneResult {
     pub commit_sha: String,
     pub log: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitCloneError {
+    Cancelled,
+    Failed(String),
 }
 
 /// Validates a Git repository URL to block option injection (`--upload-pack`) and dangerous remote helpers (`ext::`).
@@ -72,15 +80,38 @@ pub async fn clone_repository(
     git_auth: Option<(&str, &str)>,
     target_dir: &Path,
 ) -> Result<GitCloneResult, String> {
-    let clean_url = validate_git_url(repo_url)?;
-    let clean_branch = validate_git_branch(branch)?;
+    clone_repository_cancellable(repo_url, branch, git_auth, target_dir, None)
+        .await
+        .map_err(|err| match err {
+            GitCloneError::Cancelled => "git clone cancelled".to_owned(),
+            GitCloneError::Failed(msg) => msg,
+        })
+}
+
+pub async fn clone_repository_cancellable(
+    repo_url: &str,
+    branch: &str,
+    git_auth: Option<(&str, &str)>,
+    target_dir: &Path,
+    cancel: Option<&CancellationToken>,
+) -> Result<GitCloneResult, GitCloneError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(GitCloneError::Cancelled);
+    }
+
+    let clean_url = validate_git_url(repo_url).map_err(GitCloneError::Failed)?;
+    let clean_branch = validate_git_branch(branch).map_err(GitCloneError::Failed)?;
 
     if target_dir.exists() {
         let _ = fs::remove_dir_all(target_dir);
     }
     if let Some(parent) = target_dir.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("failed creating staging dir '{}': {err}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|err| {
+            GitCloneError::Failed(format!(
+                "failed creating staging dir '{}': {err}",
+                parent.display()
+            ))
+        })?;
     }
 
     let mut cmd = Command::new("git");
@@ -119,22 +150,91 @@ pub async fn clone_repository(
         &clean_url,
         &target_dir.display().to_string(),
     ]);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
-    let out = tokio::time::timeout(Duration::from_secs(GIT_CLONE_TIMEOUT_SECS), cmd.output())
-        .await
-        .map_err(|_| format!("git clone timed out after {GIT_CLONE_TIMEOUT_SECS}s"))?
-        .map_err(|err| format!("failed executing git binary (is git installed?): {err}"))?;
+    let mut child = cmd.spawn().map_err(|err| {
+        GitCloneError::Failed(format!(
+            "failed executing git binary (is git installed?): {err}"
+        ))
+    })?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf).await;
+        }
+        buf
+    });
 
-    let stderr = redact_log_line(&String::from_utf8_lossy(&out.stderr), &extra_secrets);
-    let stdout = redact_log_line(&String::from_utf8_lossy(&out.stdout), &extra_secrets);
+    let timeout_sleep = tokio::time::sleep(Duration::from_secs(GIT_CLONE_TIMEOUT_SECS));
+    tokio::pin!(timeout_sleep);
 
-    if !out.status.success() {
+    let status = if let Some(tok) = cancel {
+        tokio::select! {
+            biased;
+            _ = tok.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                let _ = fs::remove_dir_all(target_dir);
+                return Err(GitCloneError::Cancelled);
+            }
+            _ = &mut timeout_sleep => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                let _ = fs::remove_dir_all(target_dir);
+                return Err(GitCloneError::Failed(format!(
+                    "git clone timed out after {GIT_CLONE_TIMEOUT_SECS}s"
+                )));
+            }
+            res = child.wait() => res.map_err(|err| {
+                GitCloneError::Failed(format!("failed waiting on git clone: {err}"))
+            })?,
+        }
+    } else {
+        tokio::select! {
+            _ = &mut timeout_sleep => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                let _ = fs::remove_dir_all(target_dir);
+                return Err(GitCloneError::Failed(format!(
+                    "git clone timed out after {GIT_CLONE_TIMEOUT_SECS}s"
+                )));
+            }
+            res = child.wait() => res.map_err(|err| {
+                GitCloneError::Failed(format!("failed waiting on git clone: {err}"))
+            })?,
+        }
+    };
+
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let stderr = redact_log_line(&String::from_utf8_lossy(&stderr_bytes), &extra_secrets);
+    let stdout = redact_log_line(&String::from_utf8_lossy(&stdout_bytes), &extra_secrets);
+
+    if !status.success() {
         let _ = fs::remove_dir_all(target_dir);
-        return Err(format!(
+        return Err(GitCloneError::Failed(format!(
             "git clone failed (exit {:?}): {}",
-            out.status.code(),
+            status.code(),
             stderr.trim()
-        ));
+        )));
     }
 
     let rev = Command::new("git")
@@ -147,7 +247,7 @@ pub async fn clone_repository(
         ])
         .output()
         .await
-        .map_err(|err| format!("failed reading git HEAD commit: {err}"))?;
+        .map_err(|err| GitCloneError::Failed(format!("failed reading git HEAD commit: {err}")))?;
 
     let commit_sha = if rev.status.success() {
         String::from_utf8_lossy(&rev.stdout).trim().to_owned()

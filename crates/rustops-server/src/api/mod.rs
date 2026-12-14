@@ -103,6 +103,10 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, "not_found", message, request_id)
     }
 
+    pub fn conflict(request_id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "conflict", message, request_id)
+    }
+
     pub fn too_many_requests(
         request_id: impl Into<String>,
         message: impl Into<String>,
@@ -340,7 +344,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(deploy::scan_project_secrets),
         )
         .route("/api/v1/deployments", get(deploy::list_deployments))
-        .route("/api/v1/deployments/{id}", get(deploy::get_deployment))
+        .route(
+            "/api/v1/deployments/clear-queued",
+            post(deploy::clear_queued_deployments),
+        )
+        .route(
+            "/api/v1/deployments/{id}",
+            get(deploy::get_deployment).delete(deploy::delete_deployment),
+        )
+        .route(
+            "/api/v1/deployments/{id}/cancel",
+            post(deploy::cancel_deployment),
+        )
         .route(
             "/api/v1/deployments/{id}/rollback",
             post(deploy::rollback_deployment),

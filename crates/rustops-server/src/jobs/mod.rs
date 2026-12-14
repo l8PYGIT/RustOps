@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
-use rustops_protocol::{JobState, RpcError};
+use rustops_protocol::{AgentOperation, JobState, PROTOCOL_VERSION, RpcError, RpcRequestEnvelope};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -22,10 +22,10 @@ use uuid::Uuid;
 use crate::agent_client::AgentClient;
 use crate::crypto::SecretsCipher;
 use crate::db::{
-    AuditRecord, AuditRepo, DbError, DbPools, JobRecord, JobRepo, NewAuditEntry, NewJob,
-    ReconcileOutcome, new_id,
+    AuditRecord, AuditRepo, DbError, DbPools, DeploymentRepo, JobRecord, JobRepo, NewAuditEntry,
+    NewJob, ReconcileOutcome, new_id,
 };
-use crate::events::{EVENT_AUDIT_CREATED, EVENT_JOB_UPDATED, EventBus};
+use crate::events::{EVENT_AUDIT_CREATED, EVENT_DEPLOYMENT_UPDATED, EVENT_JOB_UPDATED, EventBus};
 
 pub const LEASE_TTL_SECS: u64 = 30;
 pub const HEARTBEAT_INTERVAL_SECS: u64 = 10;
@@ -194,11 +194,53 @@ impl JobRunner {
                 .expect("active_tokens mutex poisoned");
             guard.get(job_id).cloned()
         };
+        let was_active_local = token.is_some();
         if let Some(tok) = token {
             tok.cancel();
         }
 
+        let existing = JobRepo::get_by_id(&self.db.reader, job_id).await?;
         let cancelled = JobRepo::cancel(&self.db.writer, job_id).await?;
+
+        // Best-effort abort any in-flight privileged agent operation (e.g. docker compose build)
+        // asynchronously so cancelling never blocks on a slow/unresponsive agent socket.
+        if was_active_local
+            || existing
+                .as_ref()
+                .is_some_and(|j| matches!(j.state, JobState::Leased | JobState::Running))
+        {
+            let agent = Arc::clone(&self.agent);
+            let op_id = job_id.to_owned();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    agent.call(RpcRequestEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: format!("cancel-{op_id}"),
+                        actor: "system".to_owned(),
+                        timeout_secs: Some(3),
+                        operation: AgentOperation::CancelOperation { op_id },
+                    }),
+                )
+                .await;
+            });
+        }
+
+        // Keep linked deployment row in sync when a deploy job is cancelled from /jobs or /deployments.
+        if let Some(job) = existing.as_ref()
+            && job.kind == "project.deploy"
+            && let Some(dep_id) = job
+                .payload_json
+                .get("deployment_id")
+                .and_then(|v| v.as_str())
+            && DeploymentRepo::cancel(&self.db.writer, dep_id, "Cancelled by operator", None)
+                .await?
+            && let Some(dep) = DeploymentRepo::get_by_id(&self.db.reader, dep_id).await?
+            && let Ok(val) = serde_json::to_value(&dep)
+        {
+            self.events.publish(EVENT_DEPLOYMENT_UPDATED, val);
+        }
+
         if cancelled && let Some(updated) = JobRepo::get_by_id(&self.db.reader, job_id).await? {
             self.publish_job_updated(&updated);
         }

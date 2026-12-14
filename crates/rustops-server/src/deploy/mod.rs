@@ -9,6 +9,7 @@ pub use env_resolver::{
     resolve_project_env_pure, resolve_project_environment_from_db,
 };
 pub use git::{
-    GitCloneResult, clone_repository, remote_head_sha, validate_git_branch, validate_git_url,
+    GitCloneError, GitCloneResult, clone_repository, clone_repository_cancellable, remote_head_sha,
+    validate_git_branch, validate_git_url,
 };
 pub use secret_scan::{SecretFinding, scan_directory_for_secrets};

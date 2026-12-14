@@ -415,6 +415,54 @@ impl JobRepo {
         Ok(res.rows_affected() > 0)
     }
 
+    pub async fn find_active_for_deployment(
+        pool: &SqlitePool,
+        deployment_id: &str,
+    ) -> Result<Option<JobRecord>, DbError> {
+        let direct_sql = format!(
+            "SELECT {JOB_COLUMNS} FROM jobs
+             WHERE kind = 'project.deploy'
+               AND state IN ('queued', 'leased', 'running')
+               AND json_extract(payload_json, '$.deployment_id') = ?1
+             ORDER BY created_at DESC
+             LIMIT 1"
+        );
+        if let Some(row) = sqlx::query_as::<_, JobRow>(&direct_sql)
+            .bind(deployment_id)
+            .fetch_optional(pool)
+            .await?
+        {
+            return Ok(Some(JobRecord::try_from(row)?));
+        }
+
+        let stack_sql = format!(
+            "SELECT {JOB_COLUMNS} FROM jobs
+             WHERE kind = 'stack.deploy'
+               AND state IN ('queued', 'leased', 'running')
+             ORDER BY created_at DESC"
+        );
+        let stack_rows = sqlx::query_as::<_, JobRow>(&stack_sql)
+            .fetch_all(pool)
+            .await?;
+        for row in stack_rows {
+            let job = JobRecord::try_from(row)?;
+            let matches_step = job
+                .result_json
+                .as_ref()
+                .and_then(|v| v.get("steps"))
+                .and_then(|s| s.as_array())
+                .is_some_and(|steps| {
+                    steps.iter().any(|step| {
+                        step.get("deployment_id").and_then(|id| id.as_str()) == Some(deployment_id)
+                    })
+                });
+            if matches_step {
+                return Ok(Some(job));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn find_orphaned_active(
         pool: &SqlitePool,
         now: DateTime<Utc>,

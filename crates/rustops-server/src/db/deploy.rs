@@ -228,6 +228,7 @@ impl DeploymentRepo {
                 build_log = COALESCE(?8, build_log),
                 finished_at = COALESCE(?9, finished_at)
             WHERE id = ?1
+              AND state != 'cancelled'
             "#,
         )
         .bind(deployment_id)
@@ -322,6 +323,76 @@ impl DeploymentRepo {
         .bind(limit.clamp(1, 100))
         .fetch_all(pool)
         .await?;
+        rows.into_iter().map(row_to_deployment).collect()
+    }
+
+    pub async fn cancel(
+        pool: &SqlitePool,
+        deployment_id: &str,
+        reason: &str,
+        build_log: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let now = now_rfc3339();
+        let res = sqlx::query(
+            r#"
+            UPDATE deployments
+            SET state = 'cancelled',
+                error_message = COALESCE(error_message, ?2),
+                build_log = COALESCE(?3, build_log),
+                finished_at = COALESCE(finished_at, ?4)
+            WHERE id = ?1
+              AND state IN ('queued', 'cloning', 'staging', 'activating')
+            "#,
+        )
+        .bind(deployment_id)
+        .bind(reason)
+        .bind(build_log)
+        .bind(&now)
+        .execute(pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_by_id(pool: &SqlitePool, deployment_id: &str) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM deployments WHERE id = ?1")
+            .bind(deployment_id)
+            .execute(pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_queued(
+        pool: &SqlitePool,
+        project_id: Option<&str>,
+    ) -> Result<Vec<DeploymentRecord>, DbError> {
+        let rows = if let Some(pid) = project_id {
+            sqlx::query(
+                r#"
+                SELECT id, project_id, release_id, commit_sha, artifact_digest, release_path,
+                       previous_release_id, state, health_result, error_message, build_log,
+                       created_by, created_at, finished_at
+                FROM deployments
+                WHERE state = 'queued' AND project_id = ?1
+                ORDER BY created_at ASC
+                "#,
+            )
+            .bind(pid)
+            .fetch_all(pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT id, project_id, release_id, commit_sha, artifact_digest, release_path,
+                       previous_release_id, state, health_result, error_message, build_log,
+                       created_by, created_at, finished_at
+                FROM deployments
+                WHERE state = 'queued'
+                ORDER BY created_at ASC
+                "#,
+            )
+            .fetch_all(pool)
+            .await?
+        };
         rows.into_iter().map(row_to_deployment).collect()
     }
 }

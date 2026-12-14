@@ -11,10 +11,11 @@ use serde_json::json;
 use crate::api::{ApiError, AppState, RequestId, publish_audit_event};
 use crate::auth::Actor;
 use crate::db::{
-    AuditRepo, DeploymentRepo, NewAuditEntry, NewDeployment, NewJob, ProjectRepo, SecretRepo,
-    new_id,
+    AuditRepo, DeploymentRepo, JobRepo, NewAuditEntry, NewDeployment, NewJob, ProjectRepo,
+    SecretRepo, new_id,
 };
 use crate::deploy::scan_directory_for_secrets;
+use crate::events::EVENT_DEPLOYMENT_UPDATED;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct TriggerDeployRequest {
@@ -169,6 +170,249 @@ pub async fn get_deployment(
         .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
         .ok_or_else(|| ApiError::not_found(&request_id, format!("deployment '{id}' not found")))?;
     Ok(Json(json!({ "deployment": dep })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ClearQueuedDeploymentsRequest {
+    pub project_id: Option<String>,
+}
+
+pub async fn cancel_deployment(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let dep = DeploymentRepo::get_by_id(&state.db.reader, &id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| ApiError::not_found(&request_id, format!("deployment '{id}' not found")))?;
+
+    if !matches!(
+        dep.state.as_str(),
+        "queued" | "cloning" | "staging" | "activating"
+    ) {
+        return Err(ApiError::conflict(
+            &request_id,
+            format!(
+                "deployment '{id}' is already in terminal state '{}'",
+                dep.state
+            ),
+        ));
+    }
+
+    let mut cancelled_job_id: Option<String> = None;
+    if let Some(job) = JobRepo::find_active_for_deployment(&state.db.reader, &dep.id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+    {
+        let _ = state.jobs.cancel_job(&job.id).await.map_err(|err| {
+            ApiError::internal(&request_id, format!("failed cancelling deploy job: {err}"))
+        })?;
+        cancelled_job_id = Some(job.id);
+    }
+
+    let _ = DeploymentRepo::cancel(&state.db.writer, &dep.id, "Cancelled by operator", None)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+
+    let updated = DeploymentRepo::get_by_id(&state.db.reader, &dep.id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .unwrap_or(dep);
+
+    if let Ok(val) = serde_json::to_value(&updated) {
+        state.events.publish(EVENT_DEPLOYMENT_UPDATED, val);
+    }
+
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "deployment.cancel".to_owned(),
+            target_type: Some("deployment".to_owned()),
+            target_id: Some(updated.id.clone()),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({
+                "project_id": updated.project_id,
+                "cancelled_job_id": cancelled_job_id,
+                "state": updated.state,
+            }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok(Json(json!({
+        "deployment": updated,
+        "cancelled_job_id": cancelled_job_id,
+    })))
+}
+
+pub async fn delete_deployment(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let dep = DeploymentRepo::get_by_id(&state.db.reader, &id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| ApiError::not_found(&request_id, format!("deployment '{id}' not found")))?;
+
+    if matches!(dep.state.as_str(), "cloning" | "staging" | "activating") {
+        return Err(ApiError::conflict(
+            &request_id,
+            format!(
+                "deployment '{id}' is currently '{}'; cancel it before deleting",
+                dep.state
+            ),
+        ));
+    }
+
+    if dep.state == "succeeded" {
+        return Err(ApiError::conflict(
+            &request_id,
+            "succeeded release records are preserved for rollback history and cannot be deleted",
+        ));
+    }
+
+    let mut cancelled_job_id: Option<String> = None;
+    if dep.state == "queued"
+        && let Some(job) = JobRepo::find_active_for_deployment(&state.db.reader, &dep.id)
+            .await
+            .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+    {
+        let _ = state.jobs.cancel_job(&job.id).await.map_err(|err| {
+            ApiError::internal(&request_id, format!("failed cancelling queued job: {err}"))
+        })?;
+        cancelled_job_id = Some(job.id);
+    }
+
+    let deleted = DeploymentRepo::delete_by_id(&state.db.writer, &dep.id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+
+    state.events.publish(
+        EVENT_DEPLOYMENT_UPDATED,
+        json!({
+            "id": dep.id,
+            "project_id": dep.project_id,
+            "deleted": true,
+        }),
+    );
+
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "deployment.delete".to_owned(),
+            target_type: Some("deployment".to_owned()),
+            target_id: Some(dep.id.clone()),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({
+                "project_id": dep.project_id,
+                "previous_state": dep.state,
+                "cancelled_job_id": cancelled_job_id,
+            }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok(Json(json!({
+        "deleted": deleted,
+        "deployment_id": dep.id,
+        "cancelled_job_id": cancelled_job_id,
+    })))
+}
+
+pub async fn clear_queued_deployments(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    payload: Option<Json<ClearQueuedDeploymentsRequest>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let req = payload.map(|Json(p)| p).unwrap_or_default();
+    let resolved_project_id = if let Some(ref key) = req
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let project = ProjectRepo::get_by_id_or_slug(&state.db.reader, key)
+            .await
+            .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+            .ok_or_else(|| {
+                ApiError::not_found(&request_id, format!("project '{key}' not found"))
+            })?;
+        Some(project.id)
+    } else {
+        None
+    };
+
+    let queued = DeploymentRepo::list_queued(&state.db.reader, resolved_project_id.as_deref())
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+
+    let mut cleared_ids = Vec::with_capacity(queued.len());
+    for dep in queued {
+        if let Some(job) = JobRepo::find_active_for_deployment(&state.db.reader, &dep.id)
+            .await
+            .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        {
+            let _ = state.jobs.cancel_job(&job.id).await;
+        }
+        if DeploymentRepo::delete_by_id(&state.db.writer, &dep.id)
+            .await
+            .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        {
+            cleared_ids.push(dep.id.clone());
+            state.events.publish(
+                EVENT_DEPLOYMENT_UPDATED,
+                json!({
+                    "id": dep.id,
+                    "project_id": dep.project_id,
+                    "deleted": true,
+                }),
+            );
+        }
+    }
+
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "deployment.clear_queued".to_owned(),
+            target_type: Some("deployment".to_owned()),
+            target_id: resolved_project_id.clone(),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({
+                "project_id": resolved_project_id,
+                "cleared": cleared_ids.len(),
+                "deployment_ids": cleared_ids,
+            }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok(Json(json!({
+        "cleared": cleared_ids.len(),
+        "deployment_ids": cleared_ids,
+    })))
 }
 
 pub async fn rollback_deployment(

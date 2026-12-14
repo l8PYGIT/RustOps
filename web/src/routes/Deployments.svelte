@@ -2,6 +2,9 @@
   import { onMount } from 'svelte';
   import {
     ApiClientError,
+    cancelDeployment,
+    clearQueuedDeployments,
+    deleteDeployment,
     formatTimestamp,
     isAbortError,
     listDeployments,
@@ -28,7 +31,12 @@
   let errorMessage = $state<string | null>(null);
   let feedback = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
   let deploying = $state(false);
+  let clearingQueued = $state(false);
+  let cancellingIds = $state<Record<string, boolean>>({});
+  let deletingIds = $state<Record<string, boolean>>({});
   let expandedLogId = $state<string | null>(null);
+
+  let queuedCount = $derived(deployments.filter((d) => d.state === 'queued').length);
 
   let activeController: AbortController | null = null;
   let loadSeq = 0;
@@ -99,6 +107,79 @@
     }
   }
 
+  function isCancellable(state: string): boolean {
+    return state === 'queued' || state === 'cloning' || state === 'staging' || state === 'activating';
+  }
+
+  function isDeletable(state: string): boolean {
+    return state === 'queued' || state === 'cancelled' || state === 'failed' || state === 'rolled_back';
+  }
+
+  async function handleCancel(id: string) {
+    if (cancellingIds[id]) return;
+    cancellingIds = { ...cancellingIds, [id]: true };
+    feedback = null;
+    try {
+      await cancelDeployment(id);
+      feedback = { kind: 'ok', text: `Deployment ${id} cancelled.` };
+      await loadAll(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : `Failed to cancel deployment ${id}.`,
+      };
+    } finally {
+      const next = { ...cancellingIds };
+      delete next[id];
+      cancellingIds = next;
+    }
+  }
+
+  async function handleDelete(id: string) {
+    if (deletingIds[id]) return;
+    deletingIds = { ...deletingIds, [id]: true };
+    feedback = null;
+    try {
+      await deleteDeployment(id);
+      if (expandedLogId === id) expandedLogId = null;
+      feedback = { kind: 'ok', text: `Deployment ${id} removed.` };
+      await loadAll(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : `Failed to delete deployment ${id}.`,
+      };
+    } finally {
+      const next = { ...deletingIds };
+      delete next[id];
+      deletingIds = next;
+    }
+  }
+
+  async function handleClearQueued() {
+    if (clearingQueued || queuedCount === 0) return;
+    clearingQueued = true;
+    feedback = null;
+    try {
+      const res = await clearQueuedDeployments();
+      feedback = {
+        kind: 'ok',
+        text:
+          res.cleared === 0
+            ? 'No queued deployments to clear.'
+            : `Cleared ${res.cleared} queued ${res.cleared === 1 ? 'deployment' : 'deployments'}.`,
+      };
+      await loadAll(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to clear queued deployments.',
+      };
+    } finally {
+      clearingQueued = false;
+    }
+  }
+
   function stateStyle(state: string): string {
     if (state === 'succeeded') {
       return 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);';
@@ -151,6 +232,17 @@
           disabled={deploying}
         >
           {deploying ? 'Deploying…' : 'Deploy Project'}
+        </button>
+      {/if}
+      {#if queuedCount > 0}
+        <button
+          type="button"
+          class="btn-secondary rounded-md px-3 py-2 text-xs font-medium tabular-nums disabled:opacity-60"
+          style="border-color: var(--err-border); color: var(--err);"
+          onclick={handleClearQueued}
+          disabled={clearingQueued}
+        >
+          {clearingQueued ? 'Clearing…' : `Clear Queued (${queuedCount})`}
         </button>
       {/if}
       <button
@@ -233,6 +325,28 @@
                   {formatTimestamp(dep.created_at)}
                 </td>
                 <td class="py-3 px-4 whitespace-nowrap text-right space-x-1.5">
+                  {#if isCancellable(dep.state)}
+                    <button
+                      type="button"
+                      class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                      style="border-color: var(--warn-border); color: var(--warn);"
+                      disabled={Boolean(cancellingIds[dep.id])}
+                      onclick={() => handleCancel(dep.id)}
+                    >
+                      {cancellingIds[dep.id] ? 'Cancelling…' : 'Cancel'}
+                    </button>
+                  {/if}
+                  {#if isDeletable(dep.state)}
+                    <button
+                      type="button"
+                      class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                      style="border-color: var(--err-border); color: var(--err);"
+                      disabled={Boolean(deletingIds[dep.id])}
+                      onclick={() => handleDelete(dep.id)}
+                    >
+                      {deletingIds[dep.id] ? 'Removing…' : 'Remove'}
+                    </button>
+                  {/if}
                   {#if dep.build_log}
                     <button
                       type="button"
@@ -250,7 +364,7 @@
                     >
                       Rollback
                     </button>
-                  {:else if !dep.build_log}
+                  {:else if !dep.build_log && !isCancellable(dep.state) && !isDeletable(dep.state)}
                     <span class="text-xs" style="color: var(--muted);">—</span>
                   {/if}
                 </td>

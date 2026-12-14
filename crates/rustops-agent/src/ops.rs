@@ -27,12 +27,29 @@ impl OperationRegistry {
         op_id: impl Into<String>,
         progress_message: Option<String>,
     ) -> CancellationToken {
+        self.register_with_state(op_id, OperationState::Pending, progress_message)
+    }
+
+    pub fn register_running(
+        &self,
+        op_id: impl Into<String>,
+        progress_message: Option<String>,
+    ) -> CancellationToken {
+        self.register_with_state(op_id, OperationState::Running, progress_message)
+    }
+
+    fn register_with_state(
+        &self,
+        op_id: impl Into<String>,
+        state: OperationState,
+        progress_message: Option<String>,
+    ) -> CancellationToken {
         let op_id = op_id.into();
         let token = CancellationToken::new();
         let entry = OperationEntry {
             status: OperationStatusView {
                 op_id: op_id.clone(),
-                state: OperationState::Pending,
+                state,
                 progress_message,
                 finished_result: None,
             },
@@ -41,6 +58,11 @@ impl OperationRegistry {
         let mut guard = self.entries.write().expect("operation registry poisoned");
         guard.insert(op_id, entry);
         token
+    }
+
+    pub fn remove(&self, op_id: &str) {
+        let mut guard = self.entries.write().expect("operation registry poisoned");
+        guard.remove(op_id);
     }
 
     pub fn get_status(&self, op_id: &str) -> Result<OperationStatusView, RpcError> {
@@ -56,28 +78,50 @@ impl OperationRegistry {
 
     pub fn cancel(&self, op_id: &str) -> AgentResponse {
         let mut guard = self.entries.write().expect("operation registry poisoned");
-        let Some(entry) = guard.get_mut(op_id) else {
-            return AgentResponse::CancelAck {
-                op_id: op_id.to_owned(),
-                cancelled: false,
-            };
-        };
+        let child_prefix = format!("{op_id}:");
+        let mut cancelled_any = false;
 
-        if matches!(
-            entry.status.state,
-            OperationState::Succeeded | OperationState::Failed | OperationState::Cancelled
-        ) {
-            return AgentResponse::CancelAck {
-                op_id: op_id.to_owned(),
-                cancelled: false,
-            };
+        for (key, entry) in guard.iter_mut() {
+            if key != op_id && !key.starts_with(&child_prefix) {
+                continue;
+            }
+            if matches!(
+                entry.status.state,
+                OperationState::Succeeded | OperationState::Failed | OperationState::Cancelled
+            ) {
+                continue;
+            }
+            entry.cancel_token.cancel();
+            entry.status.state = OperationState::Cancelled;
+            cancelled_any = true;
         }
 
-        entry.cancel_token.cancel();
-        entry.status.state = OperationState::Cancelled;
         AgentResponse::CancelAck {
             op_id: op_id.to_owned(),
-            cancelled: true,
+            cancelled: cancelled_any,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_matches_exact_and_prefixed_stack_member_ops() {
+        let reg = OperationRegistry::new();
+        let child_tok = reg.register_running("job-1:api", Some("activating".to_owned()));
+        let other_tok = reg.register_running("job-2:api", Some("activating".to_owned()));
+
+        let ack = reg.cancel("job-1");
+        assert!(matches!(
+            ack,
+            AgentResponse::CancelAck {
+                cancelled: true,
+                ..
+            }
+        ));
+        assert!(child_tok.is_cancelled());
+        assert!(!other_tok.is_cancelled());
     }
 }

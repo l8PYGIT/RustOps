@@ -26,8 +26,8 @@ use crate::db::{
     SecretRepo, UpsertDomain, new_id,
 };
 use crate::deploy::{
-    clone_repository, compute_env_fingerprint, resolve_project_environment_from_db,
-    scan_directory_for_secrets,
+    GitCloneError, clone_repository_cancellable, compute_env_fingerprint,
+    resolve_project_environment_from_db, scan_directory_for_secrets,
 };
 use crate::events::{EVENT_AUDIT_CREATED, EVENT_DEPLOYMENT_UPDATED, EventBus};
 use crate::jobs::JobRunnerError;
@@ -115,6 +115,10 @@ pub async fn execute_deploy_payload(
     payload: DeployJobPayload,
     cancel: &CancellationToken,
 ) -> Result<serde_json::Value, JobRunnerError> {
+    if cancel.is_cancelled() {
+        return cancel_deploy(db, events, &payload.deployment_id, None).await;
+    }
+
     let project = ProjectRepo::get_by_id_or_slug(&db.reader, &payload.project_id)
         .await?
         .ok_or_else(|| {
@@ -206,7 +210,15 @@ pub async fn execute_deploy_payload(
         let git_auth_ref = resolved_git_auth
             .as_ref()
             .map(|(u, t)| (u.as_str(), t.as_str()));
-        match clone_repository(repo_url, branch, git_auth_ref, &staging_dir).await {
+        match clone_repository_cancellable(
+            repo_url,
+            branch,
+            git_auth_ref,
+            &staging_dir,
+            Some(cancel),
+        )
+        .await
+        {
             Ok(cloned) => {
                 resolved_commit = Some(cloned.commit_sha.clone());
                 combined_logs.push(cloned.log);
@@ -225,7 +237,12 @@ pub async fn execute_deploy_payload(
                 publish_deployment(db, events, &payload.deployment_id).await;
                 staging_dir.display().to_string()
             }
-            Err(err) => {
+            Err(GitCloneError::Cancelled) => {
+                combined_logs.push("[git] CANCELLED by operator".to_owned());
+                let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+                return cancel_deploy(db, events, &payload.deployment_id, Some(&safe_log)).await;
+            }
+            Err(GitCloneError::Failed(err)) => {
                 let safe_err = redact_log_line(&err, &secret_values);
                 combined_logs.push(format!("[git] ERROR: {safe_err}"));
                 return fail_deploy(
@@ -272,7 +289,9 @@ pub async fn execute_deploy_payload(
     }
 
     if cancel.is_cancelled() {
-        return Err(JobRunnerError::Cancelled);
+        combined_logs.push("[deploy] CANCELLED by operator".to_owned());
+        let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+        return cancel_deploy(db, events, &payload.deployment_id, Some(&safe_log)).await;
     }
 
     // 2b. Load & validate optional repository `rustops.toml` manifest (untrusted repo input;
@@ -751,8 +770,15 @@ pub async fn execute_deploy_payload(
         })
         .map(ToOwned::to_owned);
 
-    let stage_resp = agent
-        .call(RpcRequestEnvelope {
+    if cancel.is_cancelled() {
+        combined_logs.push("[stage] CANCELLED by operator".to_owned());
+        let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+        return cancel_deploy(db, events, &payload.deployment_id, Some(&safe_log)).await;
+    }
+
+    let stage_resp = match call_agent_cancellable(
+        agent,
+        RpcRequestEnvelope {
             version: PROTOCOL_VERSION,
             request_id: job_id.to_owned(),
             actor: actor.to_owned(),
@@ -775,8 +801,19 @@ pub async fn execute_deploy_payload(
                 stack_alias: effective_stack_alias,
                 shared_network_expose_alias,
             },
-        })
-        .await;
+        },
+        cancel,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(JobRunnerError::Cancelled) => {
+            combined_logs.push("[stage] CANCELLED by operator".to_owned());
+            let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+            return cancel_deploy(db, events, &payload.deployment_id, Some(&safe_log)).await;
+        }
+        Err(err) => return Err(err),
+    };
 
     let (release_path, artifact_digest, detected_runtime) = match stage_resp {
         Ok(AgentResponse::ReleaseStaged {
@@ -843,8 +880,15 @@ pub async fn execute_deploy_payload(
         ));
     }
 
-    match agent
-        .call(RpcRequestEnvelope {
+    if cancel.is_cancelled() {
+        combined_logs.push("[activate] CANCELLED by operator".to_owned());
+        let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+        return cancel_deploy(db, events, &payload.deployment_id, Some(&safe_log)).await;
+    }
+
+    let activate_resp = match call_agent_cancellable(
+        agent,
+        RpcRequestEnvelope {
             version: PROTOCOL_VERSION,
             request_id: job_id.to_owned(),
             actor: actor.to_owned(),
@@ -858,9 +902,21 @@ pub async fn execute_deploy_payload(
                 compose_file: effective_compose.clone(),
                 registry_auths: registry_auths.clone(),
             },
-        })
-        .await
+        },
+        cancel,
+    )
+    .await
     {
+        Ok(res) => res,
+        Err(JobRunnerError::Cancelled) => {
+            combined_logs.push("[activate] CANCELLED by operator".to_owned());
+            let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+            return cancel_deploy(db, events, &payload.deployment_id, Some(&safe_log)).await;
+        }
+        Err(err) => return Err(err),
+    };
+
+    match activate_resp {
         Ok(AgentResponse::ReleaseActivated { runtime_log, .. }) => {
             if let Some(log) = runtime_log {
                 combined_logs.push(redact_log_line(&log, &secret_values));
@@ -892,9 +948,15 @@ pub async fn execute_deploy_payload(
 
     // 3b. Optional post-activate database migration command inside the primary app container.
     if let Some(migrate_cmd) = effective_migrate_command.as_deref() {
+        if cancel.is_cancelled() {
+            combined_logs.push("[migrate] CANCELLED by operator".to_owned());
+            let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+            return cancel_deploy(db, events, &payload.deployment_id, Some(&safe_log)).await;
+        }
         combined_logs.push(format!("[migrate] running: {migrate_cmd}"));
-        let mig_resp = agent
-            .call(RpcRequestEnvelope {
+        let mig_resp = match call_agent_cancellable(
+            agent,
+            RpcRequestEnvelope {
                 version: PROTOCOL_VERSION,
                 request_id: job_id.to_owned(),
                 actor: actor.to_owned(),
@@ -905,8 +967,19 @@ pub async fn execute_deploy_payload(
                     command: migrate_cmd.to_owned(),
                     timeout_secs: Some(150),
                 },
-            })
-            .await;
+            },
+            cancel,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(JobRunnerError::Cancelled) => {
+                combined_logs.push("[migrate] CANCELLED by operator".to_owned());
+                let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+                return cancel_deploy(db, events, &payload.deployment_id, Some(&safe_log)).await;
+            }
+            Err(err) => return Err(err),
+        };
         match mig_resp {
             Ok(AgentResponse::ProjectCommandResult {
                 exit_code,
@@ -1010,7 +1083,9 @@ pub async fn execute_deploy_payload(
         // after 3 attempts on deterministic unhealthy responses.
         let (healthy, detail) = loop {
             if cancel.is_cancelled() {
-                return Err(JobRunnerError::Cancelled);
+                combined_logs.push("[healthcheck] CANCELLED by operator".to_owned());
+                let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+                return cancel_deploy(db, events, &payload.deployment_id, Some(&safe_log)).await;
             }
             attempt = attempt.saturating_add(1);
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1538,6 +1613,56 @@ fn is_transient_healthcheck_failure(detail: &str) -> bool {
         || lower.contains("http status 503")
         || lower.contains("timed out")
         || lower.contains("status: starting")
+}
+
+async fn call_agent_cancellable(
+    agent: &dyn AgentClient,
+    req: RpcRequestEnvelope,
+    cancel: &CancellationToken,
+) -> Result<Result<AgentResponse, RpcError>, JobRunnerError> {
+    if cancel.is_cancelled() {
+        return Err(JobRunnerError::Cancelled);
+    }
+    let op_id = req.request_id.clone();
+    let actor = req.actor.clone();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                agent.call(RpcRequestEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: format!("cancel-{op_id}"),
+                    actor,
+                    timeout_secs: Some(2),
+                    operation: AgentOperation::CancelOperation { op_id },
+                }),
+            )
+            .await;
+            Err(JobRunnerError::Cancelled)
+        }
+        res = agent.call(req) => match res {
+            Err(err) if err.code == RpcErrorCode::Cancelled => Err(JobRunnerError::Cancelled),
+            other => Ok(other),
+        }
+    }
+}
+
+async fn cancel_deploy(
+    db: &DbPools,
+    events: &EventBus,
+    deployment_id: &str,
+    build_log: Option<&str>,
+) -> Result<serde_json::Value, JobRunnerError> {
+    let _ = DeploymentRepo::cancel(
+        &db.writer,
+        deployment_id,
+        "Cancelled by operator",
+        build_log,
+    )
+    .await;
+    publish_deployment(db, events, deployment_id).await;
+    Err(JobRunnerError::Cancelled)
 }
 
 async fn fail_deploy(
