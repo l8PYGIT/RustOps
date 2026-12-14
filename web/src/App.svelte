@@ -524,7 +524,7 @@
             <div class="min-w-0">
               <div class="text-sm font-semibold leading-tight truncate">RustOps</div>
               <div class="text-[11px] mono-tabular" style="color: var(--muted);">
-                v{updateInfo?.current_version ?? '2.0.0'}
+                v{updateInfo?.current_version ?? '2.1.0'}
               </div>
             </div>
           </div>

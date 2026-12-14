@@ -2,6 +2,19 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [2.1.0] - 2026-12-14 — Private Container Registry Auth, Stack Isolation & Healthcheck Hardening
+
+### Added
+- **Native Private Container Registry Authentication (`migrations/0013_registry_credentials.sql`, `/api/v1/registry-credentials/*`):** Store encrypted GHCR, Docker Hub, and custom container registry credentials (`XChaCha20-Poly1305`) with optional Global Default fallbacks, per-project registry selector, and **"Reuse project's GitHub Git Credential for `ghcr.io`"** toggle under **Credentials & Registries** and **Project → Git & Webhook (Settings)**.
+- **Ephemeral Scoped Docker Auth in `rustops-agent` (`crates/rustops-agent/src/deploy/mod.rs`):** Passes decrypted registry auth strictly over the authenticated server → agent `ActivateRelease` RPC (never written to `.env` or repo release directories), writes a per-activation `0600` `$DOCKER_CONFIG/config.json` (normalizing `docker.io` → `https://index.docker.io/v1/`), redacts raw and base64 tokens from logs, and zeroes + deletes the scoped auth directory automatically on drop (success or failure).
+- **Configurable SQLite URL Format & Failed Healthcheck Crash Logs (`migrations/0012_sqlite_format.sql`):** Supports explicit SQLite URL formatting (`file:`, `sqlite:///`, `sqlite+aiosqlite:///`, raw path) in `rustops.toml` and the Database Wizard, and automatically captures redacted container crash logs before rollback when a healthcheck fails.
+- **Deploy Order in `+ New Project` (`web/src/routes/Projects.svelte`):** Exposes optional `Deploy Order` (`1..=9999`) directly when assigning a new project to an App Stack and defaults Loopback Port to blank so `rustops.toml` ports are honored automatically.
+
+### Fixed
+- **Least-Privilege Isolated Stack DB Leg (`crates/rustops-server/src/jobs/deploy.rs`):** Isolated stack members using `[services.postgres]` in `rustops.toml` without `network.shared_network = true` now attach strictly aliasless DB-only legs to `rustops-shared` instead of leaking global aliases.
+- **Manifest `port` & `alias` Sync for `${{alias.*}}` References (`crates/rustops-server/src/db/services.rs`, `deploy.rs`):** Syncs unset `port` and `network_alias` values from `rustops.toml` back into `projects` via `COALESCE` on successful deploy and aligns `RUSTOPS_SERVICE_ALIAS` before fingerprinting (preventing false `env_fingerprint` drift in `Deploy Changed`).
+- **Healthcheck Startup Window & Stack Deploy HTTP Preservation (`deploy.rs`, `stack_deploy.rs`):** Stack deploys no longer override `rustops.toml` HTTP `/healthz` checks with TCP fallback, transient startup errors (`Connection refused`, `HTTP status 0/502/503`, timeouts) retry across the full manifest `timeout_secs` window, and agent RPC timeouts scale to `probe_timeout_secs + 5s`.
+
 ## [2.0.0] - 2026-12-14 — App Stacks 2.0 (Multi-Repo Stacks, Isolated Stack Networks, `${{alias.PROP}}` Reference Variables & Smart Ordered Deploy)
 
 ### Added
