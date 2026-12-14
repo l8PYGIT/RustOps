@@ -118,8 +118,10 @@ impl StackRepo {
         let network_mode = patch
             .network_mode
             .map(|m| normalize_network_mode(&m))
-            .unwrap_or(existing.network_mode);
+            .unwrap_or_else(|| existing.network_mode.clone());
+        let network_mode_changed = network_mode != existing.network_mode;
         let now = now_rfc3339();
+        let mut tx = pool.begin().await?;
 
         sqlx::query(
             r#"
@@ -136,8 +138,26 @@ impl StackRepo {
         .bind(&description)
         .bind(&network_mode)
         .bind(&now)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+
+        if network_mode_changed {
+            sqlx::query(
+                r#"
+                UPDATE projects
+                SET active_env_fingerprint = 'stale:network_mode',
+                    updated_at = ?2
+                WHERE stack_id = ?1
+                  AND active_env_fingerprint IS NOT NULL
+                "#,
+            )
+            .bind(&existing.id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
 
         Self::get_by_id_or_slug(pool, &existing.id).await
     }

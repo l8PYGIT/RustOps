@@ -1421,12 +1421,12 @@ pub async fn execute_deploy_payload(
         .and_then(|m| m.network.alias.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and(validated_alias.as_deref());
+        .and_then(|raw| validate_network_alias(raw).ok());
     let _ = ProjectRepo::sync_manifest_network_defaults(
         &db.writer,
         &project.id,
         effective_port,
-        manifest_alias_to_sync,
+        manifest_alias_to_sync.as_deref(),
     )
     .await;
 

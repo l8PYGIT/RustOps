@@ -126,7 +126,7 @@
         project.shared_network ||
         initialMode === 'shared_postgres' ||
         initialMode === 'dedicated_postgres';
-      networkAlias = project.network_alias || project.slug.replace(/_/g, '-');
+      networkAlias = project.network_alias || '';
       migrateCommand = project.migrate_command || '';
       provisionNow = true;
       errorMsg = null;
@@ -268,7 +268,7 @@
         sqlite_format: dbMode === 'sqlite' ? sqliteFormat : undefined,
         sqlite_value: dbMode === 'sqlite' ? computedSqliteValue : undefined,
         shared_network: sharedNetwork,
-        network_alias: sharedNetwork ? networkAlias.trim().toLowerCase() : '',
+        network_alias: sharedNetwork ? networkAlias.trim().toLowerCase() : undefined,
         migrate_command: migrateCommand.trim(),
         provision_now:
           provisionNow && (dbMode === 'shared_postgres' || dbMode === 'dedicated_postgres'),
@@ -557,7 +557,7 @@
                 autocorrect="off"
                 autocapitalize="none"
                 spellcheck="false"
-                placeholder={project.slug.replace(/_/g, '-')}
+                placeholder={`${project.slug.replace(/_/g, '-')} (leave blank to use rustops.toml)`}
                 class="field-input mono-tabular"
               />
             </div>

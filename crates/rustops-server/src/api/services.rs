@@ -355,6 +355,27 @@ pub async fn create_project(
     };
     let deploy_order = req.deploy_order.unwrap_or(100).clamp(1, 9999);
 
+    if let Some(sid) = stack_id.as_deref() {
+        let effective_alias = network_alias
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_else(|| slug.replace('_', "-"));
+        if let Some(other_slug) =
+            ProjectRepo::find_alias_conflict(&state.db.reader, &effective_alias, "", Some(sid))
+                .await
+                .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "alias_conflict",
+                format!(
+                    "project '{other_slug}' already uses stack DNS alias '{effective_alias}' in this stack — choose a distinct network_alias"
+                ),
+                &request_id,
+            ));
+        }
+    }
+
     let project = ProjectRepo::create(
         &state.db.writer,
         NewProject {
@@ -640,6 +661,40 @@ pub async fn update_project(
     } else {
         None
     };
+
+    let next_stack_id = match &stack_id {
+        Some(opt) => opt.as_deref(),
+        None => existing.stack_id.as_deref(),
+    };
+    if let Some(sid) = next_stack_id
+        && (stack_id.is_some() || network_alias.is_some())
+    {
+        let next_alias = match &network_alias {
+            Some(Some(a)) => a.clone(),
+            Some(None) => existing.slug.to_ascii_lowercase().replace('_', "-"),
+            None => existing
+                .network_alias
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| existing.slug.to_ascii_lowercase().replace('_', "-")),
+        };
+        if let Some(other_slug) =
+            ProjectRepo::find_alias_conflict(&state.db.reader, &next_alias, &existing.id, Some(sid))
+                .await
+                .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "alias_conflict",
+                format!(
+                    "project '{other_slug}' already uses stack DNS alias '{next_alias}' in this stack — choose a distinct network_alias"
+                ),
+                &request_id,
+            ));
+        }
+    }
 
     let patch = UpdateProject {
         name: req

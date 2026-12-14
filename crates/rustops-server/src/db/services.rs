@@ -427,6 +427,13 @@ impl ProjectRepo {
         let stack_services = patch.stack_services.unwrap_or(existing.stack_services);
         let stack_id = patch.stack_id.unwrap_or(existing.stack_id);
         let deploy_order = patch.deploy_order.unwrap_or(existing.deploy_order);
+        let shared_network_changed = shared_network != existing.shared_network;
+        let active_env_fingerprint =
+            if shared_network_changed && existing.active_env_fingerprint.is_some() {
+                Some("stale:network_config".to_owned())
+            } else {
+                existing.active_env_fingerprint
+            };
         let stack_json = if stack_services.is_empty() {
             None
         } else {
@@ -457,7 +464,8 @@ impl ProjectRepo {
                 stack_services_json = ?19,
                 stack_id = ?20,
                 deploy_order = ?21,
-                updated_at = ?22
+                active_env_fingerprint = ?22,
+                updated_at = ?23
             WHERE id = ?1
             "#,
         )
@@ -486,6 +494,7 @@ impl ProjectRepo {
         .bind(&stack_json)
         .bind(&stack_id)
         .bind(deploy_order)
+        .bind(&active_env_fingerprint)
         .bind(&now)
         .execute(pool)
         .await?;

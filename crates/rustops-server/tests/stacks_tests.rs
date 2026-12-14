@@ -1028,3 +1028,452 @@ timeout_secs = 10
     shutdown.cancel();
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn changing_stack_network_mode_and_shared_network_marks_stale_and_triggers_smart_redeploy() {
+    let tmp = TempDir::new().unwrap();
+    let db = DbPools::connect(&tmp.path().join("rustops.db"))
+        .await
+        .unwrap();
+    let cipher = SecretsCipher::ephemeral();
+    let agent = Arc::new(FakeAgentClient::new());
+    let events = Arc::new(EventBus::new());
+    let jobs = JobRunner::new(db.clone(), agent.clone(), (*events).clone())
+        .with_cipher(cipher.clone())
+        .with_staging_root(tmp.path().join("staging"));
+
+    let shutdown = CancellationToken::new();
+    let handle = jobs.clone().spawn(shutdown.clone());
+
+    let state = Arc::new(AppState {
+        db: db.clone(),
+        agent: agent.clone(),
+        jobs: jobs.clone(),
+        events: events.clone(),
+        config: ServerConfig::default(),
+        cipher: cipher.clone(),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+    });
+    let app = build_router(state);
+
+    let drive_repo = create_git_repo_with_files(
+        &tmp.path().join("drive-repo"),
+        &[
+            (
+                "compose.yml",
+                "services:\n  app:\n    image: nginx:alpine\n    ports:\n      - \"127.0.0.1:8052:8052\"\n",
+            ),
+            (
+                "rustops.toml",
+                r#"schema_version = 1
+
+[project]
+name = "loopy-drive"
+runtime = "compose"
+
+[network]
+port = 8052
+alias = "drive"
+
+[compose]
+file = "compose.yml"
+service = "app"
+
+[services.postgres]
+enabled = true
+mode = "shared"
+"#,
+            ),
+        ],
+    )
+    .await;
+
+    let self_repo = create_git_repo_with_files(
+        &tmp.path().join("self-repo"),
+        &[
+            (
+                "docker-compose.yml",
+                "services:\n  selfl8-server:\n    image: nginx:alpine\n    ports:\n      - \"127.0.0.1:8051:8051\"\n",
+            ),
+            (
+                "rustops.toml",
+                r#"schema_version = 1
+
+[project]
+name = "selfl8-server"
+runtime = "compose"
+
+[network]
+port = 8051
+alias = "selfl8"
+
+[compose]
+file = "docker-compose.yml"
+service = "selfl8-server"
+
+[services.postgres]
+enabled = true
+mode = "shared"
+"#,
+            ),
+        ],
+    )
+    .await;
+
+    let (st, drive_proj) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "loopy-drive",
+            "name": "Loopy Drive",
+            "repository_url": drive_repo,
+            "branch": "main",
+            "runtime": "auto"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let drive_id = drive_proj["project"]["id"].as_str().unwrap().to_owned();
+
+    let (st, self_proj) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "selfl8-server",
+            "name": "SelfL8 Server",
+            "repository_url": self_repo,
+            "branch": "main",
+            "runtime": "auto"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let self_id = self_proj["project"]["id"].as_str().unwrap().to_owned();
+
+    // Start in "shared" network_mode and run initial smart deploy
+    let (st, _) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/stacks",
+        Some(json!({
+            "slug": "selfl8-stack",
+            "name": "SelfL8 Stack",
+            "network_mode": "shared",
+            "members": [
+                { "project_id": drive_id, "deploy_order": 10 },
+                { "project_id": self_id, "deploy_order": 20 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, trig1) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/stacks/selfl8-stack/deploy",
+        Some(json!({ "mode": "smart" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let fin1 = wait_job_finished(&app, trig1["job_id"].as_str().unwrap()).await;
+    assert_eq!(fin1["state"], "succeeded");
+    assert_eq!(fin1["result_json"]["deployed"], 2);
+
+    // Switch stack network_mode from "shared" -> "isolated"
+    let (st, upd) = cli_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/stacks/selfl8-stack",
+        Some(json!({ "network_mode": "isolated" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "update stack: {upd}");
+    assert_eq!(
+        upd["stack"]["members"][0]["stale_env"], true,
+        "switching network_mode must mark deployed members stale so UI & Smart Deploy redeploy them: {upd}"
+    );
+    assert_eq!(upd["stack"]["members"][1]["stale_env"], true);
+
+    // Smart Stack Deploy MUST redeploy both members onto rustops-stack-selfl8-stack (NOT skip!)
+    agent.reset_calls();
+    let (st, trig2) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/stacks/selfl8-stack/deploy",
+        Some(json!({ "mode": "smart" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let fin2 = wait_job_finished(&app, trig2["job_id"].as_str().unwrap()).await;
+    assert_eq!(fin2["state"], "succeeded");
+    assert_eq!(
+        fin2["result_json"]["deployed"], 2,
+        "smart deploy must redeploy both members after network_mode switch: {fin2}"
+    );
+    assert_eq!(fin2["result_json"]["skipped"], 0);
+
+    let staged: Vec<_> = agent
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c.operation {
+            AgentOperation::StageRelease {
+                project_slug,
+                stack_network,
+                stack_alias,
+                shared_network_expose_alias,
+                ..
+            } => Some((
+                project_slug,
+                stack_network,
+                stack_alias,
+                shared_network_expose_alias,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(staged.len(), 2);
+    assert_eq!(
+        staged[0],
+        (
+            "loopy-drive".to_owned(),
+            Some("rustops-stack-selfl8-stack".to_owned()),
+            Some("drive".to_owned()),
+            false,
+        )
+    );
+    assert_eq!(
+        staged[1],
+        (
+            "selfl8-server".to_owned(),
+            Some("rustops-stack-selfl8-stack".to_owned()),
+            Some("selfl8".to_owned()),
+            false,
+        )
+    );
+
+    // Toggling project.shared_network on a deployed member must also mark that member stale
+    let (st, _) = cli_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/projects/loopy-drive",
+        Some(json!({ "shared_network": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, detail) = cli_json(&app, Method::GET, "/api/v1/stacks/selfl8-stack", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail["members"][0]["stale_env"], true);
+    assert_eq!(detail["members"][1]["stale_env"], false);
+
+    let (st, trig3) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/stacks/selfl8-stack/deploy",
+        Some(json!({ "mode": "smart" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let fin3 = wait_job_finished(&app, trig3["job_id"].as_str().unwrap()).await;
+    assert_eq!(fin3["state"], "succeeded");
+    assert_eq!(fin3["result_json"]["deployed"], 1);
+    assert_eq!(fin3["result_json"]["skipped"], 1);
+
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn update_project_blocks_duplicate_stack_alias_and_blank_wizard_alias_keeps_manifest_alias() {
+    let tmp = TempDir::new().unwrap();
+    let db = DbPools::connect(&tmp.path().join("rustops.db"))
+        .await
+        .unwrap();
+    let cipher = SecretsCipher::ephemeral();
+    let agent = Arc::new(FakeAgentClient::new());
+    let events = Arc::new(EventBus::new());
+    let jobs = JobRunner::new(db.clone(), agent.clone(), (*events).clone())
+        .with_cipher(cipher.clone())
+        .with_staging_root(tmp.path().join("staging"));
+
+    let shutdown = CancellationToken::new();
+    let handle = jobs.clone().spawn(shutdown.clone());
+
+    let state = Arc::new(AppState {
+        db: db.clone(),
+        agent: agent.clone(),
+        jobs: jobs.clone(),
+        events: events.clone(),
+        config: ServerConfig::default(),
+        cipher: cipher.clone(),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+    });
+    let app = build_router(state);
+
+    let drive_repo = create_git_repo_with_files(
+        &tmp.path().join("drive-repo"),
+        &[
+            (
+                "compose.yml",
+                "services:\n  app:\n    image: nginx:alpine\n",
+            ),
+            (
+                "rustops.toml",
+                r#"schema_version = 1
+
+[project]
+name = "loopy-drive"
+runtime = "compose"
+
+[network]
+port = 8052
+alias = "drive"
+
+[compose]
+file = "compose.yml"
+service = "app"
+
+[services.postgres]
+enabled = true
+mode = "shared"
+"#,
+            ),
+        ],
+    )
+    .await;
+
+    let (st, drive_proj) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "loopy-drive",
+            "name": "Loopy Drive",
+            "repository_url": drive_repo,
+            "branch": "main",
+            "runtime": "auto"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let drive_id = drive_proj["project"]["id"].as_str().unwrap().to_owned();
+
+    let (st, self_proj) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "selfl8-server",
+            "name": "SelfL8 Server",
+            "working_dir": tmp.path().join("drive-repo").display().to_string(),
+            "network_alias": "selfl8"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let self_id = self_proj["project"]["id"].as_str().unwrap().to_owned();
+
+    let (st, stack_res) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/stacks",
+        Some(json!({
+            "slug": "core-stack",
+            "name": "Core Stack",
+            "network_mode": "isolated",
+            "members": [
+                { "project_id": drive_id, "deploy_order": 10 },
+                { "project_id": self_id, "deploy_order": 20 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let stack_id = stack_res["stack"]["stack"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Database Wizard submitted with blank network_alias ("") must leave DB network_alias NULL so rustops.toml wins
+    let (st, wiz) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/loopy-drive/database/apply",
+        Some(json!({
+            "db_mode": "shared_postgres",
+            "shared_network": true,
+            "network_alias": "",
+            "provision_now": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "wizard: {wiz}");
+    assert!(wiz["project"]["network_alias"].is_null());
+
+    // Deploy loopy-drive -> must stage stack_alias = "drive" and sync "drive" into DB
+    let (st, trig) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects/loopy-drive/deploy",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let fin = wait_job_finished(&app, trig["job_id"].as_str().unwrap()).await;
+    assert_eq!(fin["state"], "succeeded");
+    let staged_alias = agent.calls().into_iter().find_map(|c| match c.operation {
+        AgentOperation::StageRelease {
+            project_slug,
+            stack_alias,
+            ..
+        } if project_slug == "loopy-drive" => stack_alias,
+        _ => None,
+    });
+    assert_eq!(staged_alias.as_deref(), Some("drive"));
+
+    // PATCH /api/v1/projects/selfl8-server trying to steal sibling's alias "drive" must return 409
+    let (st_dup, dup_body) = cli_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/projects/selfl8-server",
+        Some(json!({ "network_alias": "drive" })),
+    )
+    .await;
+    assert_eq!(
+        st_dup,
+        StatusCode::CONFLICT,
+        "updating network_alias to a sibling's alias inside same stack must 409: {dup_body}"
+    );
+
+    // PATCH /api/v1/projects/<new> trying to join stack with colliding alias must also return 409
+    let (st, third) = cli_json(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "drive-mirror",
+            "name": "Drive Mirror",
+            "working_dir": tmp.path().join("drive-repo").display().to_string(),
+            "network_alias": "drive"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "third: {third}");
+    let (st_join, join_body) = cli_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/projects/drive-mirror",
+        Some(json!({ "stack_id": stack_id })),
+    )
+    .await;
+    assert_eq!(
+        st_join,
+        StatusCode::CONFLICT,
+        "joining stack with conflicting alias via PATCH project must 409: {join_body}"
+    );
+
+    shutdown.cancel();
+    let _ = handle.await;
+}

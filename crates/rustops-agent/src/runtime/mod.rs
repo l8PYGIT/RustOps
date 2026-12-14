@@ -110,18 +110,7 @@ pub async fn execute_service_action(
                 &policy.config().adopt_boundaries.allow_compose_roots,
             )?;
             let mut cmd = Command::new("docker");
-            cmd.arg("compose").arg("-f").arg(&canonical);
-            match action {
-                ServiceActionKind::Start => {
-                    cmd.arg("up").arg("-d");
-                }
-                ServiceActionKind::Stop => {
-                    cmd.arg("stop");
-                }
-                ServiceActionKind::Restart => {
-                    cmd.arg("restart");
-                }
-            }
+            cmd.args(build_compose_service_args(&canonical, action));
             let out = cmd.output().await.map_err(runtime_err)?;
             if !out.status.success() {
                 return Err(RpcError {
@@ -324,16 +313,15 @@ pub async fn fetch_service_logs(
                 Path::new(target),
                 &policy.config().adopt_boundaries.allow_compose_roots,
             )?;
+            let mut args = compose_base_args(&canonical);
+            args.extend([
+                "logs".to_owned(),
+                "--no-color".to_owned(),
+                "--tail".to_owned(),
+                clamped.to_string(),
+            ]);
             let out = Command::new("docker")
-                .args([
-                    "compose",
-                    "-f",
-                    &canonical.display().to_string(),
-                    "logs",
-                    "--no-color",
-                    "--tail",
-                    &clamped.to_string(),
-                ])
+                .args(&args)
                 .output()
                 .await
                 .map_err(runtime_err)?;
@@ -468,9 +456,132 @@ pub async fn fetch_service_metrics(
     }
 }
 
+fn compose_base_args(canonical: &Path) -> Vec<String> {
+    let mut args = vec!["compose".to_owned()];
+    if let Some(parent) = canonical.parent()
+        && let Some(releases_dir) = parent.parent()
+        && releases_dir.file_name().and_then(|n| n.to_str()) == Some("releases")
+        && let Some(slug) = releases_dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+        && !slug.is_empty()
+        && slug.len() <= 96
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        args.push("-p".to_owned());
+        args.push(format!("rustops-{slug}"));
+    }
+
+    args.push("-f".to_owned());
+    args.push(canonical.display().to_string());
+
+    let file_name = canonical.file_name().and_then(|n| n.to_str());
+    if let Some(parent) = canonical.parent()
+        && !matches!(
+            file_name,
+            Some("docker-compose.rustops.yml" | "docker-compose.rustops-network.yml")
+        )
+    {
+        let override_path = parent.join("docker-compose.rustops-network.yml");
+        if override_path.is_file() {
+            args.push("-f".to_owned());
+            args.push(override_path.display().to_string());
+        }
+    }
+    args
+}
+
+fn build_compose_service_args(canonical: &Path, action: ServiceActionKind) -> Vec<String> {
+    let mut args = compose_base_args(canonical);
+    match action {
+        ServiceActionKind::Start => {
+            args.push("up".to_owned());
+            args.push("-d".to_owned());
+        }
+        ServiceActionKind::Stop => {
+            args.push("stop".to_owned());
+        }
+        ServiceActionKind::Restart => {
+            args.push("restart".to_owned());
+        }
+    }
+    args
+}
+
 fn runtime_err(err: impl std::fmt::Display) -> RpcError {
     RpcError {
         code: RpcErrorCode::RuntimeError,
         message: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_service_action_includes_rustops_project_and_network_override_when_present() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rel_dir = tmp
+            .path()
+            .join("loopy-drive")
+            .join("releases")
+            .join("rel-20261214");
+        std::fs::create_dir_all(&rel_dir).unwrap();
+        let compose_path = rel_dir.join("compose.yml");
+        let override_path = rel_dir.join("docker-compose.rustops-network.yml");
+        std::fs::write(
+            &compose_path,
+            "services:\n  app:\n    image: nginx:alpine\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &override_path,
+            "services:\n  app:\n    networks:\n      default: {}\n",
+        )
+        .unwrap();
+
+        let args = build_compose_service_args(&compose_path, ServiceActionKind::Start);
+        assert_eq!(
+            args,
+            vec![
+                "compose".to_owned(),
+                "-p".to_owned(),
+                "rustops-loopy-drive".to_owned(),
+                "-f".to_owned(),
+                compose_path.display().to_string(),
+                "-f".to_owned(),
+                override_path.display().to_string(),
+                "up".to_owned(),
+                "-d".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn compose_service_action_leaves_non_rustops_compose_without_project_override() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app_dir = tmp.path().join("legacy-app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let compose_path = app_dir.join("docker-compose.yml");
+        std::fs::write(
+            &compose_path,
+            "services:\n  app:\n    image: nginx:alpine\n",
+        )
+        .unwrap();
+
+        let args = build_compose_service_args(&compose_path, ServiceActionKind::Restart);
+        assert_eq!(
+            args,
+            vec![
+                "compose".to_owned(),
+                "-f".to_owned(),
+                compose_path.display().to_string(),
+                "restart".to_owned(),
+            ]
+        );
     }
 }
