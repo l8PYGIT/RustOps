@@ -1,13 +1,19 @@
-use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use rand::RngCore;
+use rand::rngs::OsRng;
 use rustops_protocol::{
-    HealthcheckKind, ManifestComponent, RpcError, RpcErrorCode, Runtime, SHARED_DOCKER_NETWORK,
-    STACK_NETWORK_PREFIX, ServiceActionKind, ServiceStatus, redact_multiline_logs,
-    validate_manifest_components, validate_network_alias, validate_ssrf_safe_healthcheck,
-    validate_stack_network_name,
+    HealthcheckKind, ManifestComponent, RegistryAuth, RpcError, RpcErrorCode, Runtime,
+    SHARED_DOCKER_NETWORK, STACK_NETWORK_PREFIX, ServiceActionKind, ServiceStatus,
+    docker_config_registry_key, redact_multiline_logs, validate_manifest_components,
+    validate_network_alias, validate_ssrf_safe_healthcheck, validate_stack_network_name,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -72,6 +78,7 @@ pub struct ActivateReleaseRequest<'a> {
     pub runtime_mode: Option<&'a str>,
     pub port: Option<u16>,
     pub compose_file: Option<&'a str>,
+    pub registry_auths: &'a [RegistryAuth],
 }
 
 #[derive(Debug, Clone)]
@@ -536,17 +543,48 @@ pub async fn activate_release(
         // read-only. Give docker/buildx a private writable HOME & DOCKER_CONFIG under /run/rustops-agent
         // (or temp_dir when unprivileged) without weakening systemd hardening.
         let runtime_home = resolve_writable_docker_home();
-        let docker_config = runtime_home.join(".docker");
+        let default_docker_config = runtime_home.join(".docker");
         let xdg_config = runtime_home.join(".config");
         let xdg_cache = runtime_home.join(".cache");
-        for dir in [&runtime_home, &docker_config, &xdg_config, &xdg_cache] {
+        for dir in [
+            &runtime_home,
+            &default_docker_config,
+            &xdg_config,
+            &xdg_cache,
+        ] {
             let _ = fs::create_dir_all(dir);
             let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
         }
 
+        // When registry credentials are supplied, isolate them in a per-activation 0700 dir with
+        // a 0600 config.json that is zeroed and unlinked automatically on drop (success or failure).
+        let scoped_auth_guard = if !req.registry_auths.is_empty() {
+            let guard = ScopedDockerConfig::write_for_deploy(
+                &runtime_home,
+                req.release_id,
+                req.registry_auths,
+            )?;
+            let registries: Vec<String> = req
+                .registry_auths
+                .iter()
+                .filter_map(|a| docker_config_registry_key(&a.registry).ok())
+                .collect();
+            runtime_logs.push(format!(
+                "[activate] prepared scoped registry auth ({})",
+                registries.join(", ")
+            ));
+            Some(guard)
+        } else {
+            None
+        };
+        let effective_docker_config = scoped_auth_guard
+            .as_ref()
+            .map(|g| g.dir().to_path_buf())
+            .unwrap_or(default_docker_config);
+
         let out = Command::new("docker")
             .env("HOME", &runtime_home)
-            .env("DOCKER_CONFIG", &docker_config)
+            .env("DOCKER_CONFIG", &effective_docker_config)
             .env("XDG_CONFIG_HOME", &xdg_config)
             .env("XDG_CACHE_HOME", &xdg_cache)
             .args(&compose_args)
@@ -555,13 +593,21 @@ pub async fn activate_release(
             .await
             .map_err(|err| RpcError {
                 code: RpcErrorCode::RuntimeError,
-                message: format!(
-                    "failed executing docker compose (is Docker installed & running?): {err}"
+                message: redact_registry_output(
+                    &format!(
+                        "failed executing docker compose (is Docker installed & running?): {err}"
+                    ),
+                    req.registry_auths,
                 ),
             })?;
 
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        // Immediately zero & delete scoped config.json once docker compose exits.
+        drop(scoped_auth_guard);
+
+        let stdout =
+            redact_registry_output(&String::from_utf8_lossy(&out.stdout), req.registry_auths);
+        let stderr =
+            redact_registry_output(&String::from_utf8_lossy(&out.stderr), req.registry_auths);
         if !stdout.trim().is_empty() {
             runtime_logs.push(stdout.trim().to_owned());
         }
@@ -1453,6 +1499,145 @@ pub(crate) fn resolve_writable_docker_home() -> PathBuf {
     std::env::temp_dir().join("rustops-agent-docker-home")
 }
 
+/// Builds a minimal Docker `config.json` (`{"auths":{"<registry>":{"auth":"<base64>"}}}`)
+/// normalizing `docker.io` aliases to `https://index.docker.io/v1/` and preserving `ghcr.io`
+/// and custom `host[:port]` registries.
+pub fn build_docker_config_json(auths: &[RegistryAuth]) -> Result<String, RpcError> {
+    let mut entries: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for auth in auths {
+        let key = docker_config_registry_key(&auth.registry).map_err(|msg| RpcError {
+            code: RpcErrorCode::InvalidRequest,
+            message: msg,
+        })?;
+        let user = auth.username.trim();
+        let token = auth.password_or_token.trim();
+        if user.is_empty() || token.is_empty() {
+            return Err(RpcError {
+                code: RpcErrorCode::InvalidRequest,
+                message: format!(
+                    "registry credential for '{key}' requires non-empty username and password/token"
+                ),
+            });
+        }
+        if user.chars().any(|c| matches!(c, '\0' | '\r' | '\n' | ':'))
+            || token.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+        {
+            return Err(RpcError {
+                code: RpcErrorCode::InvalidRequest,
+                message: format!("registry credential for '{key}' contains forbidden characters"),
+            });
+        }
+        let encoded = BASE64_STD.encode(format!("{user}:{token}"));
+        entries.insert(key, serde_json::json!({ "auth": encoded }));
+    }
+    serde_json::to_string(&serde_json::json!({ "auths": entries })).map_err(|err| RpcError {
+        code: RpcErrorCode::RuntimeError,
+        message: format!("failed serializing docker config.json: {err}"),
+    })
+}
+
+/// Redacts raw registry passwords/tokens AND their base64-encoded Basic auth strings from logs.
+pub fn redact_registry_output(input: &str, auths: &[RegistryAuth]) -> String {
+    if auths.is_empty() || input.is_empty() {
+        return input.to_owned();
+    }
+    let mut secrets = Vec::with_capacity(auths.len() * 2);
+    for auth in auths {
+        let user = auth.username.trim();
+        let token = auth.password_or_token.trim();
+        if !token.is_empty() {
+            secrets.push(token.to_owned());
+            if !user.is_empty() {
+                secrets.push(BASE64_STD.encode(format!("{user}:{token}")));
+            }
+        }
+    }
+    redact_multiline_logs(input, &secrets)
+}
+
+/// RAII guard for a per-activation scoped `$DOCKER_CONFIG` directory containing a `0600`
+/// `config.json`. On drop (normal completion, error, or panic), overwrites `config.json` with
+/// zero bytes before unlinking it and removing the temporary directory.
+pub struct ScopedDockerConfig {
+    dir: PathBuf,
+    config_path: PathBuf,
+}
+
+impl ScopedDockerConfig {
+    pub fn write_for_deploy(
+        runtime_home: &Path,
+        release_id: &str,
+        auths: &[RegistryAuth],
+    ) -> Result<Self, RpcError> {
+        let json = build_docker_config_json(auths)?;
+        let mut rand_bytes = [0u8; 8];
+        OsRng.fill_bytes(&mut rand_bytes);
+        let mut suffix = String::with_capacity(16);
+        for b in rand_bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut suffix, "{b:02x}");
+        }
+        let safe_rel: String = release_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(32)
+            .collect();
+        let dir = runtime_home.join(format!("auth-{safe_rel}-{suffix}"));
+        fs::create_dir_all(&dir).map_err(io_err)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(io_err)?;
+
+        let config_path = dir.join("config.json");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&config_path)
+            .map_err(io_err)?;
+        if let Err(err) = file
+            .write_all(json.as_bytes())
+            .and_then(|_| file.sync_all())
+        {
+            let _ = zero_and_remove_file(&config_path);
+            let _ = fs::remove_dir_all(&dir);
+            return Err(io_err(err));
+        }
+
+        Ok(Self { dir, config_path })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+}
+
+impl Drop for ScopedDockerConfig {
+    fn drop(&mut self) {
+        let _ = zero_and_remove_file(&self.config_path);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn zero_and_remove_file(path: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+    {
+        let len = usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024);
+        if len > 0
+            && let Ok(mut f) = OpenOptions::new().write(true).open(path)
+        {
+            let zeros = vec![0u8; len];
+            let _ = f.write_all(&zeros);
+            let _ = f.sync_all();
+        }
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
 fn truncate_log(input: &str) -> String {
     if input.len() <= MAX_LOG_BYTES {
         return input.to_owned();
@@ -1681,6 +1866,128 @@ networks:
         assert_eq!(
             extract_referenced_stack_networks(&yaml, ""),
             vec!["rustops-stack-shop".to_owned()]
+        );
+    }
+
+    #[test]
+    fn docker_config_json_normalizes_ghcr_docker_hub_and_custom_registries() {
+        let auths = vec![
+            RegistryAuth {
+                registry: "GHCR.IO".to_owned(),
+                username: "l8pygit".to_owned(),
+                password_or_token: "ghp_super_secret_token_999".to_owned(),
+            },
+            RegistryAuth {
+                registry: "docker.io".to_owned(),
+                username: "dockeruser".to_owned(),
+                password_or_token: "dckr_pat_secret_123".to_owned(),
+            },
+            RegistryAuth {
+                registry: "https://registry.example.com:5000/v2/".to_owned(),
+                username: "custom".to_owned(),
+                password_or_token: "custom:pass:with:colons".to_owned(),
+            },
+        ];
+
+        let json_str = build_docker_config_json(&auths).expect("valid config.json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let map = parsed["auths"].as_object().unwrap();
+
+        assert_eq!(map.len(), 3);
+        let ghcr_b64 = map["ghcr.io"]["auth"].as_str().unwrap();
+        assert_eq!(
+            String::from_utf8(BASE64_STD.decode(ghcr_b64).unwrap()).unwrap(),
+            "l8pygit:ghp_super_secret_token_999"
+        );
+        let hub_b64 = map["https://index.docker.io/v1/"]["auth"].as_str().unwrap();
+        assert_eq!(
+            String::from_utf8(BASE64_STD.decode(hub_b64).unwrap()).unwrap(),
+            "dockeruser:dckr_pat_secret_123"
+        );
+        let custom_b64 = map["registry.example.com:5000"]["auth"].as_str().unwrap();
+        assert_eq!(
+            String::from_utf8(BASE64_STD.decode(custom_b64).unwrap()).unwrap(),
+            "custom:custom:pass:with:colons"
+        );
+
+        // Reject invalid / empty inputs
+        assert!(
+            build_docker_config_json(&[RegistryAuth {
+                registry: "ghcr.io".to_owned(),
+                username: "bad:user".to_owned(),
+                password_or_token: "tok".to_owned(),
+            }])
+            .is_err()
+        );
+        assert!(
+            build_docker_config_json(&[RegistryAuth {
+                registry: "not a host".to_owned(),
+                username: "u".to_owned(),
+                password_or_token: "tok".to_owned(),
+            }])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn registry_auth_debug_and_log_redaction_never_leak_tokens_or_base64() {
+        let auth = RegistryAuth {
+            registry: "ghcr.io".to_owned(),
+            username: "l8pygit".to_owned(),
+            password_or_token: "ghp_top_secret_registry_token_777".to_owned(),
+        };
+        let dbg = format!("{auth:?}");
+        assert!(!dbg.contains("ghp_top_secret_registry_token_777"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let b64 = BASE64_STD.encode("l8pygit:ghp_top_secret_registry_token_777");
+        let noisy_log = format!(
+            "Error pulling image: Basic {b64} failed with token ghp_top_secret_registry_token_777"
+        );
+        let clean = redact_registry_output(&noisy_log, &[auth]);
+        assert!(!clean.contains("ghp_top_secret_registry_token_777"));
+        assert!(!clean.contains(&b64));
+        assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn scoped_docker_config_sets_0600_and_cleans_up_on_failure_drop() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let auths = vec![RegistryAuth {
+            registry: "docker.io".to_owned(),
+            username: "alice".to_owned(),
+            password_or_token: "dckr_secret_cleanup_test".to_owned(),
+        }];
+
+        let (scoped_dir, config_path) = {
+            let guard = ScopedDockerConfig::write_for_deploy(tmp.path(), "rel-fail-1", &auths)
+                .expect("write scoped config");
+            let dir_mode = fs::metadata(guard.dir()).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(guard.config_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+
+            let content = fs::read_to_string(guard.config_path()).unwrap();
+            assert!(content.contains("https://index.docker.io/v1/"));
+            assert!(!content.contains("dckr_secret_cleanup_test"));
+
+            let paths = (guard.dir().to_path_buf(), guard.config_path().to_path_buf());
+            // Simulate early-return / failure drop
+            drop(guard);
+            paths
+        };
+
+        assert!(
+            !config_path.exists(),
+            "config.json must be removed after drop/failure"
+        );
+        assert!(
+            !scoped_dir.exists(),
+            "scoped auth directory must be removed after drop/failure"
         );
     }
 }

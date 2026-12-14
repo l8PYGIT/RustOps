@@ -384,7 +384,14 @@ impl JobRunner {
                 .await
             }
             "project.rollback" => {
-                deploy::execute_rollback(&self.db, self.agent.as_ref(), &self.events, job).await
+                deploy::execute_rollback(
+                    &self.db,
+                    self.agent.as_ref(),
+                    &self.events,
+                    &self.cipher,
+                    job,
+                )
+                .await
             }
             "stack.deploy" => {
                 stack_deploy::execute_stack_deploy(

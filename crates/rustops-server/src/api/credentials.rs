@@ -5,6 +5,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
+use rustops_protocol::normalize_registry_host;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
@@ -12,7 +13,10 @@ use tokio::process::Command;
 
 use crate::api::{ApiError, AppState, RequestId, publish_audit_event};
 use crate::auth::Actor;
-use crate::db::{AuditRepo, CredentialRepo, NewAuditEntry, NewCredential, UpdateCredential};
+use crate::db::{
+    AuditRepo, CredentialRepo, NewAuditEntry, NewCredential, NewRegistryCredential,
+    RegistryCredentialRepo, UpdateCredential, UpdateRegistryCredential,
+};
 use crate::redact::redact_log_line;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -237,6 +241,279 @@ pub async fn delete_credential(
             actor_type: actor.actor_type().to_owned(),
             action: "credential.delete".to_owned(),
             target_type: Some("credential".to_owned()),
+            target_id: Some(id),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({}),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok(Json(json!({ "deleted": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateRegistryCredentialRequest {
+    pub name: String,
+    pub registry: String,
+    pub username: String,
+    pub password_or_token: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateRegistryCredentialRequest {
+    pub name: Option<String>,
+    pub registry: Option<String>,
+    pub username: Option<String>,
+    pub password_or_token: Option<String>,
+    pub is_default: Option<bool>,
+}
+
+fn validate_registry_username(raw: &str) -> Result<String, &'static str> {
+    let u = raw.trim();
+    if u.is_empty() || u.len() > 128 {
+        return Err("registry username must be 1..128 characters");
+    }
+    if u.chars().any(|c| matches!(c, '\0' | '\r' | '\n' | ':')) {
+        return Err("registry username contains forbidden characters");
+    }
+    Ok(u.to_owned())
+}
+
+pub async fn list_registry_credentials(
+    State(state): State<Arc<AppState>>,
+    _actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let credentials = RegistryCredentialRepo::list(&state.db.reader)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+    Ok(Json(json!({
+        "registry_credentials": credentials,
+        "total": credentials.len(),
+    })))
+}
+
+pub async fn create_registry_credential(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    Json(req): Json<CreateRegistryCredentialRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let name = req.name.trim();
+    if name.is_empty() || name.len() > 80 {
+        return Err(ApiError::bad_request(
+            &request_id,
+            "registry credential name must be 1..80 characters",
+        ));
+    }
+    let registry = normalize_registry_host(&req.registry)
+        .map_err(|msg| ApiError::bad_request(&request_id, msg))?;
+    let username = validate_registry_username(&req.username)
+        .map_err(|msg| ApiError::bad_request(&request_id, msg))?;
+    let secret = req.password_or_token.trim();
+    if secret.is_empty() || secret.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err(ApiError::bad_request(
+            &request_id,
+            "registry password or token is required and must be a single line",
+        ));
+    }
+
+    let cred = RegistryCredentialRepo::create(
+        &state.db.writer,
+        &state.cipher,
+        NewRegistryCredential {
+            name,
+            registry: &registry,
+            username: &username,
+            password_or_token: secret,
+            is_default: req.is_default,
+            created_by: &actor.audit_actor(),
+        },
+    )
+    .await
+    .map_err(|err| {
+        if err.to_string().contains("UNIQUE") {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                "a registry credential with that name already exists",
+                &request_id,
+            )
+        } else {
+            ApiError::internal(
+                &request_id,
+                format!("failed saving registry credential: {err}"),
+            )
+        }
+    })?;
+
+    // Audit metadata ONLY — NEVER log secret value!
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "registry_credential.create".to_owned(),
+            target_type: Some("registry_credential".to_owned()),
+            target_id: Some(cred.id.clone()),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({
+                "name": cred.name,
+                "registry": cred.registry,
+                "is_default": cred.is_default,
+                "key_version": cred.key_version,
+            }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "registry_credential": cred })),
+    ))
+}
+
+pub async fn update_registry_credential(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateRegistryCredentialRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let name = match req.name.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 80 {
+                return Err(ApiError::bad_request(
+                    &request_id,
+                    "registry credential name must be 1..80 characters",
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let registry = match req.registry.as_deref() {
+        Some(raw) => Some(
+            normalize_registry_host(raw).map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+        ),
+        None => None,
+    };
+    let username = match req.username.as_deref() {
+        Some(raw) => Some(
+            validate_registry_username(raw)
+                .map_err(|msg| ApiError::bad_request(&request_id, msg))?,
+        ),
+        None => None,
+    };
+    let password_or_token = match req.password_or_token.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+                return Err(ApiError::bad_request(
+                    &request_id,
+                    "registry password or token must be a single line",
+                ));
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+
+    let updated = RegistryCredentialRepo::update(
+        &state.db.writer,
+        &state.cipher,
+        &id,
+        UpdateRegistryCredential {
+            name,
+            registry: registry.as_deref(),
+            username: username.as_deref(),
+            password_or_token,
+            is_default: req.is_default,
+        },
+    )
+    .await
+    .map_err(|err| {
+        if err.to_string().contains("UNIQUE") {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                "a registry credential with that name already exists",
+                &request_id,
+            )
+        } else {
+            ApiError::internal(
+                &request_id,
+                format!("failed updating registry credential: {err}"),
+            )
+        }
+    })?
+    .ok_or_else(|| {
+        ApiError::not_found(&request_id, format!("registry credential '{id}' not found"))
+    })?;
+
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "registry_credential.update".to_owned(),
+            target_type: Some("registry_credential".to_owned()),
+            target_id: Some(updated.id.clone()),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({
+                "name": updated.name,
+                "registry": updated.registry,
+                "is_default": updated.is_default,
+                "rotated_secret": password_or_token.is_some(),
+            }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok(Json(json!({ "registry_credential": updated })))
+}
+
+pub async fn delete_registry_credential(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let deleted = RegistryCredentialRepo::delete(&state.db.writer, &id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?;
+    if !deleted {
+        return Err(ApiError::not_found(
+            &request_id,
+            format!("registry credential '{id}' not found"),
+        ));
+    }
+
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "registry_credential.delete".to_owned(),
+            target_type: Some("registry_credential".to_owned()),
             target_id: Some(id),
             result: "ok".to_owned(),
             request_id,

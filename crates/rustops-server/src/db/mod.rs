@@ -24,7 +24,10 @@ pub use audit::{AuditRecord, AuditRepo, NewAuditEntry};
 pub use backup::{
     BackupRecord, BackupRepo, CleanupItem, CleanupPlanRecord, CleanupPlanRepo, NewBackup,
 };
-pub use credentials::{CredentialMetadata, CredentialRepo, NewCredential, UpdateCredential};
+pub use credentials::{
+    CredentialMetadata, CredentialRepo, NewCredential, NewRegistryCredential,
+    RegistryCredentialMetadata, RegistryCredentialRepo, UpdateCredential, UpdateRegistryCredential,
+};
 pub use deploy::{
     DeploymentProgress, DeploymentRecord, DeploymentRepo, NewDeployment, SecretMetadata, SecretRepo,
 };

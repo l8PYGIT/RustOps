@@ -3,12 +3,17 @@
   import {
     ApiClientError,
     createCredential,
+    createRegistryCredential,
     deleteCredential,
+    deleteRegistryCredential,
     formatTimestamp,
     isAbortError,
     listCredentials,
+    listRegistryCredentials,
     updateCredential,
+    updateRegistryCredential,
     type CredentialView,
+    type RegistryCredentialView,
   } from '../lib/api';
 
   type ViewState = 'loading' | 'error' | 'empty' | 'synced';
@@ -31,6 +36,26 @@
   let confirmingDeleteId = $state<string | null>(null);
   let deletingId = $state<string | null>(null);
 
+  // Container Registry Credentials state
+  let regViewState = $state<ViewState>('loading');
+  let registries = $state<RegistryCredentialView[]>([]);
+  let regErrorMessage = $state<string | null>(null);
+  let showAddRegistryForm = $state(false);
+  let savingRegistry = $state(false);
+  let regName = $state('');
+  let regPreset = $state<'ghcr.io' | 'docker.io' | 'custom'>('ghcr.io');
+  let regCustomHost = $state('');
+  let regUsername = $state('');
+  let regToken = $state('');
+  let regIsDefault = $state(false);
+
+  let rotatingRegId = $state<string | null>(null);
+  let rotateRegSecret = $state('');
+  let rotateRegSaving = $state(false);
+  let togglingRegDefaultId = $state<string | null>(null);
+  let confirmingDeleteRegId = $state<string | null>(null);
+  let deletingRegId = $state<string | null>(null);
+
   let activeController: AbortController | null = null;
   let loadSeq = 0;
 
@@ -38,6 +63,12 @@
     if (p === 'github') return 'Default: x-access-token';
     if (p === 'gitlab') return 'Default: oauth2';
     return 'Default: git';
+  }
+
+  function registryTokenPlaceholder(preset: string): string {
+    if (preset === 'ghcr.io') return 'ghp_... or github_pat_... (read:packages)';
+    if (preset === 'docker.io') return 'dckr_pat_... or Docker Hub password';
+    return 'Registry password or access token';
   }
 
   async function loadCredentials(silent = false) {
@@ -48,19 +79,37 @@
 
     if (!silent) {
       viewState = 'loading';
+      regViewState = 'loading';
       errorMessage = null;
+      regErrorMessage = null;
     }
 
-    try {
-      const res = await listCredentials(controller.signal);
-      if (seq !== loadSeq) return;
-      credentials = res.credentials;
-      viewState = res.credentials.length === 0 ? 'empty' : 'synced';
-    } catch (err) {
-      if (isAbortError(err) || seq !== loadSeq) return;
-      if (err instanceof ApiClientError && err.status === 401) return;
-      errorMessage = err instanceof Error ? err.message : 'Failed to load credentials.';
-      viewState = 'error';
+    const [gitRes, regRes] = await Promise.allSettled([
+      listCredentials(controller.signal),
+      listRegistryCredentials(controller.signal),
+    ]);
+    if (seq !== loadSeq) return;
+
+    if (gitRes.status === 'fulfilled') {
+      credentials = gitRes.value.credentials;
+      viewState = gitRes.value.credentials.length === 0 ? 'empty' : 'synced';
+    } else {
+      const err = gitRes.reason;
+      if (!isAbortError(err) && !(err instanceof ApiClientError && err.status === 401)) {
+        errorMessage = err instanceof Error ? err.message : 'Failed to load credentials.';
+        viewState = 'error';
+      }
+    }
+
+    if (regRes.status === 'fulfilled') {
+      registries = regRes.value.registry_credentials;
+      regViewState = regRes.value.registry_credentials.length === 0 ? 'empty' : 'synced';
+    } else {
+      const err = regRes.reason;
+      if (!isAbortError(err) && !(err instanceof ApiClientError && err.status === 401)) {
+        regErrorMessage = err instanceof Error ? err.message : 'Failed to load registry credentials.';
+        regViewState = 'error';
+      }
     }
   }
 
@@ -141,6 +190,116 @@
     }
   }
 
+  async function handleCreateRegistry(event: SubmitEvent) {
+    event.preventDefault();
+    if (savingRegistry) return;
+    const registryHost = regPreset === 'custom' ? regCustomHost.trim() : regPreset;
+    if (!registryHost) {
+      feedback = { kind: 'err', text: 'Please enter a container registry host (e.g. registry.example.com).' };
+      return;
+    }
+    savingRegistry = true;
+    feedback = null;
+
+    try {
+      const res = await createRegistryCredential({
+        name: regName.trim(),
+        registry: registryHost,
+        username: regUsername.trim(),
+        password_or_token: regToken.trim(),
+        is_default: regIsDefault,
+      });
+      feedback = {
+        kind: 'ok',
+        text: `Saved encrypted registry credential '${res.registry_credential.name}' (${res.registry_credential.registry}).`,
+      };
+      regName = '';
+      regCustomHost = '';
+      regUsername = '';
+      regToken = '';
+      regIsDefault = false;
+      showAddRegistryForm = false;
+      await loadCredentials(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to save registry credential.',
+      };
+    } finally {
+      savingRegistry = false;
+    }
+  }
+
+  async function handleRotateRegistry(id: string) {
+    if (!rotateRegSecret.trim() || rotateRegSaving) return;
+    rotateRegSaving = true;
+    feedback = null;
+    try {
+      const res = await updateRegistryCredential(id, {
+        password_or_token: rotateRegSecret.trim(),
+      });
+      feedback = {
+        kind: 'ok',
+        text: `Rotated token for registry '${res.registry_credential.name}'.`,
+      };
+      rotatingRegId = null;
+      rotateRegSecret = '';
+      await loadCredentials(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to rotate registry token.',
+      };
+    } finally {
+      rotateRegSaving = false;
+    }
+  }
+
+  async function handleToggleRegistryDefault(reg: RegistryCredentialView) {
+    if (togglingRegDefaultId) return;
+    togglingRegDefaultId = reg.id;
+    feedback = null;
+    try {
+      const res = await updateRegistryCredential(reg.id, { is_default: !reg.is_default });
+      feedback = {
+        kind: 'ok',
+        text: res.registry_credential.is_default
+          ? `'${reg.name}' is now the global default for ${reg.registry}.`
+          : `Removed global default flag from '${reg.name}'.`,
+      };
+      await loadCredentials(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to update default registry.',
+      };
+    } finally {
+      togglingRegDefaultId = null;
+    }
+  }
+
+  async function handleDeleteRegistry(id: string, label: string) {
+    if (deletingRegId) return;
+    deletingRegId = id;
+    feedback = null;
+    try {
+      await deleteRegistryCredential(id);
+      feedback = {
+        kind: 'ok',
+        text: `Deleted registry credential '${label}'. Linked projects were safely detached.`,
+      };
+      confirmingDeleteRegId = null;
+      await loadCredentials(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to delete registry credential.',
+      };
+    } finally {
+      deletingRegId = null;
+    }
+  }
+
   onMount(() => {
     void loadCredentials();
     return () => activeController?.abort();
@@ -150,9 +309,9 @@
 <section class="space-y-6" aria-labelledby="credentials-heading">
   <header class="flex flex-wrap items-center justify-between gap-4">
     <div>
-      <h1 id="credentials-heading" class="text-xl font-semibold tracking-tight">Credentials</h1>
+      <h1 id="credentials-heading" class="text-xl font-semibold tracking-tight">Credentials &amp; Registries</h1>
       <p class="text-sm mt-0.5" style="color: var(--muted);">
-        Save GitHub, GitLab, or Gitea tokens once (XChaCha20-Poly1305 encrypted) and reuse across projects.
+        Save Git PATs and private Container Registry logins (GHCR, Docker Hub, custom) encrypted at rest with XChaCha20-Poly1305.
       </p>
     </div>
 
@@ -160,9 +319,22 @@
       <button
         type="button"
         class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium"
-        onclick={() => (showAddForm = !showAddForm)}
+        onclick={() => {
+          showAddForm = !showAddForm;
+          if (showAddForm) showAddRegistryForm = false;
+        }}
       >
-        {showAddForm ? 'Close Form' : '+ Add Credential'}
+        {showAddForm ? 'Close Git Form' : '+ Add Git Credential'}
+      </button>
+      <button
+        type="button"
+        class="btn-secondary rounded-md px-3.5 py-2 text-xs font-medium"
+        onclick={() => {
+          showAddRegistryForm = !showAddRegistryForm;
+          if (showAddRegistryForm) showAddForm = false;
+        }}
+      >
+        {showAddRegistryForm ? 'Close Registry Form' : '+ Add Container Registry'}
       </button>
       <button
         type="button"
@@ -415,4 +587,295 @@
       </div>
     </div>
   {/if}
+
+  <!-- Private Container Registries Section -->
+  <div class="pt-4 border-t space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h2 class="text-base font-semibold tracking-tight">Container Registries</h2>
+        <p class="text-xs mt-0.5" style="color: var(--muted);">
+          Pull private Docker images from GHCR, Docker Hub, or custom registries without manual <code>docker login</code> on the host. Credentials are injected per-deploy into an ephemeral <code>0600</code> Docker config and wiped immediately after activation.
+        </p>
+      </div>
+      <button
+        type="button"
+        class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium"
+        onclick={() => {
+          showAddRegistryForm = !showAddRegistryForm;
+          if (showAddRegistryForm) showAddForm = false;
+        }}
+      >
+        {showAddRegistryForm ? 'Close Form' : '+ Add Container Registry'}
+      </button>
+    </div>
+
+    {#if showAddRegistryForm}
+      <form class="panel-card p-5 space-y-4" onsubmit={handleCreateRegistry}>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-sm font-semibold">Add Private Container Registry Credential</h3>
+          <span class="text-xs" style="color: var(--muted);">
+            GHCR PATs need <code>read:packages</code>. Docker Hub accepts Read-only Access Tokens.
+          </span>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <div>
+            <label for="reg-name" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+              Label / Credential Name
+            </label>
+            <input
+              id="reg-name"
+              type="text"
+              required
+              placeholder="GHCR Private Images"
+              bind:value={regName}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
+              style="background-color: var(--bg); color: var(--text);"
+            />
+          </div>
+
+          <div>
+            <label for="reg-preset" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+              Registry Provider
+            </label>
+            <select
+              id="reg-preset"
+              bind:value={regPreset}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
+              style="background-color: var(--bg); color: var(--text);"
+            >
+              <option value="ghcr.io">GitHub Container Registry (ghcr.io)</option>
+              <option value="docker.io">Docker Hub (docker.io)</option>
+              <option value="custom">Custom Registry Host</option>
+            </select>
+          </div>
+
+          {#if regPreset === 'custom'}
+            <div class="md:col-span-2">
+              <label for="reg-custom-host" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+                Custom Registry Host
+              </label>
+              <input
+                id="reg-custom-host"
+                type="text"
+                required
+                placeholder="registry.example.com or registry.internal:5000"
+                bind:value={regCustomHost}
+                class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+                style="background-color: var(--bg); color: var(--text);"
+              />
+            </div>
+          {/if}
+
+          <div>
+            <label for="reg-username" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+              Registry Username
+            </label>
+            <input
+              id="reg-username"
+              type="text"
+              required
+              placeholder={regPreset === 'ghcr.io' ? 'GitHub username' : 'Registry username'}
+              bind:value={regUsername}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+              style="background-color: var(--bg); color: var(--text);"
+            />
+          </div>
+
+          <div>
+            <label for="reg-token" class="block text-xs font-medium mb-1" style="color: var(--muted);">
+              Password or Access Token
+            </label>
+            <input
+              id="reg-token"
+              type="password"
+              required
+              placeholder={registryTokenPlaceholder(regPreset)}
+              bind:value={regToken}
+              class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
+              style="background-color: var(--bg); color: var(--text);"
+            />
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
+            <input id="reg-default" type="checkbox" bind:checked={regIsDefault} />
+            <span>Use as global default fallback for this registry across all projects</span>
+          </label>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
+              onclick={() => (showAddRegistryForm = false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              class="btn-primary rounded-md px-4 py-2 text-xs font-medium disabled:opacity-60"
+              disabled={savingRegistry}
+            >
+              {savingRegistry ? 'Encrypting…' : 'Save Registry Credential'}
+            </button>
+          </div>
+        </div>
+      </form>
+    {/if}
+
+    {#if regViewState === 'loading'}
+      <div class="panel-card p-6 space-y-3 animate-pulse" aria-busy="true">
+        {#each [1, 2] as row (row)}
+          <div class="h-10 rounded" style="background-color: var(--surface-elevated);"></div>
+        {/each}
+      </div>
+    {:else if regViewState === 'error'}
+      <div role="alert" class="panel-card p-6 border" style="border-color: var(--err-border); background-color: var(--err-bg);">
+        <h3 class="text-sm font-semibold" style="color: var(--err);">Unable to load container registries</h3>
+        <p class="mt-1 text-sm">{regErrorMessage}</p>
+        <button type="button" class="btn-secondary mt-4 rounded-md px-3.5 py-1.5 text-xs font-medium" onclick={() => loadCredentials()}>
+          Retry
+        </button>
+      </div>
+    {:else if regViewState === 'empty'}
+      <div class="panel-card p-7 text-center space-y-3">
+        <h3 class="text-sm font-medium">No container registry credentials yet</h3>
+        <p class="text-xs max-w-md mx-auto" style="color: var(--muted);">
+          Add GHCR, Docker Hub, or a custom registry login once here so Compose and Docker projects can pull private images automatically.
+        </p>
+        <button
+          type="button"
+          class="btn-secondary rounded-md px-4 py-2 text-xs font-medium"
+          onclick={() => (showAddRegistryForm = true)}
+        >
+          + Add Container Registry
+        </button>
+      </div>
+    {:else}
+      <div class="panel-card overflow-hidden">
+        <div class="table-scroll-region" role="region" aria-label="Container registries table">
+          <table class="w-full text-left border-collapse text-sm">
+            <thead>
+              <tr class="border-b text-xs uppercase tracking-wider" style="color: var(--muted); background-color: var(--surface-elevated);">
+                <th class="py-3 px-4 font-medium">Name</th>
+                <th class="py-3 px-4 font-medium">Registry</th>
+                <th class="py-3 px-4 font-medium">Token</th>
+                <th class="py-3 px-4 font-medium">Linked Projects</th>
+                <th class="py-3 px-4 font-medium">Updated</th>
+                <th class="py-3 px-4 font-medium text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y">
+              {#each registries as reg (reg.id)}
+                <tr class="table-row">
+                  <td class="py-3 px-4">
+                    <div class="flex items-center gap-2">
+                      <span class="text-xs font-medium">{reg.name}</span>
+                      {#if reg.is_default}
+                        <span
+                          class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+                          style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
+                        >
+                          Default
+                        </span>
+                      {/if}
+                    </div>
+                    <div class="mono-tabular text-[11px]" style="color: var(--muted);">{reg.username}</div>
+                  </td>
+                  <td class="py-3 px-4 whitespace-nowrap">
+                    <span
+                      class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium mono-tabular"
+                      style="background-color: var(--surface-elevated); color: var(--muted);"
+                    >
+                      {reg.registry}
+                    </span>
+                  </td>
+                  <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs" style="color: var(--muted);">
+                    •••••••• (v{reg.key_version})
+                  </td>
+                  <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs">
+                    {reg.projects_count}
+                  </td>
+                  <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs" style="color: var(--muted);">
+                    {formatTimestamp(reg.updated_at)}
+                  </td>
+                  <td class="py-3 px-4 whitespace-nowrap text-right space-x-1.5">
+                    <button
+                      type="button"
+                      class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                      disabled={togglingRegDefaultId === reg.id}
+                      onclick={() => handleToggleRegistryDefault(reg)}
+                    >
+                      {reg.is_default ? 'Unset Default' : 'Set Default'}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
+                      onclick={() => {
+                        rotatingRegId = rotatingRegId === reg.id ? null : reg.id;
+                        rotateRegSecret = '';
+                      }}
+                    >
+                      {rotatingRegId === reg.id ? 'Close' : 'Rotate'}
+                    </button>
+                    {#if confirmingDeleteRegId === reg.id}
+                      <button
+                        type="button"
+                        class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                        style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
+                        onclick={() => handleDeleteRegistry(reg.id, reg.name)}
+                        disabled={deletingRegId === reg.id}
+                      >
+                        {deletingRegId === reg.id ? 'Deleting…' : 'Confirm'}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn-secondary rounded px-2 py-1 text-xs font-medium"
+                        onclick={() => (confirmingDeleteRegId = null)}
+                      >
+                        Cancel
+                      </button>
+                    {:else}
+                      <button
+                        type="button"
+                        class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
+                        style="color: var(--err);"
+                        onclick={() => (confirmingDeleteRegId = reg.id)}
+                      >
+                        Delete
+                      </button>
+                    {/if}
+                  </td>
+                </tr>
+                {#if rotatingRegId === reg.id}
+                  <tr>
+                    <td colspan="6" class="px-4 py-3" style="background-color: var(--bg);">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <input
+                          type="password"
+                          aria-label="New registry token for {reg.name}"
+                          placeholder="Paste new registry password or token…"
+                          bind:value={rotateRegSecret}
+                          class="flex-1 min-w-56 rounded-md border px-3 py-1.5 text-xs mono-tabular"
+                          style="background-color: var(--surface); color: var(--text);"
+                        />
+                        <button
+                          type="button"
+                          class="btn-primary rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+                          onclick={() => handleRotateRegistry(reg.id)}
+                          disabled={rotateRegSaving || !rotateRegSecret.trim()}
+                        >
+                          {rotateRegSaving ? 'Updating…' : 'Save New Token'}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                {/if}
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    {/if}
+  </div>
 </section>

@@ -19,6 +19,7 @@
     listCredentialRepos,
     listCredentials,
     listProjects,
+    listRegistryCredentials,
     listStacks,
     rollbackDeployment,
     runProjectLifecycle,
@@ -34,6 +35,7 @@
     type ProjectEnvReferencesView,
     type ProjectLifecycleAction,
     type ProjectView,
+    type RegistryCredentialView,
     type RemoteRepoView,
     type SseSubscribe,
     type StackDeployMode,
@@ -61,6 +63,7 @@
   let projects = $state<ProjectView[]>([]);
   let stacks = $state<StackOverviewView[]>([]);
   let credentials = $state<CredentialView[]>([]);
+  let registryCredentials = $state<RegistryCredentialView[]>([]);
   let nginxSettings = $state<NginxSettingsView | null>(null);
   let errorMessage = $state<string | null>(null);
   let feedback = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -145,6 +148,8 @@
   let editHealthPath = $state('');
   let editAutoDeploy = $state(false);
   let editCredentialId = $state('');
+  let editRegistryCredentialId = $state('');
+  let editReuseGitForGhcr = $state(false);
   let editGitToken = $state('');
   let savingSettings = $state(false);
   let generatingWebhook = $state(false);
@@ -241,16 +246,21 @@
     }
 
     try {
-      const [projRes, stackRes, credRes, nginxRes] = await Promise.all([
+      const [projRes, stackRes, credRes, regCredRes, nginxRes] = await Promise.all([
         listProjects(controller.signal),
         listStacks(controller.signal).catch(() => ({ stacks: [], total: 0 })),
         listCredentials(controller.signal).catch(() => ({ credentials: [], total: 0 })),
+        listRegistryCredentials(controller.signal).catch(() => ({
+          registry_credentials: [],
+          total: 0,
+        })),
         getNginxSettings(controller.signal).catch(() => null),
       ]);
       if (seq !== listSeq) return;
       projects = projRes.projects;
       stacks = stackRes.stacks;
       credentials = credRes.credentials;
+      registryCredentials = regCredRes.registry_credentials;
       if (nginxRes) {
         nginxSettings = nginxRes.settings;
         domainSslMode = nginxRes.settings.default_ssl_mode;
@@ -296,6 +306,8 @@
       editHealthPath = res.project.healthcheck_path ?? '';
       editAutoDeploy = res.project.auto_deploy;
       editCredentialId = res.project.credential_id ?? '';
+      editRegistryCredentialId = res.project.registry_credential_id ?? '';
+      editReuseGitForGhcr = res.project.reuse_git_credential_for_ghcr ?? false;
       editGitToken = '';
       if (!domainName) {
         domainUpstream = `http://127.0.0.1:${res.project.port ?? 3000}`;
@@ -541,6 +553,9 @@
         auto_deploy: editAutoDeploy,
         credential_id: editCredentialId || undefined,
         clear_credential: !editCredentialId,
+        registry_credential_id: editRegistryCredentialId || undefined,
+        clear_registry_credential: !editRegistryCredentialId,
+        reuse_git_credential_for_ghcr: editReuseGitForGhcr,
         git_token: editGitToken.trim() || undefined,
       });
       feedback = { kind: 'ok', text: 'Project Git & runtime settings updated.' };
@@ -1491,6 +1506,51 @@
                   class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
                   style="background-color: var(--bg); color: var(--text);"
                 />
+              </div>
+              <div class="pt-3 border-t space-y-3">
+                <div>
+                  <div class="flex items-center justify-between mb-1">
+                    <label for="edit-registry-cred" class="block text-xs font-medium" style="color: var(--muted);">
+                      Container Registry Credential (GHCR / Docker Hub / Custom)
+                    </label>
+                    {#if onOpenCredentials}
+                      <button
+                        type="button"
+                        class="text-[11px] hover:underline"
+                        style="color: var(--muted);"
+                        onclick={onOpenCredentials}
+                      >
+                        Manage Registries →
+                      </button>
+                    {/if}
+                  </div>
+                  <select
+                    id="edit-registry-cred"
+                    bind:value={editRegistryCredentialId}
+                    class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
+                    style="background-color: var(--bg); color: var(--text);"
+                  >
+                    <option value="">None (Public images / Global default registries)</option>
+                    {#each registryCredentials as r (r.id)}
+                      <option value={r.id}>{r.name} ({r.registry}{r.is_default ? ' · Default' : ''})</option>
+                    {/each}
+                  </select>
+                </div>
+
+                <label class="flex items-start gap-2 text-xs cursor-pointer">
+                  <input
+                    id="edit-reuse-ghcr"
+                    type="checkbox"
+                    class="mt-0.5"
+                    bind:checked={editReuseGitForGhcr}
+                  />
+                  <span>
+                    <span class="font-medium">Reuse project's GitHub Git Credential for <code class="mono-tabular">ghcr.io</code></span>
+                    <span class="block text-[11px] mt-0.5" style="color: var(--muted);">
+                      Requires the linked GitHub PAT to include <code class="mono-tabular">read:packages</code>. Overridden if a dedicated <code class="mono-tabular">ghcr.io</code> registry credential is selected above.
+                    </span>
+                  </span>
+                </label>
               </div>
               <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
                 <input type="checkbox" bind:checked={editAutoDeploy} />

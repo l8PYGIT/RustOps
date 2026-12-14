@@ -29,12 +29,13 @@ pub use policy::{
 };
 pub use redact::{redact_log_line, redact_multiline_logs};
 pub use rpc::{
-    AgentOperation, AgentResponse, CertbotCertInfo, HostInfoSnapshot, InfraSnapshot,
-    LegacyNginxFile, LegacyNginxSite, LogEntry, NginxSiteSpec, NginxSslMode, OperationState,
-    OperationStatusView, PolicySummaryView, PostgresBackupInfo, PostgresDatabaseInfo,
-    PostgresServerStatus, RpcError, RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope,
-    ServiceActionKind, ServiceLogsPage, ServiceMetrics, SharedNetworkMember, SharedNetworkStatus,
-    SystemOptimizeReport, SystemOptimizeRequest,
+    AgentOperation, AgentResponse, CertbotCertInfo, DOCKER_HUB_CONFIG_KEY, HostInfoSnapshot,
+    InfraSnapshot, LegacyNginxFile, LegacyNginxSite, LogEntry, NginxSiteSpec, NginxSslMode,
+    OperationState, OperationStatusView, PolicySummaryView, PostgresBackupInfo,
+    PostgresDatabaseInfo, PostgresServerStatus, RegistryAuth, RpcError, RpcErrorCode,
+    RpcRequestEnvelope, RpcResponseEnvelope, ServiceActionKind, ServiceLogsPage, ServiceMetrics,
+    SharedNetworkMember, SharedNetworkStatus, SystemOptimizeReport, SystemOptimizeRequest,
+    docker_config_registry_key, normalize_registry_host,
 };
 pub use supervisor::{
     SupervisorActionKind, SupervisorActionResult, SupervisorConfigFile,

@@ -17,7 +17,7 @@ use crate::api::{ApiError, AppState, RequestId, publish_audit_event};
 use crate::auth::Actor;
 use crate::db::{
     AuditRepo, CredentialRepo, DeploymentRepo, DomainRepo, NewAuditEntry, NewProject, ProjectRepo,
-    SecretRepo, ServiceRepo, UpdateProject,
+    RegistryCredentialRepo, SecretRepo, ServiceRepo, UpdateProject,
 };
 use crate::deploy::{validate_git_branch, validate_git_url};
 use crate::events::EVENT_SERVICE_UPDATED;
@@ -50,6 +50,10 @@ pub struct CreateProjectRequest {
     pub compose_file: Option<String>,
     pub healthcheck_path: Option<String>,
     pub credential_id: Option<String>,
+    #[serde(default)]
+    pub registry_credential_id: Option<String>,
+    #[serde(default)]
+    pub reuse_git_credential_for_ghcr: bool,
     pub git_token: Option<String>,
     #[serde(default)]
     pub db_mode: Option<String>,
@@ -84,6 +88,9 @@ pub struct UpdateProjectRequest {
     pub healthcheck_path: Option<String>,
     pub credential_id: Option<String>,
     pub clear_credential: Option<bool>,
+    pub registry_credential_id: Option<String>,
+    pub clear_registry_credential: Option<bool>,
+    pub reuse_git_credential_for_ghcr: Option<bool>,
     pub git_token: Option<String>,
     pub db_mode: Option<String>,
     pub db_env_key: Option<String>,
@@ -243,6 +250,28 @@ pub async fn create_project(
         None => None,
     };
 
+    let registry_credential_id = match req
+        .registry_credential_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(rcid) => {
+            if RegistryCredentialRepo::get_metadata(&state.db.reader, rcid)
+                .await
+                .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+                .is_none()
+            {
+                return Err(ApiError::bad_request(
+                    &request_id,
+                    format!("registry credential '{rcid}' not found"),
+                ));
+            }
+            Some(rcid.to_owned())
+        }
+        None => None,
+    };
+
     let db_mode = match req.db_mode.as_deref() {
         Some(m) => crate::api::infra::validate_db_mode(m)
             .map_err(|msg| ApiError::bad_request(&request_id, msg))?,
@@ -341,6 +370,8 @@ pub async fn create_project(
             compose_file,
             healthcheck_path,
             credential_id,
+            registry_credential_id,
+            reuse_git_credential_for_ghcr: req.reuse_git_credential_for_ghcr,
             db_mode,
             db_env_key,
             sqlite_format,
@@ -521,6 +552,29 @@ pub async fn update_project(
         None
     };
 
+    let registry_credential_id = if req.clear_registry_credential == Some(true) {
+        Some(None)
+    } else if let Some(rcid) = req.registry_credential_id.as_deref() {
+        let trimmed = rcid.trim();
+        if trimmed.is_empty() {
+            Some(None)
+        } else {
+            if RegistryCredentialRepo::get_metadata(&state.db.reader, trimmed)
+                .await
+                .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+                .is_none()
+            {
+                return Err(ApiError::bad_request(
+                    &request_id,
+                    format!("registry credential '{trimmed}' not found"),
+                ));
+            }
+            Some(Some(trimmed.to_owned()))
+        }
+    } else {
+        None
+    };
+
     let db_mode = match req.db_mode.as_deref() {
         Some(m) => Some(
             crate::api::infra::validate_db_mode(m)
@@ -614,6 +668,8 @@ pub async fn update_project(
             }
         }),
         credential_id,
+        registry_credential_id,
+        reuse_git_credential_for_ghcr: req.reuse_git_credential_for_ghcr,
         db_mode,
         db_env_key,
         sqlite_format,

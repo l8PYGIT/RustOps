@@ -588,6 +588,72 @@ export async function deleteCredential(id: string): Promise<{ deleted: boolean }
   });
 }
 
+export interface RegistryCredentialView {
+  id: string;
+  name: string;
+  registry: string;
+  username: string;
+  key_version: number;
+  is_default: boolean;
+  projects_count: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function listRegistryCredentials(
+  signal?: AbortSignal,
+): Promise<{ registry_credentials: RegistryCredentialView[]; total: number }> {
+  return apiFetch<{ registry_credentials: RegistryCredentialView[]; total: number }>(
+    '/api/v1/registry-credentials',
+    { signal },
+  );
+}
+
+export async function createRegistryCredential(payload: {
+  name: string;
+  registry: string;
+  username: string;
+  password_or_token: string;
+  is_default?: boolean;
+}): Promise<{ registry_credential: RegistryCredentialView }> {
+  return apiFetch<{ registry_credential: RegistryCredentialView }>(
+    '/api/v1/registry-credentials',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function updateRegistryCredential(
+  id: string,
+  payload: {
+    name?: string;
+    registry?: string;
+    username?: string;
+    password_or_token?: string;
+    is_default?: boolean;
+  },
+): Promise<{ registry_credential: RegistryCredentialView }> {
+  return apiFetch<{ registry_credential: RegistryCredentialView }>(
+    `/api/v1/registry-credentials/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function deleteRegistryCredential(id: string): Promise<{ deleted: boolean }> {
+  return apiFetch<{ deleted: boolean }>(
+    `/api/v1/registry-credentials/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
 export type ProjectDbMode =
   | 'auto'
   | 'none'
@@ -625,6 +691,8 @@ export interface ProjectView {
   compose_file: string | null;
   healthcheck_path: string | null;
   credential_id: string | null;
+  registry_credential_id: string | null;
+  reuse_git_credential_for_ghcr: boolean;
   db_mode: ProjectDbMode;
   db_env_key: string | null;
   sqlite_format: SqliteUrlFormat | null;
@@ -670,6 +738,8 @@ export interface CreateProjectPayload {
   compose_file?: string;
   healthcheck_path?: string;
   credential_id?: string;
+  registry_credential_id?: string;
+  reuse_git_credential_for_ghcr?: boolean;
   git_token?: string;
   db_mode?: ProjectDbMode;
   db_env_key?: string;
@@ -694,6 +764,9 @@ export interface UpdateProjectPayload {
   healthcheck_path?: string;
   credential_id?: string;
   clear_credential?: boolean;
+  registry_credential_id?: string;
+  clear_registry_credential?: boolean;
+  reuse_git_credential_for_ghcr?: boolean;
   git_token?: string;
   db_mode?: ProjectDbMode;
   db_env_key?: string;

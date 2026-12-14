@@ -19,6 +19,8 @@ pub struct ProjectRecord {
     pub compose_file: Option<String>,
     pub healthcheck_path: Option<String>,
     pub credential_id: Option<String>,
+    pub registry_credential_id: Option<String>,
+    pub reuse_git_credential_for_ghcr: bool,
     pub db_mode: String,
     pub db_env_key: Option<String>,
     pub sqlite_format: Option<String>,
@@ -47,6 +49,8 @@ pub struct NewProject {
     pub compose_file: Option<String>,
     pub healthcheck_path: Option<String>,
     pub credential_id: Option<String>,
+    pub registry_credential_id: Option<String>,
+    pub reuse_git_credential_for_ghcr: bool,
     pub db_mode: String,
     pub db_env_key: Option<String>,
     pub sqlite_format: Option<String>,
@@ -69,6 +73,8 @@ pub struct UpdateProject {
     pub compose_file: Option<Option<String>>,
     pub healthcheck_path: Option<Option<String>>,
     pub credential_id: Option<Option<String>>,
+    pub registry_credential_id: Option<Option<String>>,
+    pub reuse_git_credential_for_ghcr: Option<bool>,
     pub db_mode: Option<String>,
     pub db_env_key: Option<Option<String>>,
     pub sqlite_format: Option<Option<String>>,
@@ -157,10 +163,11 @@ impl ProjectRepo {
             INSERT INTO projects (
                 id, slug, name, ownership, working_dir, repository_url, branch,
                 runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
+                registry_credential_id, reuse_git_credential_for_ghcr,
                 db_mode, db_env_key, sqlite_format, shared_network, network_alias, migrate_command, stack_services_json,
                 stack_id, deploy_order, created_at, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?23)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?25)
             "#,
         )
         .bind(&id)
@@ -176,6 +183,12 @@ impl ProjectRepo {
         .bind(&new.compose_file)
         .bind(&new.healthcheck_path)
         .bind(&new.credential_id)
+        .bind(&new.registry_credential_id)
+        .bind(if new.reuse_git_credential_for_ghcr {
+            1i64
+        } else {
+            0i64
+        })
         .bind(&db_mode)
         .bind(&new.db_env_key)
         .bind(&new.sqlite_format)
@@ -203,6 +216,8 @@ impl ProjectRepo {
             compose_file: new.compose_file,
             healthcheck_path: new.healthcheck_path,
             credential_id: new.credential_id,
+            registry_credential_id: new.registry_credential_id,
+            reuse_git_credential_for_ghcr: new.reuse_git_credential_for_ghcr,
             db_mode,
             db_env_key: new.db_env_key,
             sqlite_format: new.sqlite_format,
@@ -223,6 +238,7 @@ impl ProjectRepo {
             r#"
             SELECT id, slug, name, ownership, working_dir, repository_url, branch,
                    runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
+                   registry_credential_id, reuse_git_credential_for_ghcr,
                    db_mode, db_env_key, sqlite_format, shared_network, network_alias, migrate_command, stack_services_json,
                    stack_id, deploy_order, active_env_fingerprint, created_at, updated_at
             FROM projects
@@ -243,6 +259,7 @@ impl ProjectRepo {
             r#"
             SELECT id, slug, name, ownership, working_dir, repository_url, branch,
                    runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
+                   registry_credential_id, reuse_git_credential_for_ghcr,
                    db_mode, db_env_key, sqlite_format, shared_network, network_alias, migrate_command, stack_services_json,
                    stack_id, deploy_order, active_env_fingerprint, created_at, updated_at
             FROM projects
@@ -265,6 +282,7 @@ impl ProjectRepo {
             r#"
             SELECT id, slug, name, ownership, working_dir, repository_url, branch,
                    runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
+                   registry_credential_id, reuse_git_credential_for_ghcr,
                    db_mode, db_env_key, sqlite_format, shared_network, network_alias, migrate_command, stack_services_json,
                    stack_id, deploy_order, active_env_fingerprint, created_at, updated_at
             FROM projects
@@ -394,6 +412,12 @@ impl ProjectRepo {
         let compose_file = patch.compose_file.unwrap_or(existing.compose_file);
         let healthcheck_path = patch.healthcheck_path.unwrap_or(existing.healthcheck_path);
         let credential_id = patch.credential_id.unwrap_or(existing.credential_id);
+        let registry_credential_id = patch
+            .registry_credential_id
+            .unwrap_or(existing.registry_credential_id);
+        let reuse_git_credential_for_ghcr = patch
+            .reuse_git_credential_for_ghcr
+            .unwrap_or(existing.reuse_git_credential_for_ghcr);
         let db_mode = patch.db_mode.unwrap_or(existing.db_mode);
         let db_env_key = patch.db_env_key.unwrap_or(existing.db_env_key);
         let sqlite_format = patch.sqlite_format.unwrap_or(existing.sqlite_format);
@@ -422,16 +446,18 @@ impl ProjectRepo {
                 compose_file = ?8,
                 healthcheck_path = ?9,
                 credential_id = ?10,
-                db_mode = ?11,
-                db_env_key = ?12,
-                sqlite_format = ?13,
-                shared_network = ?14,
-                network_alias = ?15,
-                migrate_command = ?16,
-                stack_services_json = ?17,
-                stack_id = ?18,
-                deploy_order = ?19,
-                updated_at = ?20
+                registry_credential_id = ?11,
+                reuse_git_credential_for_ghcr = ?12,
+                db_mode = ?13,
+                db_env_key = ?14,
+                sqlite_format = ?15,
+                shared_network = ?16,
+                network_alias = ?17,
+                migrate_command = ?18,
+                stack_services_json = ?19,
+                stack_id = ?20,
+                deploy_order = ?21,
+                updated_at = ?22
             WHERE id = ?1
             "#,
         )
@@ -445,6 +471,12 @@ impl ProjectRepo {
         .bind(&compose_file)
         .bind(&healthcheck_path)
         .bind(&credential_id)
+        .bind(&registry_credential_id)
+        .bind(if reuse_git_credential_for_ghcr {
+            1i64
+        } else {
+            0i64
+        })
         .bind(&db_mode)
         .bind(&db_env_key)
         .bind(&sqlite_format)
@@ -580,6 +612,7 @@ fn row_to_project(row: sqlx::sqlite::SqliteRow) -> Result<ProjectRecord, DbError
     let own_str: String = row.try_get("ownership")?;
     let port_raw: Option<i64> = row.try_get("port")?;
     let auto_dep: i64 = row.try_get("auto_deploy")?;
+    let reuse_ghcr: i64 = row.try_get("reuse_git_credential_for_ghcr").unwrap_or(0);
     let shared_net: i64 = row.try_get("shared_network")?;
     let stack_raw: Option<String> = row.try_get("stack_services_json")?;
     let stack_services: Vec<ManifestComponent> = match stack_raw {
@@ -602,6 +635,8 @@ fn row_to_project(row: sqlx::sqlite::SqliteRow) -> Result<ProjectRecord, DbError
         compose_file: row.try_get("compose_file")?,
         healthcheck_path: row.try_get("healthcheck_path")?,
         credential_id: row.try_get("credential_id")?,
+        registry_credential_id: row.try_get("registry_credential_id").ok().flatten(),
+        reuse_git_credential_for_ghcr: reuse_ghcr != 0,
         db_mode: row.try_get("db_mode")?,
         db_env_key: row.try_get("db_env_key")?,
         sqlite_format: row.try_get("sqlite_format")?,

@@ -11,6 +11,115 @@ use crate::supervisor::{
     SupervisorConfigFileSummary, SupervisorLogChunk, SupervisorLogStream, SupervisorSnapshot,
 };
 
+/// Decrypted container registry credential passed strictly over the authenticated
+/// server -> agent Unix socket during `ActivateRelease` (never written to `.env` or repo files).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryAuth {
+    pub registry: String,
+    pub username: String,
+    pub password_or_token: String,
+}
+
+impl fmt::Debug for RegistryAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistryAuth")
+            .field("registry", &self.registry)
+            .field("username", &self.username)
+            .field("password_or_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+pub const DOCKER_HUB_CONFIG_KEY: &str = "https://index.docker.io/v1/";
+
+/// Validates and normalizes a container registry host for storage/display:
+/// - Strips optional `https://` / `http://` scheme and trailing path/slashes.
+/// - Normalizes Docker Hub aliases (`docker.io`, `index.docker.io`, `registry-1.docker.io`,
+///   `registry.hub.docker.com`, `hub.docker.com`) to `docker.io`.
+/// - Preserves host[:port] for `ghcr.io` and custom registries (e.g. `registry.example.com:5000`).
+pub fn normalize_registry_host(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("registry host is required".to_owned());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("registry host must not contain whitespace or control characters".to_owned());
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+        .unwrap_or(trimmed);
+    if without_scheme.contains("://")
+        || without_scheme.contains('@')
+        || without_scheme.contains('?')
+        || without_scheme.contains('#')
+        || without_scheme.contains("..")
+    {
+        return Err(format!("invalid registry host '{raw}'"));
+    }
+    let host_port = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if host_port.is_empty() || host_port.len() > 253 {
+        return Err(format!("invalid registry host '{raw}'"));
+    }
+    let (host, port_opt) = match host_port.rsplit_once(':') {
+        Some((h, p)) => {
+            let port_num: u16 = p
+                .parse()
+                .map_err(|_| format!("invalid registry port in '{raw}'"))?;
+            if port_num == 0 {
+                return Err(format!("invalid registry port in '{raw}'"));
+            }
+            (h, Some(port_num))
+        }
+        None => (host_port.as_str(), None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-'))
+    {
+        return Err(format!("invalid registry host '{raw}'"));
+    }
+    if port_opt.is_none()
+        && matches!(
+            host,
+            "docker.io"
+                | "index.docker.io"
+                | "registry-1.docker.io"
+                | "registry.hub.docker.com"
+                | "hub.docker.com"
+        )
+    {
+        return Ok("docker.io".to_owned());
+    }
+    match port_opt {
+        Some(p) => Ok(format!("{host}:{p}")),
+        None => Ok(host.to_owned()),
+    }
+}
+
+/// Converts a validated registry host into the exact key Docker CLI looks up under `auths`
+/// in `$DOCKER_CONFIG/config.json` (`docker.io` -> `https://index.docker.io/v1/`).
+pub fn docker_config_registry_key(raw: &str) -> Result<String, String> {
+    let canonical = normalize_registry_host(raw)?;
+    if canonical == "docker.io" {
+        Ok(DOCKER_HUB_CONFIG_KEY.to_owned())
+    } else {
+        Ok(canonical)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcRequestEnvelope {
     pub version: u16,
@@ -196,6 +305,8 @@ pub enum AgentOperation {
         port: Option<u16>,
         #[serde(default)]
         compose_file: Option<String>,
+        #[serde(default)]
+        registry_auths: Vec<RegistryAuth>,
     },
     RunHealthcheck {
         kind: HealthcheckKind,

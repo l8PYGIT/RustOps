@@ -599,6 +599,7 @@ async fn dispatch_operation(
             runtime_mode,
             port,
             compose_file,
+            registry_auths,
         } => {
             let engine = {
                 let guard = policy.read().expect("policy lock poisoned");
@@ -613,6 +614,7 @@ async fn dispatch_operation(
                     runtime_mode: runtime_mode.as_deref(),
                     port,
                     compose_file: compose_file.as_deref(),
+                    registry_auths: &registry_auths,
                 },
             )
             .await?;

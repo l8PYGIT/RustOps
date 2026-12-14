@@ -572,3 +572,377 @@ format = "sqlite"
     shutdown.cancel();
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn registry_credentials_crud_masking_github_reuse_and_activate_rpc() {
+    let dir = TempDir::new().unwrap();
+    let db = DbPools::connect(&dir.path().join("rustops.db"))
+        .await
+        .unwrap();
+    let agent = Arc::new(FakeAgentClient::new());
+    let events = Arc::new(EventBus::new());
+    let cipher = SecretsCipher::ephemeral();
+    let runner = JobRunner::new(db.clone(), agent.clone(), (*events).clone())
+        .with_cipher(cipher.clone())
+        .with_staging_root(dir.path().join("staging"));
+
+    let shutdown = CancellationToken::new();
+    let handle = runner.clone().spawn(shutdown.clone());
+
+    let state = Arc::new(AppState {
+        db: db.clone(),
+        agent: agent.clone(),
+        jobs: runner.clone(),
+        events: events.clone(),
+        config: ServerConfig::default(),
+        cipher: cipher.clone(),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+    });
+    let app = build_router(state);
+
+    // 1. Create Global Default Docker Hub credential + Explicit GHCR credential + Custom registry
+    let hub_resp = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            "/api/v1/registry-credentials",
+            json!({
+                "name": "Docker Hub Global",
+                "registry": "https://index.docker.io/v1/",
+                "username": "hubuser",
+                "password_or_token": "dckr_pat_global_secret_111",
+                "is_default": true
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(hub_resp.status(), StatusCode::CREATED);
+    let hub_body = String::from_utf8(
+        hub_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !hub_body.contains("dckr_pat_global_secret_111"),
+        "create response must never expose plaintext registry token"
+    );
+    let hub_json: serde_json::Value = serde_json::from_str(&hub_body).unwrap();
+    assert_eq!(hub_json["registry_credential"]["registry"], "docker.io");
+    assert_eq!(hub_json["registry_credential"]["is_default"], true);
+
+    let ghcr_resp = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            "/api/v1/registry-credentials",
+            json!({
+                "name": "GHCR Org",
+                "registry": "GHCR.IO",
+                "username": "l8pygit",
+                "password_or_token": "ghp_registry_secret_222",
+                "is_default": false
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ghcr_resp.status(), StatusCode::CREATED);
+    let ghcr_json: serde_json::Value =
+        serde_json::from_slice(&ghcr_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let ghcr_id = ghcr_json["registry_credential"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(ghcr_json["registry_credential"]["registry"], "ghcr.io");
+
+    // Duplicate name rejected with 409; invalid registry rejected with 400
+    let dup_resp = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            "/api/v1/registry-credentials",
+            json!({
+                "name": "GHCR Org",
+                "registry": "ghcr.io",
+                "username": "u",
+                "password_or_token": "tok"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), StatusCode::CONFLICT);
+
+    let bad_reg_resp = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            "/api/v1/registry-credentials",
+            json!({
+                "name": "Bad Reg",
+                "registry": "bad host!!",
+                "username": "u",
+                "password_or_token": "tok"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_reg_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Rotate GHCR token via PATCH -> still never exposed in response or GET list
+    let rot_resp = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::PATCH,
+            &format!("/api/v1/registry-credentials/{ghcr_id}"),
+            json!({
+                "password_or_token": "ghp_registry_rotated_333"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rot_resp.status(), StatusCode::OK);
+    let rot_body = String::from_utf8(
+        rot_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!rot_body.contains("ghp_registry_rotated_333"));
+
+    // 2. Create project linked to GHCR Org registry credential
+    let src_dir = dir.path().join("priv-app");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        src_dir.join("docker-compose.yml"),
+        "services:\n  app:\n    image: ghcr.io/l8pygit/private-app:latest\n    ports:\n      - \"127.0.0.1:8080:8080\"\n",
+    )
+    .unwrap();
+
+    let proj_resp = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            "/api/v1/projects",
+            json!({
+                "slug": "priv-app",
+                "name": "Private App",
+                "working_dir": src_dir.display().to_string(),
+                "runtime": "compose",
+                "port": 8080,
+                "registry_credential_id": ghcr_id
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(proj_resp.status(), StatusCode::CREATED);
+
+    // Trigger deploy -> ActivateRelease must receive rotated GHCR + global Docker Hub; StageRelease env_vars must NOT!
+    agent.reset_calls();
+    let d1 = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            "/api/v1/projects/priv-app/deploy",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(d1.status(), StatusCode::ACCEPTED);
+    let d1_json: serde_json::Value =
+        serde_json::from_slice(&d1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let d1_id = d1_json["deployment_id"].as_str().unwrap().to_owned();
+
+    let mut d1_final = serde_json::Value::Null;
+    for _ in 0..60 {
+        let mut g = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/v1/deployments/{d1_id}"))
+            .body(Body::empty())
+            .unwrap();
+        g.extensions_mut().insert(PeerInfo::UnixCli { uid: 0 });
+        d1_final = serde_json::from_slice(
+            &app.clone()
+                .oneshot(g)
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        if matches!(
+            d1_final["deployment"]["state"].as_str(),
+            Some("succeeded" | "failed")
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(d1_final["deployment"]["state"], "succeeded");
+    let d1_log = d1_final["deployment"]["build_log"].as_str().unwrap_or("");
+    assert!(!d1_log.contains("ghp_registry_rotated_333"));
+    assert!(!d1_log.contains("dckr_pat_global_secret_111"));
+
+    let staged_env = agent
+        .calls()
+        .into_iter()
+        .find_map(|c| match c.operation {
+            AgentOperation::StageRelease { env_vars, .. } => Some(env_vars),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        !staged_env
+            .iter()
+            .any(|(_, v)| v.contains("ghp_registry_rotated_333")
+                || v.contains("dckr_pat_global_secret_111")),
+        "registry tokens must NEVER be written into project .env"
+    );
+
+    let activated_auths = agent
+        .calls()
+        .into_iter()
+        .find_map(|c| match c.operation {
+            AgentOperation::ActivateRelease { registry_auths, .. } => Some(registry_auths),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(activated_auths.len(), 2);
+    assert!(activated_auths.iter().any(|a| {
+        a.registry == "ghcr.io"
+            && a.username == "l8pygit"
+            && a.password_or_token == "ghp_registry_rotated_333"
+    }));
+    assert!(activated_auths.iter().any(|a| {
+        a.registry == "docker.io"
+            && a.username == "hubuser"
+            && a.password_or_token == "dckr_pat_global_secret_111"
+    }));
+
+    // 3. Switch project to "Reuse project's GitHub Git Credential for ghcr.io" and clear explicit registry_credential_id
+    let git_cred_resp = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            "/api/v1/credentials",
+            json!({
+                "name": "My GitHub PAT",
+                "provider": "github",
+                "username": "ghuser",
+                "secret": "github_pat_reused_ghcr_444"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(git_cred_resp.status(), StatusCode::CREATED);
+    let git_cred_json: serde_json::Value = serde_json::from_slice(
+        &git_cred_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let git_cred_id = git_cred_json["credential"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let patch_resp = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::PATCH,
+            "/api/v1/projects/priv-app",
+            json!({
+                "credential_id": git_cred_id,
+                "clear_registry_credential": true,
+                "reuse_git_credential_for_ghcr": true
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    agent.reset_calls();
+    let d2 = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            "/api/v1/projects/priv-app/deploy",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(d2.status(), StatusCode::ACCEPTED);
+    let d2_json: serde_json::Value =
+        serde_json::from_slice(&d2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let d2_id = d2_json["deployment_id"].as_str().unwrap().to_owned();
+    for _ in 0..60 {
+        let mut g = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/v1/deployments/{d2_id}"))
+            .body(Body::empty())
+            .unwrap();
+        g.extensions_mut().insert(PeerInfo::UnixCli { uid: 0 });
+        let gj: serde_json::Value = serde_json::from_slice(
+            &app.clone()
+                .oneshot(g)
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        if matches!(
+            gj["deployment"]["state"].as_str(),
+            Some("succeeded" | "failed")
+        ) {
+            assert_eq!(gj["deployment"]["state"], "succeeded");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let auths_reused = agent
+        .calls()
+        .into_iter()
+        .find_map(|c| match c.operation {
+            AgentOperation::ActivateRelease { registry_auths, .. } => Some(registry_auths),
+            _ => None,
+        })
+        .unwrap();
+    assert!(auths_reused.iter().any(|a| {
+        a.registry == "ghcr.io"
+            && a.username == "ghuser"
+            && a.password_or_token == "github_pat_reused_ghcr_444"
+    }));
+
+    // 4. Delete registry credential cleanly
+    let del_resp = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::DELETE,
+            &format!("/api/v1/registry-credentials/{ghcr_id}"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    shutdown.cancel();
+    let _ = handle.await;
+}

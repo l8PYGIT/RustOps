@@ -1,14 +1,17 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use rustops_protocol::{
     AgentOperation, AgentResponse, HealthcheckKind, NginxSiteSpec, NginxSslMode, PROTOCOL_VERSION,
-    PostgresMode, ProjectManifest, RpcError, RpcErrorCode, RpcRequestEnvelope,
-    SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, SqliteUrlFormat, stack_network_name,
-    validate_network_alias, validate_sqlite_container_path,
+    PostgresMode, ProjectManifest, RegistryAuth, RpcError, RpcErrorCode, RpcRequestEnvelope,
+    SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, SqliteUrlFormat, normalize_registry_host,
+    stack_network_name, validate_network_alias, validate_sqlite_container_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,7 +22,8 @@ use crate::agent_client::AgentClient;
 use crate::crypto::SecretsCipher;
 use crate::db::{
     AuditRepo, CredentialRepo, DbPools, DeploymentProgress, DeploymentRepo, DomainRepo, JobRecord,
-    NewAuditEntry, NginxSettingsRepo, ProjectRecord, ProjectRepo, SecretRepo, UpsertDomain, new_id,
+    NewAuditEntry, NginxSettingsRepo, ProjectRecord, ProjectRepo, RegistryCredentialRepo,
+    SecretRepo, UpsertDomain, new_id,
 };
 use crate::deploy::{
     clone_repository, compute_env_fingerprint, resolve_project_environment_from_db,
@@ -828,6 +832,17 @@ pub async fn execute_deploy_payload(
     publish_deployment(db, events, &payload.deployment_id).await;
 
     let effective_runtime = detected_runtime.or(runtime_mode);
+    let registry_auths =
+        resolve_registry_auths_for_project(db, cipher, &project, &mut secret_values).await?;
+    if !registry_auths.is_empty() {
+        let hosts: Vec<&str> = registry_auths.iter().map(|a| a.registry.as_str()).collect();
+        combined_logs.push(format!(
+            "[activate] loaded {} container registry auth(s): {}",
+            registry_auths.len(),
+            hosts.join(", ")
+        ));
+    }
+
     match agent
         .call(RpcRequestEnvelope {
             version: PROTOCOL_VERSION,
@@ -841,6 +856,7 @@ pub async fn execute_deploy_payload(
                 runtime_mode: effective_runtime.clone(),
                 port: effective_port,
                 compose_file: effective_compose.clone(),
+                registry_auths: registry_auths.clone(),
             },
         })
         .await
@@ -1095,6 +1111,7 @@ pub async fn execute_deploy_payload(
                             runtime_mode: effective_runtime.clone(),
                             port: effective_port,
                             compose_file: effective_compose.clone(),
+                            registry_auths: registry_auths.clone(),
                         },
                     })
                     .await;
@@ -1364,6 +1381,7 @@ pub async fn execute_rollback(
     db: &DbPools,
     agent: &dyn AgentClient,
     events: &EventBus,
+    cipher: &SecretsCipher,
     job: &JobRecord,
 ) -> Result<serde_json::Value, JobRunnerError> {
     let payload: RollbackJobPayload =
@@ -1383,6 +1401,10 @@ pub async fn execute_rollback(
             })
         })?;
 
+    let mut rollback_secrets = Vec::new();
+    let registry_auths =
+        resolve_registry_auths_for_project(db, cipher, &project, &mut rollback_secrets).await?;
+
     agent
         .call(RpcRequestEnvelope {
             version: PROTOCOL_VERSION,
@@ -1396,6 +1418,7 @@ pub async fn execute_rollback(
                 runtime_mode: Some(project.runtime.clone()),
                 port: project.port,
                 compose_file: project.compose_file.clone(),
+                registry_auths,
             },
         })
         .await?;
@@ -1428,6 +1451,80 @@ pub async fn execute_rollback(
     .await;
     publish_deployment(db, events, &payload.deployment_id).await;
     Ok(res)
+}
+
+/// Resolves the effective container registry credentials for a project in deterministic
+/// precedence order (lowest -> highest):
+/// 1. Global default registry credentials (`registry_credentials.is_default = 1`)
+/// 2. Project's saved GitHub Git Credential reused for `ghcr.io` (when `reuse_git_credential_for_ghcr = true`)
+/// 3. Project's explicit `registry_credential_id`
+///
+/// Every decrypted token AND its base64-encoded Basic auth value are appended to `secret_values`
+/// for redaction across all build/activation logs.
+async fn resolve_registry_auths_for_project(
+    db: &DbPools,
+    cipher: &SecretsCipher,
+    project: &ProjectRecord,
+    secret_values: &mut Vec<String>,
+) -> Result<Vec<RegistryAuth>, JobRunnerError> {
+    let mut by_host: BTreeMap<String, RegistryAuth> = BTreeMap::new();
+
+    // 1. Global defaults
+    for auth in RegistryCredentialRepo::decrypt_defaults(&db.reader, cipher).await? {
+        if let Ok(host) = normalize_registry_host(&auth.registry) {
+            by_host.insert(
+                host.clone(),
+                RegistryAuth {
+                    registry: host,
+                    username: auth.username,
+                    password_or_token: auth.password_or_token,
+                },
+            );
+        }
+    }
+
+    // 2. Optional reuse of the project's saved GitHub Git Credential for ghcr.io
+    if project.reuse_git_credential_for_ghcr
+        && let Some(cid) = project.credential_id.as_deref()
+        && let Some((provider, username, secret)) =
+            CredentialRepo::decrypt_provider_auth(&db.reader, cipher, cid).await?
+        && provider == "github"
+        && !secret.trim().is_empty()
+    {
+        by_host.insert(
+            "ghcr.io".to_owned(),
+            RegistryAuth {
+                registry: "ghcr.io".to_owned(),
+                username,
+                password_or_token: secret,
+            },
+        );
+    }
+
+    // 3. Explicit per-project registry credential (highest precedence)
+    if let Some(rcid) = project.registry_credential_id.as_deref()
+        && let Some(auth) = RegistryCredentialRepo::decrypt_by_id(&db.reader, cipher, rcid).await?
+        && let Ok(host) = normalize_registry_host(&auth.registry)
+    {
+        by_host.insert(
+            host.clone(),
+            RegistryAuth {
+                registry: host,
+                username: auth.username,
+                password_or_token: auth.password_or_token,
+            },
+        );
+    }
+
+    let resolved: Vec<RegistryAuth> = by_host.into_values().collect();
+    for auth in &resolved {
+        if !auth.password_or_token.is_empty() {
+            secret_values.push(auth.password_or_token.clone());
+            secret_values
+                .push(BASE64_STD.encode(format!("{}:{}", auth.username, auth.password_or_token)));
+        }
+    }
+    Ok(resolved)
 }
 
 fn is_transient_healthcheck_failure(detail: &str) -> bool {
