@@ -996,7 +996,7 @@
             type="button"
             role="tab"
             aria-selected={activeTab === tab.id}
-            class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+            class="rounded-md px-3 py-1.5 text-xs font-medium"
             style={activeTab === tab.id
               ? 'background-color: var(--accent); color: var(--accent-text);'
               : 'color: var(--muted);'}

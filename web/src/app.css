@@ -146,7 +146,7 @@
   padding: 0.5rem 0.75rem;
   font-size: 0.8125rem;
   line-height: 1.4;
-  transition: border-color 150ms ease, box-shadow 150ms ease;
+  transition: border-color 120ms ease;
 }
 
 .field-input:focus {
@@ -186,21 +186,13 @@
 .nav-link {
   color: var(--muted);
   border: 1px solid transparent;
-  transition:
-    background-color 140ms ease,
-    color 140ms ease,
-    border-color 140ms ease,
-    transform 150ms var(--ease-out);
+  transition: background-color 100ms ease, color 100ms ease;
 }
 
 .nav-link[aria-current="page"] {
   background-color: var(--accent-soft);
   color: var(--text);
   border-color: var(--accent-border);
-}
-
-.nav-link:active {
-  transform: scale(0.98);
 }
 
 .drawer-backdrop {
@@ -225,7 +217,7 @@
 
 .table-row,
 .list-row {
-  transition: background-color 120ms ease;
+  /* Instant row highlight on high-frequency table/list scanning (no trailing ghost fade) */
 }
 
 .meter-fill {
@@ -356,16 +348,11 @@ dialog.ro-modal[open] {
   background-color: var(--surface);
   padding: 0.25rem;
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.36);
-  transform-origin: top right;
   opacity: 1;
   transform: scale(1);
   transition:
     opacity 150ms var(--ease-out),
     transform 150ms var(--ease-out);
-}
-
-.ro-menu[data-flipped="true"] {
-  transform-origin: bottom right;
 }
 
 @starting-style {
@@ -385,18 +372,11 @@ dialog.ro-modal[open] {
   font-size: 0.75rem;
   font-weight: 500;
   text-align: left;
-  transition:
-    background-color 120ms ease,
-    transform 120ms var(--ease-out);
 }
 
 .ro-menu-item:disabled {
   opacity: 0.45;
   cursor: not-allowed;
-}
-
-.ro-menu-item:active:not(:disabled) {
-  transform: scale(0.98);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -423,8 +403,8 @@ dialog.ro-modal[open] {
   .drawer-backdrop,
   .choice-card,
   .ro-menu,
-  .ro-menu-item,
-  dialog.ro-modal[open] {
+  dialog.ro-modal[open],
+  dialog::backdrop {
     transition-property: background-color, border-color, color, opacity;
     transition-duration: 120ms;
     transition-timing-function: ease;
@@ -432,9 +412,7 @@ dialog.ro-modal[open] {
 
   .btn-primary:active:not(:disabled),
   .btn-secondary:active:not(:disabled),
-  .nav-link:active,
-  .choice-card:active,
-  .ro-menu-item:active:not(:disabled) {
+  .choice-card:active {
     transform: none;
   }
 }

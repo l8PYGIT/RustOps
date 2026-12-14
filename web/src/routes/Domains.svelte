@@ -605,7 +605,7 @@
       type="button"
       role="tab"
       aria-selected={activeTab === 'sites'}
-      class="flex-1 sm:flex-none rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors"
+      class="flex-1 sm:flex-none rounded-lg px-3.5 py-1.5 text-xs font-medium"
       style={activeTab === 'sites'
         ? 'background-color: var(--accent); color: var(--accent-text);'
         : 'color: var(--muted);'}
@@ -617,7 +617,7 @@
       type="button"
       role="tab"
       aria-selected={activeTab === 'defaults'}
-      class="flex-1 sm:flex-none rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors"
+      class="flex-1 sm:flex-none rounded-lg px-3.5 py-1.5 text-xs font-medium"
       style={activeTab === 'defaults'
         ? 'background-color: var(--accent); color: var(--accent-text);'
         : 'color: var(--muted);'}
@@ -629,7 +629,7 @@
       type="button"
       role="tab"
       aria-selected={activeTab === 'migrate'}
-      class="flex-1 sm:flex-none rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors inline-flex items-center justify-center gap-1.5"
+      class="flex-1 sm:flex-none rounded-lg px-3.5 py-1.5 text-xs font-medium inline-flex items-center justify-center gap-1.5"
       style={activeTab === 'migrate'
         ? 'background-color: var(--accent); color: var(--accent-text);'
         : 'color: var(--muted);'}

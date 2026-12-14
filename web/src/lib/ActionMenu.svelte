@@ -24,6 +24,7 @@
   let menuEl = $state<HTMLDivElement | null>(null);
   let menuTop = $state(0);
   let menuLeft = $state(0);
+  let originX = $state(176);
   let flippedUp = $state(false);
 
   function positionMenu() {
@@ -43,6 +44,8 @@
     const rawLeft = rect.right - menuWidth;
     const left = Math.max(8, Math.min(rawLeft, vw - menuWidth - 8));
 
+    const triggerCenterX = rect.left + rect.width / 2;
+    originX = Math.round(Math.max(12, Math.min(menuWidth - 12, triggerCenterX - left)));
     menuTop = top;
     menuLeft = left;
   }
@@ -140,8 +143,7 @@
     role="menu"
     aria-label={label}
     class="ro-menu"
-    data-flipped={flippedUp ? 'true' : 'false'}
-    style={`top: ${menuTop}px; left: ${menuLeft}px;`}
+    style={`top: ${menuTop}px; left: ${menuLeft}px; transform-origin: ${originX}px ${flippedUp ? '100%' : '0%'};`}
   >
     {#each items as item (item.id)}
       {#if item.dividerBefore}
