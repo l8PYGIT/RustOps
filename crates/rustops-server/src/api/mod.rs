@@ -9,6 +9,7 @@ pub mod infra;
 pub mod jobs;
 pub mod paas;
 pub mod services;
+pub mod stacks;
 pub mod supervisor;
 pub mod system;
 
@@ -187,6 +188,53 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/projects/{id}/adopt", post(services::adopt_project))
         .route("/api/v1/projects/{id}/deploy", post(deploy::trigger_deploy))
+        .route("/api/v1/projects/{id}/start", post(stacks::start_project))
+        .route("/api/v1/projects/{id}/stop", post(stacks::stop_project))
+        .route(
+            "/api/v1/projects/{id}/restart",
+            post(stacks::restart_project),
+        )
+        .route(
+            "/api/v1/projects/{id}/env-references",
+            get(stacks::get_project_env_references),
+        )
+        .route(
+            "/api/v1/stacks",
+            get(stacks::list_stacks).post(stacks::create_stack),
+        )
+        .route(
+            "/api/v1/stacks/{id}",
+            get(stacks::get_stack)
+                .patch(stacks::update_stack)
+                .delete(stacks::delete_stack),
+        )
+        .route(
+            "/api/v1/stacks/{id}/members",
+            axum::routing::put(stacks::set_stack_members),
+        )
+        .route(
+            "/api/v1/stacks/{id}/deploy",
+            post(stacks::trigger_stack_deploy),
+        )
+        .route("/api/v1/stacks/{id}/start", post(stacks::start_stack))
+        .route("/api/v1/stacks/{id}/stop", post(stacks::stop_stack))
+        .route("/api/v1/stacks/{id}/restart", post(stacks::restart_stack))
+        .route(
+            "/api/v1/stacks/{id}/secrets",
+            get(stacks::list_stack_secrets),
+        )
+        .route(
+            "/api/v1/stacks/{id}/secrets/dotenv",
+            get(stacks::get_stack_dotenv),
+        )
+        .route(
+            "/api/v1/stacks/{id}/secrets/bulk",
+            post(stacks::bulk_set_stack_secrets),
+        )
+        .route(
+            "/api/v1/stacks/{id}/secrets/{key}",
+            delete(stacks::delete_stack_secret),
+        )
         .route(
             "/api/v1/projects/{id}/database/apply",
             post(infra::apply_project_database_wizard),

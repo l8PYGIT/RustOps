@@ -25,6 +25,9 @@ pub struct ProjectRecord {
     pub network_alias: Option<String>,
     pub migrate_command: Option<String>,
     pub stack_services: Vec<ManifestComponent>,
+    pub stack_id: Option<String>,
+    pub deploy_order: i32,
+    pub active_env_fingerprint: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -49,6 +52,8 @@ pub struct NewProject {
     pub network_alias: Option<String>,
     pub migrate_command: Option<String>,
     pub stack_services: Vec<ManifestComponent>,
+    pub stack_id: Option<String>,
+    pub deploy_order: i32,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -68,6 +73,8 @@ pub struct UpdateProject {
     pub network_alias: Option<Option<String>>,
     pub migrate_command: Option<Option<String>>,
     pub stack_services: Option<Vec<ManifestComponent>>,
+    pub stack_id: Option<Option<String>>,
+    pub deploy_order: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,9 +155,9 @@ impl ProjectRepo {
                 id, slug, name, ownership, working_dir, repository_url, branch,
                 runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
                 db_mode, db_env_key, shared_network, network_alias, migrate_command, stack_services_json,
-                created_at, updated_at
+                stack_id, deploy_order, created_at, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?22)
             "#,
         )
         .bind(&id)
@@ -172,6 +179,8 @@ impl ProjectRepo {
         .bind(&new.network_alias)
         .bind(&new.migrate_command)
         .bind(&stack_json)
+        .bind(&new.stack_id)
+        .bind(new.deploy_order)
         .bind(&now)
         .execute(pool)
         .await?;
@@ -196,6 +205,9 @@ impl ProjectRepo {
             network_alias: new.network_alias,
             migrate_command: new.migrate_command,
             stack_services: new.stack_services,
+            stack_id: new.stack_id,
+            deploy_order: new.deploy_order,
+            active_env_fingerprint: None,
             created_at: now.clone(),
             updated_at: now,
         })
@@ -207,11 +219,33 @@ impl ProjectRepo {
             SELECT id, slug, name, ownership, working_dir, repository_url, branch,
                    runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
                    db_mode, db_env_key, shared_network, network_alias, migrate_command, stack_services_json,
-                   created_at, updated_at
+                   stack_id, deploy_order, active_env_fingerprint, created_at, updated_at
             FROM projects
             ORDER BY name ASC
             "#,
         )
+        .fetch_all(pool)
+        .await?;
+
+        rows.into_iter().map(row_to_project).collect()
+    }
+
+    pub async fn list_by_stack(
+        pool: &SqlitePool,
+        stack_id: &str,
+    ) -> Result<Vec<ProjectRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, slug, name, ownership, working_dir, repository_url, branch,
+                   runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
+                   db_mode, db_env_key, shared_network, network_alias, migrate_command, stack_services_json,
+                   stack_id, deploy_order, active_env_fingerprint, created_at, updated_at
+            FROM projects
+            WHERE stack_id = ?1
+            ORDER BY deploy_order ASC, slug ASC
+            "#,
+        )
+        .bind(stack_id)
         .fetch_all(pool)
         .await?;
 
@@ -227,7 +261,7 @@ impl ProjectRepo {
             SELECT id, slug, name, ownership, working_dir, repository_url, branch,
                    runtime, port, auto_deploy, compose_file, healthcheck_path, credential_id,
                    db_mode, db_env_key, shared_network, network_alias, migrate_command, stack_services_json,
-                   created_at, updated_at
+                   stack_id, deploy_order, active_env_fingerprint, created_at, updated_at
             FROM projects
             WHERE id = ?1 OR slug = ?1
             LIMIT 1
@@ -238,6 +272,73 @@ impl ProjectRepo {
         .await?;
 
         row.map(row_to_project).transpose()
+    }
+
+    pub async fn set_active_env_fingerprint(
+        pool: &SqlitePool,
+        project_id: &str,
+        fingerprint: &str,
+    ) -> Result<(), DbError> {
+        let now = now_rfc3339();
+        sqlx::query(
+            "UPDATE projects SET active_env_fingerprint = ?2, updated_at = ?3 WHERE id = ?1",
+        )
+        .bind(project_id)
+        .bind(fingerprint)
+        .bind(&now)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Checks whether `alias` collides with another project's DNS alias in the target scope.
+    /// When `stack_scope` is `Some(stack_id)`, checks uniqueness within that stack.
+    /// When `stack_scope` is `None`, checks global `rustops-shared` alias & slug collisions.
+    pub async fn find_alias_conflict(
+        pool: &SqlitePool,
+        alias: &str,
+        exclude_project_id: &str,
+        stack_scope: Option<&str>,
+    ) -> Result<Option<String>, DbError> {
+        let clean = alias.trim().to_ascii_lowercase();
+        let row = if let Some(sid) = stack_scope {
+            sqlx::query(
+                r#"
+                SELECT slug
+                FROM projects
+                WHERE stack_id = ?1
+                  AND id != ?2
+                  AND LOWER(COALESCE(NULLIF(TRIM(network_alias), ''), REPLACE(slug, '_', '-'))) = ?3
+                LIMIT 1
+                "#,
+            )
+            .bind(sid)
+            .bind(exclude_project_id)
+            .bind(&clean)
+            .fetch_optional(pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT slug
+                FROM projects
+                WHERE id != ?1
+                  AND (
+                    REPLACE(LOWER(slug), '_', '-') = ?2
+                    OR (
+                      shared_network = 1
+                      AND LOWER(COALESCE(NULLIF(TRIM(network_alias), ''), REPLACE(slug, '_', '-'))) = ?2
+                    )
+                  )
+                LIMIT 1
+                "#,
+            )
+            .bind(exclude_project_id)
+            .bind(&clean)
+            .fetch_optional(pool)
+            .await?
+        };
+        Ok(row.and_then(|r| r.try_get::<String, _>("slug").ok()))
     }
 
     pub async fn update(
@@ -263,6 +364,8 @@ impl ProjectRepo {
         let network_alias = patch.network_alias.unwrap_or(existing.network_alias);
         let migrate_command = patch.migrate_command.unwrap_or(existing.migrate_command);
         let stack_services = patch.stack_services.unwrap_or(existing.stack_services);
+        let stack_id = patch.stack_id.unwrap_or(existing.stack_id);
+        let deploy_order = patch.deploy_order.unwrap_or(existing.deploy_order);
         let stack_json = if stack_services.is_empty() {
             None
         } else {
@@ -288,7 +391,9 @@ impl ProjectRepo {
                 network_alias = ?14,
                 migrate_command = ?15,
                 stack_services_json = ?16,
-                updated_at = ?17
+                stack_id = ?17,
+                deploy_order = ?18,
+                updated_at = ?19
             WHERE id = ?1
             "#,
         )
@@ -308,6 +413,8 @@ impl ProjectRepo {
         .bind(&network_alias)
         .bind(&migrate_command)
         .bind(&stack_json)
+        .bind(&stack_id)
+        .bind(deploy_order)
         .bind(&now)
         .execute(pool)
         .await?;
@@ -462,6 +569,13 @@ fn row_to_project(row: sqlx::sqlite::SqliteRow) -> Result<ProjectRecord, DbError
         network_alias: row.try_get("network_alias")?,
         migrate_command: row.try_get("migrate_command")?,
         stack_services,
+        stack_id: row.try_get("stack_id")?,
+        deploy_order: row
+            .try_get::<i64, _>("deploy_order")
+            .ok()
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(100),
+        active_env_fingerprint: row.try_get("active_env_fingerprint")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })

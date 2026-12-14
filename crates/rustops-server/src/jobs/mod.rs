@@ -1,5 +1,6 @@
 pub mod deploy;
 pub mod discovery_scan;
+pub mod stack_deploy;
 pub mod system_check;
 
 use std::collections::HashMap;
@@ -384,6 +385,18 @@ impl JobRunner {
             }
             "project.rollback" => {
                 deploy::execute_rollback(&self.db, self.agent.as_ref(), &self.events, job).await
+            }
+            "stack.deploy" => {
+                stack_deploy::execute_stack_deploy(
+                    &self.db,
+                    self.agent.as_ref(),
+                    &self.events,
+                    &self.cipher,
+                    &self.staging_root,
+                    job,
+                    cancel,
+                )
+                .await
             }
             other => Err(JobRunnerError::UnsupportedKind(other.to_owned())),
         }

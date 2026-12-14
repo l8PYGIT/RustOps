@@ -171,6 +171,73 @@ pub async fn clone_repository(
     })
 }
 
+const GIT_LS_REMOTE_TIMEOUT_SECS: u64 = 20;
+
+/// Queries the remote Git repository's branch HEAD short SHA (12 chars) using `git ls-remote`
+/// without cloning, reusing the exact same secure `GIT_CONFIG_*` environment authentication.
+pub async fn remote_head_sha(
+    repo_url: &str,
+    branch: &str,
+    git_auth: Option<(&str, &str)>,
+) -> Result<Option<String>, String> {
+    let clean_url = validate_git_url(repo_url)?;
+    let clean_branch = validate_git_branch(branch)?;
+
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_ALLOW_PROTOCOL", "https:http:file");
+
+    let mut extra_secrets: Vec<String> = Vec::new();
+    if let Some((user, tok)) = git_auth.and_then(|(u, t)| {
+        let t = t.trim();
+        let u = u.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some((if u.is_empty() { "x-access-token" } else { u }, t))
+        }
+    }) {
+        extra_secrets.push(tok.to_owned());
+        let encoded = BASE64_STD.encode(format!("{user}:{tok}"));
+        extra_secrets.push(encoded.clone());
+        cmd.env("GIT_CONFIG_COUNT", "1");
+        cmd.env("GIT_CONFIG_KEY_0", "http.extraheader");
+        cmd.env(
+            "GIT_CONFIG_VALUE_0",
+            format!("AUTHORIZATION: basic {encoded}"),
+        );
+    }
+
+    let ref_name = format!("refs/heads/{clean_branch}");
+    cmd.args(["ls-remote", "--heads", "--", &clean_url, &ref_name]);
+
+    let out = tokio::time::timeout(
+        Duration::from_secs(GIT_LS_REMOTE_TIMEOUT_SECS),
+        cmd.output(),
+    )
+    .await
+    .map_err(|_| format!("git ls-remote timed out after {GIT_LS_REMOTE_TIMEOUT_SECS}s"))?
+    .map_err(|err| format!("failed executing git binary: {err}"))?;
+
+    if !out.status.success() {
+        let stderr = redact_log_line(&String::from_utf8_lossy(&out.stderr), &extra_secrets);
+        return Err(format!(
+            "git ls-remote failed (exit {:?}): {}",
+            out.status.code(),
+            stderr.trim()
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let sha = stdout
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().next())
+        .map(|full| full.chars().take(12).collect::<String>())
+        .filter(|s| !s.is_empty());
+    Ok(sha)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +292,11 @@ mod tests {
             .expect("real git clone must succeed");
         assert!(res.commit_sha.len() >= 7);
         assert!(staging.join("index.html").is_file());
+
+        let remote_sha = remote_head_sha(&repo_url, "main", None)
+            .await
+            .expect("git ls-remote should succeed")
+            .expect("branch ref should exist");
+        assert_eq!(remote_sha, res.commit_sha);
     }
 }

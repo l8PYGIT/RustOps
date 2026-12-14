@@ -134,6 +134,21 @@ pub enum AgentOperation {
         components: Vec<ManifestComponent>,
         #[serde(default)]
         sqlite_volume: Option<(String, String)>,
+        #[serde(default)]
+        stack_network: Option<String>,
+        #[serde(default)]
+        stack_alias: Option<String>,
+        #[serde(default = "default_true")]
+        shared_network_expose_alias: bool,
+    },
+    ProjectLifecycle {
+        project_slug: String,
+        action: ServiceActionKind,
+        #[serde(default)]
+        compose_file: Option<String>,
+    },
+    RemoveStackNetwork {
+        network_name: String,
     },
     ProvisionPostgres {
         project_slug: String,
@@ -460,6 +475,11 @@ pub enum AgentResponse {
         stdout: String,
         stderr: String,
         service: String,
+    },
+    StackNetworkRemoved {
+        network_name: String,
+        removed: bool,
+        message: String,
     },
     ReleaseActivated {
         active_symlink: String,

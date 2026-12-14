@@ -2,6 +2,15 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [2.0.0] - 2026-12-14 — App Stacks 2.0 (Multi-Repo Stacks, Isolated Stack Networks, `${{alias.PROP}}` Reference Variables & Smart Ordered Deploy)
+
+### Added
+- **App Stacks Data Model & API (`migrations/0011_project_stacks.sql`, `/api/v1/stacks/*`):** Group 2+ independent Git repositories into a named **App Stack** with ordered `deploy_order`, encrypted Stack Shared Secrets (`stack_secrets`, `XChaCha20-Poly1305`), `ON DELETE SET NULL` safe detach, and both stack-level and per-project lifecycle controls (`POST /api/v1/projects/{id}/{start|stop|restart}` + `POST /api/v1/stacks/{id}/{start|stop|restart}` with reverse-order `stop`).
+- **Least-Privilege Dual-Network Isolation (`rustops-stack-<slug>`):** Isolated stacks get their own Docker bridge (`rustops-stack-<slug>`) created/cleaned by `rustops-agent`, with stack-scoped DNS aliases (eliminating cross-stack alias collisions and fixing global `network_alias` collision checks). Managed PostgreSQL members attach an aliasless DB-only leg to `rustops-shared`.
+- **Cross-Project Reference Variables & Drift Detection (`deploy/env_resolver.rs`, `GET /api/v1/projects/{id}/env-references`):** Single-pass same-stack `${{shared.KEY}}` and `${{alias.INTERNAL_URL|HOST|PORT|HOSTPORT|PUBLIC_URL|<SECRET>}}` resolution (e.g. `${{api.DATABASE_URL}}`), log redaction, automatic topology wiring extraction, and SHA-256 `active_env_fingerprint` (`stale_env`) drift indicators.
+- **VPS-Safe Sequential Smart Stack Deploy (`jobs/stack_deploy.rs`):** Deploys stack members strictly sequentially by `(deploy_order ASC, slug ASC)` with `git ls-remote` + `env_fingerprint` skipping in `smart` mode, `force` rebuild option, fail-fast healthcheck gating, and live SSE step progress.
+- **Grouped Projects & Stacks UI (`StackCard.svelte`, `StackModals.svelte`, `Projects.svelte`):** Unified `/projects` view with `Grouped / All` toggle, auto-rendered Wiring strip, live deploy progress rail, native `<dialog>` confirmations, 1-click `${{...}}` reference chips in Project → Environment, and renamed inner `Database & Services` tab.
+
 ## [1.9.0] - 2026-12-14 — Databases & Network Manager, 5-Mode Database Wizard, Persistent SQLite, Multi-Part Stacks & Migrations
 
 ### Added

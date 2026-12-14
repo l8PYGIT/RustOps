@@ -8,28 +8,40 @@
     deleteDomain,
     deleteProject,
     deleteProjectSecret,
+    deleteStack,
     formatTimestamp,
     generateWebhookSecret,
     getNginxSettings,
     getProject,
     getProjectDotenv,
+    getProjectEnvReferences,
     isAbortError,
     listCredentialRepos,
     listCredentials,
     listProjects,
+    listStacks,
     rollbackDeployment,
+    runProjectLifecycle,
+    runStackLifecycle,
     setProjectSecret,
     triggerDeploy,
+    triggerStackDeploy,
     updateProject,
     type CredentialView,
     type NginxSettingsView,
     type NginxSslMode,
     type ProjectDetailResponse,
+    type ProjectEnvReferencesView,
+    type ProjectLifecycleAction,
     type ProjectView,
     type RemoteRepoView,
     type SseSubscribe,
+    type StackDeployMode,
+    type StackOverviewView,
   } from '../lib/api';
   import StackBuilderPanel from '../lib/StackBuilderPanel.svelte';
+  import StackCard from '../lib/StackCard.svelte';
+  import StackModals, { type StackModalMode } from '../lib/StackModals.svelte';
 
   interface Props {
     subscribeSse: SseSubscribe;
@@ -41,13 +53,23 @@
 
   type ViewState = 'loading' | 'error' | 'empty' | 'synced';
   type DetailTab = 'deployments' | 'stack' | 'env' | 'git' | 'domains';
+  type ProjectsViewMode = 'grouped' | 'all';
 
   let viewState = $state<ViewState>('loading');
+  let viewMode = $state<ProjectsViewMode>('grouped');
   let projects = $state<ProjectView[]>([]);
+  let stacks = $state<StackOverviewView[]>([]);
   let credentials = $state<CredentialView[]>([]);
   let nginxSettings = $state<NginxSettingsView | null>(null);
   let errorMessage = $state<string | null>(null);
   let feedback = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  // Stack modal & action busy state
+  let stackModalMode = $state<StackModalMode | null>(null);
+  let busyStackAction = $state<string | null>(null);
+  let busyProjectAction = $state<string | null>(null);
+
+  let standaloneProjects = $derived(projects.filter((p) => !p.stack_id));
 
   // Create form state
   let showCreateForm = $state(false);
@@ -64,6 +86,7 @@
   let formCredentialId = $state('');
   let formGitToken = $state('');
   let formAutoDeploy = $state(false);
+  let formStackId = $state('');
 
   // Remote repo picker state
   let remoteRepos = $state<RemoteRepoView[]>([]);
@@ -87,6 +110,7 @@
   let selectedSlug = $state<string | null>(null);
   let detailState = $state<'loading' | 'error' | 'synced'>('loading');
   let detail = $state<ProjectDetailResponse | null>(null);
+  let envRefs = $state<ProjectEnvReferencesView | null>(null);
   let detailError = $state<string | null>(null);
   let activeTab = $state<DetailTab>('deployments');
   let deploying = $state(false);
@@ -215,13 +239,15 @@
     }
 
     try {
-      const [projRes, credRes, nginxRes] = await Promise.all([
+      const [projRes, stackRes, credRes, nginxRes] = await Promise.all([
         listProjects(controller.signal),
+        listStacks(controller.signal).catch(() => ({ stacks: [], total: 0 })),
         listCredentials(controller.signal).catch(() => ({ credentials: [], total: 0 })),
         getNginxSettings(controller.signal).catch(() => null),
       ]);
       if (seq !== listSeq) return;
       projects = projRes.projects;
+      stacks = stackRes.stacks;
       credentials = credRes.credentials;
       if (nginxRes) {
         nginxSettings = nginxRes.settings;
@@ -229,7 +255,8 @@
         domainCertPath = nginxRes.settings.default_ssl_cert_path ?? '';
         domainKeyPath = nginxRes.settings.default_ssl_key_path ?? '';
       }
-      viewState = projRes.projects.length === 0 ? 'empty' : 'synced';
+      viewState =
+        projRes.projects.length === 0 && stackRes.stacks.length === 0 ? 'empty' : 'synced';
     } catch (err) {
       if (isAbortError(err) || seq !== listSeq) return;
       if (err instanceof ApiClientError && err.status === 401) return;
@@ -253,9 +280,13 @@
     }
 
     try {
-      const res = await getProject(slug, controller.signal);
+      const [res, refs] = await Promise.all([
+        getProject(slug, controller.signal),
+        getProjectEnvReferences(slug, controller.signal).catch(() => null),
+      ]);
       if (seq !== detailSeq) return;
       detail = res;
+      envRefs = refs;
       editRepo = res.project.repository_url ?? '';
       editBranch = res.project.branch ?? 'main';
       editRuntime = res.project.runtime ?? 'auto';
@@ -279,6 +310,7 @@
   function closeDetail() {
     selectedSlug = null;
     detail = null;
+    envRefs = null;
     confirmDelete = false;
     revealedWebhookSecret = null;
     void loadProjects(true);
@@ -310,6 +342,7 @@
         credential_id: formCredentialId || undefined,
         git_token: formCredentialId ? undefined : formGitToken.trim() || undefined,
         auto_deploy: formAutoDeploy,
+        stack_id: formStackId || undefined,
       });
 
       feedback = {
@@ -329,6 +362,7 @@
       formCredentialId = '';
       formGitToken = '';
       formAutoDeploy = false;
+      formStackId = '';
 
       await loadProjects(true);
       await openProject(res.project.slug);
@@ -614,6 +648,108 @@
     }
   }
 
+  async function handleProjectLifecycle(slug: string, action: ProjectLifecycleAction) {
+    if (busyProjectAction) return;
+    busyProjectAction = `${slug}:${action}`;
+    feedback = null;
+    try {
+      const res = await runProjectLifecycle(slug, action);
+      feedback = { kind: 'ok', text: res.message };
+      if (selectedSlug === slug) {
+        void openProject(slug, true);
+      } else {
+        void loadProjects(true);
+      }
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : `Failed to ${action} project '${slug}'.`,
+      };
+    } finally {
+      busyProjectAction = null;
+    }
+  }
+
+  async function handleDeployStack(stackSlug: string, mode: StackDeployMode) {
+    if (busyStackAction) return;
+    busyStackAction = `${stackSlug}:deploy`;
+    feedback = null;
+    try {
+      const res = await triggerStackDeploy(stackSlug, mode);
+      feedback = {
+        kind: 'ok',
+        text: `Queued sequential ${mode === 'smart' ? 'Smart (Changed-Only)' : 'Force All'} stack deploy for '${stackSlug}' (job ${res.job_id.slice(0, 8)}).`,
+      };
+      void loadProjects(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : `Failed triggering deploy for stack '${stackSlug}'.`,
+      };
+    } finally {
+      busyStackAction = null;
+    }
+  }
+
+  async function handleStackLifecycle(stackSlug: string, action: ProjectLifecycleAction) {
+    if (busyStackAction) return;
+    busyStackAction = `${stackSlug}:${action}`;
+    feedback = null;
+    try {
+      const res = await runStackLifecycle(stackSlug, action);
+      feedback = {
+        kind: res.failed === 0 ? 'ok' : 'err',
+        text:
+          res.failed === 0
+            ? `Stack '${stackSlug}': ${action} completed across ${res.succeeded} project(s).`
+            : `Stack '${stackSlug}': ${action} finished with ${res.succeeded} succeeded and ${res.failed} failed.`,
+      };
+      void loadProjects(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : `Failed to ${action} stack '${stackSlug}'.`,
+      };
+    } finally {
+      busyStackAction = null;
+    }
+  }
+
+  async function handleDeleteStack(overview: StackOverviewView) {
+    if (busyStackAction) return;
+    busyStackAction = `${overview.stack.slug}:delete`;
+    feedback = null;
+    try {
+      await deleteStack(overview.stack.slug);
+      feedback = {
+        kind: 'ok',
+        text: `Deleted stack '${overview.stack.name}'. Member projects are now Standalone.`,
+      };
+      void loadProjects(true);
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : `Failed deleting stack '${overview.stack.slug}'.`,
+      };
+    } finally {
+      busyStackAction = null;
+    }
+  }
+
+  function insertReferenceChip(expression: string, label: string) {
+    if (envMode === 'single') {
+      envValue = envValue ? `${envValue}${expression}` : expression;
+      if (!envKey.trim()) {
+        const cleanKey = label.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase();
+        envKey = cleanKey;
+      }
+    } else {
+      const keyGuess = label.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase();
+      const line = `${keyGuess}=${expression}`;
+      bulkDotenv = bulkDotenv.trim().length > 0 ? `${bulkDotenv.trimEnd()}\n${line}` : line;
+    }
+  }
+
   function stateStyle(state: string): string {
     if (state === 'succeeded') {
       return 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);';
@@ -637,22 +773,40 @@
   onMount(() => {
     void loadProjects();
     let sseTimer: ReturnType<typeof setTimeout> | null = null;
-    const unsub = subscribeSse('deployment.updated', () => {
-      if (!selectedSlug) return;
-      if (sseTimer) clearTimeout(sseTimer);
-      sseTimer = setTimeout(() => {
-        sseTimer = null;
-        if (selectedSlug) {
-          void openProject(selectedSlug, true);
-        }
-      }, 100);
+    let stackSseTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsubDep = subscribeSse('deployment.updated', () => {
+      if (selectedSlug) {
+        if (sseTimer) clearTimeout(sseTimer);
+        sseTimer = setTimeout(() => {
+          sseTimer = null;
+          if (selectedSlug) {
+            void openProject(selectedSlug, true);
+          }
+        }, 120);
+      } else {
+        if (stackSseTimer) clearTimeout(stackSseTimer);
+        stackSseTimer = setTimeout(() => {
+          stackSseTimer = null;
+          void loadProjects(true);
+        }, 180);
+      }
+    });
+    const unsubJob = subscribeSse('job.updated', () => {
+      if (selectedSlug) return;
+      if (stackSseTimer) clearTimeout(stackSseTimer);
+      stackSseTimer = setTimeout(() => {
+        stackSseTimer = null;
+        void loadProjects(true);
+      }, 150);
     });
     return () => {
       if (sseTimer) clearTimeout(sseTimer);
+      if (stackSseTimer) clearTimeout(stackSseTimer);
       listController?.abort();
       detailController?.abort();
       reposController?.abort();
-      unsub();
+      unsubDep();
+      unsubJob();
     };
   });
 </script>
@@ -696,6 +850,22 @@
                 Credential: {detail.credential.name}
               </span>
             {/if}
+            {#if envRefs?.stack_slug}
+              <span
+                class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium mono-tabular"
+                style="background-color: var(--accent-soft); border-color: var(--accent-border); color: var(--accent);"
+              >
+                Stack: {envRefs.stack_name ?? envRefs.stack_slug} · #{detail.project.deploy_order} · alias: {envRefs.effective_alias}
+              </span>
+            {/if}
+            {#if envRefs?.stale_env}
+              <span
+                class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
+                style="background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);"
+              >
+                Env changed
+              </span>
+            {/if}
           </div>
           <p class="text-xs mono-tabular wrap-anywhere" style="color: var(--muted);">
             {#if detail.project.repository_url}
@@ -720,6 +890,30 @@
             disabled={deploying}
           >
             {deploying ? 'Queueing…' : 'Deploy Now'}
+          </button>
+          <button
+            type="button"
+            class="btn-secondary rounded-md px-2.5 py-2 text-xs font-medium disabled:opacity-60"
+            onclick={() => handleProjectLifecycle(detail!.project.slug, 'start')}
+            disabled={Boolean(busyProjectAction)}
+          >
+            Start
+          </button>
+          <button
+            type="button"
+            class="btn-secondary rounded-md px-2.5 py-2 text-xs font-medium disabled:opacity-60"
+            onclick={() => handleProjectLifecycle(detail!.project.slug, 'restart')}
+            disabled={Boolean(busyProjectAction)}
+          >
+            Restart
+          </button>
+          <button
+            type="button"
+            class="btn-secondary rounded-md px-2.5 py-2 text-xs font-medium disabled:opacity-60"
+            onclick={() => handleProjectLifecycle(detail!.project.slug, 'stop')}
+            disabled={Boolean(busyProjectAction)}
+          >
+            Stop
           </button>
           <button
             type="button"
@@ -789,8 +983,8 @@
             id: 'stack',
             label:
               detail.project.stack_services.length > 0
-                ? `Database & Stack (${detail.project.stack_services.length})`
-                : 'Database & Stack',
+                ? `Database & Services (${detail.project.stack_services.length})`
+                : 'Database & Services',
           },
           { id: 'env', label: `Environment (${detail.secrets.length})` },
           { id: 'git', label: 'Git & Webhook' },
@@ -926,6 +1120,93 @@
               WEBHOOK_SECRET: {detail.has_webhook_secret ? 'Configured' : 'Not set'}
             </span>
           </div>
+
+          {#if envRefs?.stale_env}
+            <div
+              class="rounded-md border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+              style="background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);"
+            >
+              <span>
+                Environment changed (Stack Shared Env, sibling reference, or project secrets differ from the running release). Redeploy to apply.
+              </span>
+              <button
+                type="button"
+                class="btn-primary rounded-md px-3 py-1.5 text-xs font-medium shrink-0"
+                onclick={() => handleDeploy(detail!.project.slug)}
+                disabled={deploying}
+              >
+                Redeploy Now
+              </button>
+            </div>
+          {/if}
+
+          {#if envRefs?.env_error}
+            <div
+              role="alert"
+              class="rounded-md border px-4 py-3 text-xs wrap-anywhere"
+              style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
+            >
+              Reference resolution warning: {envRefs.env_error}
+            </div>
+          {/if}
+
+          {#if envRefs?.stack_slug}
+            <div class="panel-card p-4 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="text-xs font-semibold">
+                  Stack Wiring &amp; 1-Click Reference Variables ({envRefs.stack_name ?? envRefs.stack_slug})
+                </div>
+                {#if envRefs.network_name}
+                  <span class="text-[11px] mono-tabular" style="color: var(--muted);">
+                    net: {envRefs.network_name} · alias: {envRefs.effective_alias}
+                  </span>
+                {/if}
+              </div>
+
+              {#if envRefs.inherited_keys.length > 0 || envRefs.overridden_keys.length > 0}
+                <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span style="color: var(--muted);">Inherited from Stack:</span>
+                  {#each envRefs.inherited_keys as key (key)}
+                    <span
+                      class="rounded border px-2 py-0.5 mono-tabular"
+                      style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
+                    >
+                      {key}
+                    </span>
+                  {/each}
+                  {#each envRefs.overridden_keys as key (key)}
+                    <span
+                      class="rounded border px-2 py-0.5 mono-tabular"
+                      style="background-color: var(--surface-elevated); color: var(--muted);"
+                      title="Overridden by a project-level secret"
+                    >
+                      {key} (overridden)
+                    </span>
+                  {/each}
+                </div>
+              {/if}
+
+              {#if envRefs.chips.length > 0}
+                <div class="space-y-1.5">
+                  <div class="text-[11px]" style="color: var(--muted);">
+                    Click any chip to insert into the editor below:
+                  </div>
+                  <div class="flex flex-wrap gap-1.5">
+                    {#each envRefs.chips as chip (chip.expression)}
+                      <button
+                        type="button"
+                        class="btn-secondary rounded-md px-2.5 py-1 text-[11px] mono-tabular"
+                        title={chip.preview ? `Resolves to ${chip.preview}` : 'Resolves securely at deploy time'}
+                        onclick={() => insertReferenceChip(chip.expression, chip.label)}
+                      >
+                        + {chip.expression}
+                      </button>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+            </div>
+          {/if}
 
           <div class="panel-card p-5 space-y-4">
             <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1436,13 +1717,47 @@
   <section class="space-y-6" aria-labelledby="projects-heading">
     <header class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 id="projects-heading" class="text-xl font-semibold tracking-tight">Projects</h1>
+        <h1 id="projects-heading" class="text-xl font-semibold tracking-tight">Projects &amp; Stacks</h1>
         <p class="text-sm mt-0.5" style="color: var(--muted);">
-          Deploy GitHub repositories directly with Docker Compose, Dockerfile, Node, Static, or Python runtimes.
+          Deploy standalone repos or group related repositories into isolated App Stacks with shared env &amp; ordered deploys.
         </p>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2.5">
+      <div class="flex flex-wrap items-center gap-2">
+        <div
+          class="inline-flex rounded-md border p-0.5"
+          style="background-color: var(--bg);"
+          role="group"
+          aria-label="Projects view mode"
+        >
+          <button
+            type="button"
+            class="rounded px-2.5 py-1 text-xs font-medium"
+            style={viewMode === 'grouped'
+              ? 'background-color: var(--accent); color: var(--accent-text);'
+              : 'color: var(--muted);'}
+            onclick={() => (viewMode = 'grouped')}
+          >
+            Grouped
+          </button>
+          <button
+            type="button"
+            class="rounded px-2.5 py-1 text-xs font-medium"
+            style={viewMode === 'all'
+              ? 'background-color: var(--accent); color: var(--accent-text);'
+              : 'color: var(--muted);'}
+            onclick={() => (viewMode = 'all')}
+          >
+            All ({projects.length})
+          </button>
+        </div>
+        <button
+          type="button"
+          class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
+          onclick={() => (stackModalMode = { kind: 'create' })}
+        >
+          + New Stack
+        </button>
         <button
           type="button"
           class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium"
@@ -1703,6 +2018,22 @@
               style="background-color: var(--bg); color: var(--text);"
             />
           </div>
+          {#if stacks.length > 0}
+            <div>
+              <label for="new-stack" class="block text-xs font-medium mb-1" style="color: var(--muted);">Assign to App Stack (optional)</label>
+              <select
+                id="new-stack"
+                bind:value={formStackId}
+                class="w-full rounded-md border px-3 py-2 text-base sm:text-xs"
+                style="background-color: var(--bg); color: var(--text);"
+              >
+                <option value="">Standalone (no stack)</option>
+                {#each stacks as st (st.stack.id)}
+                  <option value={st.stack.id}>{st.stack.name} ({st.stack.slug})</option>
+                {/each}
+              </select>
+            </div>
+          {/if}
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
@@ -1758,6 +2089,105 @@
           + New Project
         </button>
       </div>
+    {:else if viewMode === 'grouped' && stacks.length > 0}
+      <div class="space-y-6">
+        <div class="space-y-4">
+          {#each stacks as overview (overview.stack.id)}
+            <StackCard
+              {overview}
+              {busyStackAction}
+              {busyProjectAction}
+              onOpenProject={(slug) => openProject(slug)}
+              onDeployProject={(slug) => handleDeploy(slug)}
+              onProjectLifecycle={(slug, action) => handleProjectLifecycle(slug, action)}
+              onDeployStack={(slug, mode) => handleDeployStack(slug, mode)}
+              onStackLifecycle={(slug, action) => handleStackLifecycle(slug, action)}
+              onOpenMembers={(ov) => (stackModalMode = { kind: 'members', overview: ov })}
+              onOpenSharedEnv={(ov) => (stackModalMode = { kind: 'env', overview: ov })}
+              onEditStack={(ov) => (stackModalMode = { kind: 'edit', overview: ov })}
+              onDeleteStack={(ov) => handleDeleteStack(ov)}
+            />
+          {/each}
+        </div>
+
+        {#if standaloneProjects.length > 0}
+          <div class="space-y-3">
+            <h2 class="text-xs font-semibold uppercase tracking-wider" style="color: var(--muted);">
+              Standalone Projects ({standaloneProjects.length})
+            </h2>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {#each standaloneProjects as p (p.id)}
+                <article class="panel-card p-5 flex flex-col justify-between gap-4">
+                  <div class="space-y-2 min-w-0">
+                    <div class="flex items-start justify-between gap-2">
+                      <div class="min-w-0">
+                        <h3 class="text-sm font-semibold truncate">{p.name}</h3>
+                        <div class="mono-tabular text-xs" style="color: var(--muted);">{p.slug}</div>
+                      </div>
+                      <span
+                        class="rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap shrink-0"
+                        style="background-color: var(--surface-elevated); color: var(--muted);"
+                      >
+                        {p.runtime}
+                      </span>
+                    </div>
+
+                    <div class="text-xs mono-tabular wrap-anywhere" style="color: var(--muted);">
+                      {#if p.repository_url}
+                        {p.repository_url} · {p.branch ?? 'main'}
+                      {:else}
+                        {p.working_dir}
+                      {/if}
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-2 text-[11px]">
+                      {#if p.port}
+                        <span class="rounded border px-2 py-0.5 mono-tabular" style="background-color: var(--bg); color: var(--muted);">
+                          127.0.0.1:{p.port}
+                        </span>
+                      {/if}
+                      {#if p.auto_deploy}
+                        <span
+                          class="rounded border px-2 py-0.5"
+                          style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
+                        >
+                          Auto-deploy
+                        </span>
+                      {/if}
+                    </div>
+                  </div>
+
+                  <div class="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t">
+                    <button
+                      type="button"
+                      class="btn-secondary rounded-md px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
+                      onclick={() => handleProjectLifecycle(p.slug, 'restart')}
+                      disabled={Boolean(busyProjectAction)}
+                    >
+                      Restart
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
+                      onclick={() => openProject(p.slug)}
+                    >
+                      Manage
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-primary rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+                      onclick={() => handleDeploy(p.slug)}
+                      disabled={deploying}
+                    >
+                      Deploy
+                    </button>
+                  </div>
+                </article>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </div>
     {:else}
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         {#each projects as p (p.id)}
@@ -1788,6 +2218,15 @@
                 {#if p.port}
                   <span class="rounded border px-2 py-0.5 mono-tabular" style="background-color: var(--bg); color: var(--muted);">
                     127.0.0.1:{p.port}
+                  </span>
+                {/if}
+                {#if p.stack_id}
+                  {@const parentStack = stacks.find((s) => s.stack.id === p.stack_id)}
+                  <span
+                    class="rounded border px-2 py-0.5 mono-tabular"
+                    style="background-color: var(--accent-soft); border-color: var(--accent-border); color: var(--accent);"
+                  >
+                    Stack: {parentStack?.stack.slug ?? 'grouped'} · #{p.deploy_order}
                   </span>
                 {/if}
                 {#if p.auto_deploy}
@@ -1822,5 +2261,15 @@
         {/each}
       </div>
     {/if}
+
+    <StackModals
+      mode={stackModalMode}
+      allProjects={projects}
+      onClose={() => (stackModalMode = null)}
+      onSaved={(msg) => {
+        feedback = { kind: 'ok', text: msg };
+        void loadProjects(true);
+      }}
+    />
   </section>
 {/if}

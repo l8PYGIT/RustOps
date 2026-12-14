@@ -62,6 +62,10 @@ pub struct CreateProjectRequest {
     pub migrate_command: Option<String>,
     #[serde(default)]
     pub stack_services: Option<Vec<ManifestComponent>>,
+    #[serde(default)]
+    pub stack_id: Option<String>,
+    #[serde(default)]
+    pub deploy_order: Option<i32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -84,6 +88,9 @@ pub struct UpdateProjectRequest {
     pub network_alias: Option<String>,
     pub migrate_command: Option<String>,
     pub stack_services: Option<Vec<ManifestComponent>>,
+    pub stack_id: Option<String>,
+    pub clear_stack: Option<bool>,
+    pub deploy_order: Option<i32>,
 }
 
 fn validate_runtime_mode(raw: &str) -> Result<String, &'static str> {
@@ -277,8 +284,29 @@ pub async fn create_project(
         validate_manifest_components(&stack_services)
             .map_err(|msg| ApiError::bad_request(&request_id, msg))?;
     }
-    let shared_network = req.shared_network.unwrap_or(false)
-        || matches!(db_mode.as_str(), "shared_postgres" | "dedicated_postgres");
+    let shared_network = req.shared_network.unwrap_or(matches!(
+        db_mode.as_str(),
+        "shared_postgres" | "dedicated_postgres"
+    ));
+
+    let stack_id = match req
+        .stack_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(sid) => {
+            let stack = crate::db::StackRepo::get_by_id_or_slug(&state.db.reader, sid)
+                .await
+                .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+                .ok_or_else(|| {
+                    ApiError::bad_request(&request_id, format!("stack '{sid}' not found"))
+                })?;
+            Some(stack.id)
+        }
+        None => None,
+    };
+    let deploy_order = req.deploy_order.unwrap_or(100).clamp(1, 9999);
 
     let project = ProjectRepo::create(
         &state.db.writer,
@@ -301,6 +329,8 @@ pub async fn create_project(
             network_alias,
             migrate_command,
             stack_services,
+            stack_id,
+            deploy_order,
         },
     )
     .await
@@ -509,6 +539,25 @@ pub async fn update_project(
             .map_err(|msg| ApiError::bad_request(&request_id, msg))?;
     }
 
+    let stack_id = if req.clear_stack == Some(true) {
+        Some(None)
+    } else if let Some(raw) = req.stack_id.as_deref() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Some(None)
+        } else {
+            let stack = crate::db::StackRepo::get_by_id_or_slug(&state.db.reader, trimmed)
+                .await
+                .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+                .ok_or_else(|| {
+                    ApiError::bad_request(&request_id, format!("stack '{trimmed}' not found"))
+                })?;
+            Some(Some(stack.id))
+        }
+    } else {
+        None
+    };
+
     let patch = UpdateProject {
         name: req
             .name
@@ -542,6 +591,8 @@ pub async fn update_project(
         network_alias,
         migrate_command,
         stack_services: req.stack_services,
+        stack_id,
+        deploy_order: req.deploy_order.map(|o| o.clamp(1, 9999)),
     };
 
     let updated = ProjectRepo::update(&state.db.writer, &existing.id, patch)

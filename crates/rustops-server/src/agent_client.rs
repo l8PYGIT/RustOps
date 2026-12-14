@@ -484,6 +484,27 @@ impl AgentClient for FakeAgentClient {
                 build_log: Some(format!("[fake-stage] staged {project_slug}/{release_id}")),
                 detected_runtime: runtime_mode.or_else(|| Some("static".to_owned())),
             }),
+            AgentOperation::ProjectLifecycle {
+                project_slug,
+                action,
+                ..
+            } => {
+                let status = match action {
+                    ServiceActionKind::Start | ServiceActionKind::Restart => ServiceStatus::Running,
+                    ServiceActionKind::Stop => ServiceStatus::Stopped,
+                };
+                Ok(AgentResponse::ServiceActionResult {
+                    status,
+                    message: format!("fake {} project '{project_slug}'", action.as_str()),
+                })
+            }
+            AgentOperation::RemoveStackNetwork { network_name } => {
+                Ok(AgentResponse::StackNetworkRemoved {
+                    message: format!("fake removed stack network '{network_name}'"),
+                    network_name,
+                    removed: true,
+                })
+            }
             AgentOperation::ProvisionPostgres {
                 project_slug,
                 db_name,

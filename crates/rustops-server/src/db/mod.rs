@@ -7,6 +7,7 @@ pub mod hosts;
 pub mod jobs;
 pub mod paas;
 pub mod services;
+pub mod stacks;
 pub mod supervisor;
 pub mod users;
 
@@ -39,6 +40,7 @@ pub use paas::{
 pub use services::{
     NewProject, ProjectRecord, ProjectRepo, ServiceRecord, ServiceRepo, UpdateProject,
 };
+pub use stacks::{NewStack, StackRecord, StackRepo, StackSecretMetadata, UpdateStack};
 pub use supervisor::{
     NewSupervisorInstance, SupervisorInstanceMetadata, SupervisorInstanceRepo,
     UpdateSupervisorInstance,

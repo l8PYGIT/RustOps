@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const SHARED_DOCKER_NETWORK: &str = "rustops-shared";
+pub const STACK_NETWORK_PREFIX: &str = "rustops-stack-";
 pub const SHARED_POSTGRES_HOST: &str = "rustops-postgres";
 pub const SHARED_POSTGRES_PORT: u16 = 5432;
 
@@ -780,6 +781,7 @@ pub fn validate_network_alias(raw: &str) -> Result<String, String> {
         clean.as_str(),
         "localhost"
             | "host"
+            | "shared"
             | "postgres"
             | "postgresql"
             | "redis"
@@ -794,6 +796,48 @@ pub fn validate_network_alias(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(clean)
+}
+
+/// Validates a stack slug used to derive an isolated Docker bridge network (`rustops-stack-<slug>`).
+pub fn validate_stack_slug(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.len() > 40
+        || clean.starts_with('-')
+        || clean.ends_with('-')
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(format!(
+            "stack slug '{raw}' must use lowercase letters, digits, and '-' (1..=40 chars, no leading/trailing '-')"
+        ));
+    }
+    if matches!(
+        clean.as_str(),
+        "shared" | "default" | "host" | "bridge" | "none" | "postgres" | "rustops"
+    ) {
+        return Err(format!("stack slug '{clean}' is reserved"));
+    }
+    Ok(clean)
+}
+
+/// Derives the isolated Docker bridge network name (`rustops-stack-<slug>`) for a stack.
+pub fn stack_network_name(stack_slug: &str) -> Result<String, String> {
+    let clean = validate_stack_slug(stack_slug)?;
+    Ok(format!("{STACK_NETWORK_PREFIX}{clean}"))
+}
+
+/// Validates a Docker stack network name strictly against the `rustops-stack-<slug>` namespace.
+pub fn validate_stack_network_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some(suffix) = trimmed.strip_prefix(STACK_NETWORK_PREFIX) else {
+        return Err(format!(
+            "stack network '{raw}' must start with '{STACK_NETWORK_PREFIX}'"
+        ));
+    };
+    let clean = validate_stack_slug(suffix)?;
+    Ok(format!("{STACK_NETWORK_PREFIX}{clean}"))
 }
 
 /// Enforces SSRF protection for healthchecks: only loopback (`127.0.0.1`, `::1`, `localhost`)

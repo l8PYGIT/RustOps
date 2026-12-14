@@ -226,6 +226,7 @@ async fn process_request(
     };
     let max_timeout = match &req.operation {
         AgentOperation::StageRelease { .. }
+        | AgentOperation::ProjectLifecycle { .. }
         | AgentOperation::ProvisionPostgres { .. }
         | AgentOperation::EnsureSharedPostgres
         | AgentOperation::BackupPostgresDatabase { .. }
@@ -397,6 +398,9 @@ async fn dispatch_operation(
             compose_service,
             components,
             sqlite_volume,
+            stack_network,
+            stack_alias,
+            shared_network_expose_alias,
         } => {
             let engine = {
                 let guard = policy.read().expect("policy lock poisoned");
@@ -421,6 +425,9 @@ async fn dispatch_operation(
                     compose_service: compose_service.as_deref(),
                     components: &components,
                     sqlite_volume: sqlite_ref,
+                    stack_network: stack_network.as_deref(),
+                    stack_alias: stack_alias.as_deref(),
+                    shared_network_expose_alias,
                 },
             )
             .await?;
@@ -429,6 +436,32 @@ async fn dispatch_operation(
                 artifact_digest: staged.artifact_digest,
                 build_log: staged.build_log,
                 detected_runtime: staged.detected_runtime,
+            })
+        }
+        AgentOperation::ProjectLifecycle {
+            project_slug,
+            action,
+            compose_file,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (status, message) = deploy::execute_project_lifecycle(
+                &engine,
+                &project_slug,
+                action,
+                compose_file.as_deref(),
+            )
+            .await?;
+            Ok(AgentResponse::ServiceActionResult { status, message })
+        }
+        AgentOperation::RemoveStackNetwork { network_name } => {
+            let (removed, message) = crate::infra::remove_stack_network(&network_name).await?;
+            Ok(AgentResponse::StackNetworkRemoved {
+                network_name,
+                removed,
+                message,
             })
         }
         AgentOperation::ProvisionPostgres {

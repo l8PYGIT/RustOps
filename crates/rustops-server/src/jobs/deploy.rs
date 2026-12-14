@@ -7,10 +7,10 @@ use rand::rngs::OsRng;
 use rustops_protocol::{
     AgentOperation, AgentResponse, HealthcheckKind, NginxSiteSpec, NginxSslMode, PROTOCOL_VERSION,
     PostgresMode, ProjectManifest, RpcError, RpcErrorCode, RpcRequestEnvelope,
-    SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, validate_network_alias,
+    SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, stack_network_name, validate_network_alias,
     validate_sqlite_container_path,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -21,12 +21,15 @@ use crate::db::{
     AuditRepo, CredentialRepo, DbPools, DeploymentProgress, DeploymentRepo, DomainRepo, JobRecord,
     NewAuditEntry, NginxSettingsRepo, ProjectRecord, ProjectRepo, SecretRepo, UpsertDomain, new_id,
 };
-use crate::deploy::{clone_repository, scan_directory_for_secrets};
+use crate::deploy::{
+    clone_repository, compute_env_fingerprint, resolve_project_environment_from_db,
+    scan_directory_for_secrets,
+};
 use crate::events::{EVENT_AUDIT_CREATED, EVENT_DEPLOYMENT_UPDATED, EventBus};
 use crate::jobs::JobRunnerError;
 use crate::redact::redact_log_line;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployJobPayload {
     pub deployment_id: String,
     pub project_id: String,
@@ -80,7 +83,32 @@ pub async fn execute_deploy(
                 message: format!("invalid deploy job payload: {err}"),
             })
         })?;
+    execute_deploy_payload(
+        db,
+        agent,
+        events,
+        cipher,
+        staging_root,
+        &job.id,
+        &job.created_by,
+        payload,
+        cancel,
+    )
+    .await
+}
 
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_deploy_payload(
+    db: &DbPools,
+    agent: &dyn AgentClient,
+    events: &EventBus,
+    cipher: &SecretsCipher,
+    staging_root: &Path,
+    job_id: &str,
+    actor: &str,
+    payload: DeployJobPayload,
+    cancel: &CancellationToken,
+) -> Result<serde_json::Value, JobRunnerError> {
     let project = ProjectRepo::get_by_id_or_slug(&db.reader, &payload.project_id)
         .await?
         .ok_or_else(|| {
@@ -90,9 +118,11 @@ pub async fn execute_deploy(
             })
         })?;
 
-    // Decrypt project env secrets ONLY in memory right before clone/stage RPC calls.
-    let mut env_vars = SecretRepo::decrypt_all_for_project(&db.reader, cipher, &project.id).await?;
-    let mut secret_values: Vec<String> = env_vars.iter().map(|(_, v)| v.clone()).collect();
+    // Decrypt raw project secrets first so Git auth can use GIT_TOKEN before stack env expansion.
+    let raw_project_secrets =
+        SecretRepo::decrypt_all_for_project(&db.reader, cipher, &project.id).await?;
+    let mut secret_values: Vec<String> =
+        raw_project_secrets.iter().map(|(_, v)| v.clone()).collect();
 
     // Resolve Git auth: reusable saved Credential takes priority, fallback to per-project GIT_TOKEN.
     let resolved_git_auth: Option<(String, String)> = match project.credential_id.as_deref() {
@@ -106,13 +136,36 @@ pub async fn execute_deploy(
                 None
             }
         }
-        None => env_vars
+        None => raw_project_secrets
             .iter()
             .find(|(k, _)| k == "GIT_TOKEN")
             .map(|(_, v)| ("x-access-token".to_owned(), v.clone())),
     };
 
     let mut combined_logs: Vec<String> = Vec::new();
+
+    // Resolve merged Stack Shared Env + `${{alias.PROP}}` references in unprivileged rustops-server.
+    let (stack_opt, mut env_vars) =
+        match resolve_project_environment_from_db(&db.reader, cipher, &project).await {
+            Ok((stack_opt, resolved, _peers)) => {
+                secret_values.extend(resolved.secret_values_for_redaction);
+                if let Some(st) = stack_opt.as_ref() {
+                    combined_logs.push(format!(
+                    "[stack] member of '{}' (network_mode={}, inherited_env={}, overridden_env={})",
+                    st.slug,
+                    st.network_mode,
+                    resolved.inherited_keys.len(),
+                    resolved.overridden_keys.len()
+                ));
+                }
+                (stack_opt, resolved.env_vars)
+            }
+            Err(msg) => {
+                combined_logs.push(format!("[env] ERROR: {msg}"));
+                let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+                return fail_deploy(db, events, &payload.deployment_id, msg, Some(&safe_log)).await;
+            }
+        };
     let mut resolved_commit: Option<String> = None;
     let mut _cleanup_guard = StagingCleanupGuard(None);
 
@@ -313,8 +366,8 @@ pub async fn execute_deploy(
             &project,
             *pg_mode,
             env_key,
-            &job.id,
-            &job.created_by,
+            job_id,
+            actor,
             &mut env_vars,
             &mut secret_values,
             force_managed,
@@ -410,7 +463,7 @@ pub async fn execute_deploy(
         }
     }
 
-    // 2d. Block cross-project DNS alias hijacking on the shared Docker network.
+    // 2d. Block DNS alias hijacking & collisions (scoped to stack for isolated stacks, global on rustops-shared).
     let explicit_alias = project
         .network_alias
         .as_deref()
@@ -423,22 +476,62 @@ pub async fn execute_deploy(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         });
-    if let Some(raw_alias) = explicit_alias
-        && let Ok(clean_alias) = validate_network_alias(raw_alias)
-    {
-        let mut conflict_slug = None;
-        for probe in [clean_alias.clone(), clean_alias.replace('-', "_")] {
-            if let Some(other) = ProjectRepo::get_by_id_or_slug(&db.reader, &probe).await?
-                && other.id != project.id
-            {
-                conflict_slug = Some(other.slug);
-                break;
+    let isolated_stack = stack_opt.as_ref().filter(|s| s.network_mode == "isolated");
+    let shared_stack = stack_opt.as_ref().filter(|s| s.network_mode == "shared");
+    let manifest_wants_shared = loaded_manifest
+        .as_ref()
+        .is_some_and(ProjectManifest::uses_shared_network);
+    let explicit_global_shared =
+        project.shared_network || shared_stack.is_some() || manifest_wants_shared;
+    let effective_shared_network = explicit_global_shared || desired_pg.is_some();
+    // Least-privilege dual network: isolated stack members only expose a global alias on
+    // rustops-shared when explicitly requested via rustops.toml (not merely via managed Postgres).
+    let shared_network_expose_alias = effective_shared_network
+        && (isolated_stack.is_none()
+            || manifest_wants_shared
+            || (project.shared_network && desired_pg.is_none()));
+
+    let candidate_alias_raw = explicit_alias
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| project.slug.to_ascii_lowercase().replace('_', "-"));
+    let validated_alias =
+        if isolated_stack.is_some() || shared_network_expose_alias || explicit_alias.is_some() {
+            match validate_network_alias(&candidate_alias_raw) {
+                Ok(clean) => Some(clean),
+                Err(msg) => {
+                    combined_logs.push(format!("[manifest] ERROR: {msg}"));
+                    let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+                    return fail_deploy(db, events, &payload.deployment_id, msg, Some(&safe_log))
+                        .await;
+                }
             }
+        } else {
+            None
+        };
+
+    if let Some(clean_alias) = validated_alias.as_deref() {
+        let mut conflict_msg: Option<String> = None;
+        if let Some(st) = isolated_stack
+            && let Some(other_slug) =
+                ProjectRepo::find_alias_conflict(&db.reader, clean_alias, &project.id, Some(&st.id))
+                    .await?
+        {
+            conflict_msg = Some(format!(
+                "deployment blocked: network alias '{clean_alias}' conflicts with sibling project '{other_slug}' in stack '{}'",
+                st.slug
+            ));
         }
-        if let Some(other_slug) = conflict_slug {
-            let msg = format!(
+        if conflict_msg.is_none()
+            && (shared_network_expose_alias
+                || (isolated_stack.is_none() && explicit_alias.is_some()))
+            && let Some(other_slug) =
+                ProjectRepo::find_alias_conflict(&db.reader, clean_alias, &project.id, None).await?
+        {
+            conflict_msg = Some(format!(
                 "deployment blocked by rustops.toml: network.alias '{clean_alias}' conflicts with existing project '{other_slug}'"
-            );
+            ));
+        }
+        if let Some(msg) = conflict_msg {
             combined_logs.push(format!("[manifest] BLOCKED: {msg}"));
             let log_snapshot = redact_log_line(&combined_logs.join("\n"), &secret_values);
             let _ = DeploymentRepo::update_progress(
@@ -559,26 +652,28 @@ pub async fn execute_deploy(
             .map(|m| m.deployment.rollback_on_failure)
             .unwrap_or(true);
 
-    let effective_shared_network = project.shared_network
-        || desired_pg.is_some()
-        || loaded_manifest
-            .as_ref()
-            .is_some_and(ProjectManifest::uses_shared_network);
-    let effective_network_alias = if effective_shared_network {
-        let raw_alias = explicit_alias
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| project.slug.to_ascii_lowercase().replace('_', "-"));
-        match validate_network_alias(&raw_alias) {
-            Ok(clean) => Some(clean),
-            Err(msg) => {
-                combined_logs.push(format!("[manifest] ERROR: {msg}"));
-                let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
-                return fail_deploy(db, events, &payload.deployment_id, msg, Some(&safe_log)).await;
-            }
-        }
+    let effective_network_alias = if shared_network_expose_alias {
+        validated_alias.clone()
     } else {
         None
     };
+    let effective_stack_network = match isolated_stack {
+        Some(st) => match stack_network_name(&st.slug) {
+            Ok(net) => Some(net),
+            Err(msg) => {
+                combined_logs.push(format!("[stack] ERROR: {msg}"));
+                let safe_log = redact_log_line(&combined_logs.join("\n"), &secret_values);
+                return fail_deploy(db, events, &payload.deployment_id, msg, Some(&safe_log)).await;
+            }
+        },
+        None => None,
+    };
+    let effective_stack_alias = if effective_stack_network.is_some() {
+        validated_alias.clone()
+    } else {
+        None
+    };
+    let final_env_fingerprint = compute_env_fingerprint(&env_vars);
     let effective_compose_service = loaded_manifest
         .as_ref()
         .and_then(|m| m.compose.service.clone())
@@ -607,8 +702,8 @@ pub async fn execute_deploy(
     let stage_resp = agent
         .call(RpcRequestEnvelope {
             version: PROTOCOL_VERSION,
-            request_id: job.id.clone(),
-            actor: job.created_by.clone(),
+            request_id: job_id.to_owned(),
+            actor: actor.to_owned(),
             timeout_secs: Some(600),
             operation: AgentOperation::StageRelease {
                 project_slug: project.slug.clone(),
@@ -624,6 +719,9 @@ pub async fn execute_deploy(
                 compose_service: effective_compose_service.clone(),
                 components: effective_components,
                 sqlite_volume: effective_sqlite_volume,
+                stack_network: effective_stack_network,
+                stack_alias: effective_stack_alias,
+                shared_network_expose_alias,
             },
         })
         .await;
@@ -685,8 +783,8 @@ pub async fn execute_deploy(
     match agent
         .call(RpcRequestEnvelope {
             version: PROTOCOL_VERSION,
-            request_id: job.id.clone(),
-            actor: job.created_by.clone(),
+            request_id: job_id.to_owned(),
+            actor: actor.to_owned(),
             timeout_secs: Some(600),
             operation: AgentOperation::ActivateRelease {
                 project_slug: project.slug.clone(),
@@ -734,8 +832,8 @@ pub async fn execute_deploy(
         let mig_resp = agent
             .call(RpcRequestEnvelope {
                 version: PROTOCOL_VERSION,
-                request_id: job.id.clone(),
-                actor: job.created_by.clone(),
+                request_id: job_id.to_owned(),
+                actor: actor.to_owned(),
                 timeout_secs: Some(180),
                 operation: AgentOperation::RunProjectCommand {
                     project_slug: project.slug.clone(),
@@ -844,8 +942,8 @@ pub async fn execute_deploy(
             let hc_res = agent
                 .call(RpcRequestEnvelope {
                     version: PROTOCOL_VERSION,
-                    request_id: job.id.clone(),
-                    actor: job.created_by.clone(),
+                    request_id: job_id.to_owned(),
+                    actor: actor.to_owned(),
                     timeout_secs: Some(20),
                     operation: AgentOperation::RunHealthcheck {
                         kind,
@@ -885,8 +983,8 @@ pub async fn execute_deploy(
                 let _ = agent
                     .call(RpcRequestEnvelope {
                         version: PROTOCOL_VERSION,
-                        request_id: job.id.clone(),
-                        actor: job.created_by.clone(),
+                        request_id: job_id.to_owned(),
+                        actor: actor.to_owned(),
                         timeout_secs: Some(120),
                         operation: AgentOperation::ActivateRelease {
                             project_slug: project.slug.clone(),
@@ -920,7 +1018,7 @@ pub async fn execute_deploy(
                 record_deploy_audit(
                     db,
                     events,
-                    &job.created_by,
+                    actor,
                     "deployment.rollback",
                     &payload.deployment_id,
                     "ok",
@@ -993,8 +1091,8 @@ pub async fn execute_deploy(
                 match agent
                     .call(RpcRequestEnvelope {
                         version: PROTOCOL_VERSION,
-                        request_id: job.id.clone(),
-                        actor: job.created_by.clone(),
+                        request_id: job_id.to_owned(),
+                        actor: actor.to_owned(),
                         timeout_secs: Some(120),
                         operation: AgentOperation::IssueCertbotCert {
                             domain: auto_domain.clone(),
@@ -1044,8 +1142,8 @@ pub async fn execute_deploy(
             match agent
                 .call(RpcRequestEnvelope {
                     version: PROTOCOL_VERSION,
-                    request_id: job.id.clone(),
-                    actor: job.created_by.clone(),
+                    request_id: job_id.to_owned(),
+                    actor: actor.to_owned(),
                     timeout_secs: Some(25),
                     operation: AgentOperation::ApplyNginxSite {
                         domain: auto_domain.clone(),
@@ -1120,17 +1218,22 @@ pub async fn execute_deploy(
     )
     .await;
 
+    let _ =
+        ProjectRepo::set_active_env_fingerprint(&db.writer, &project.id, &final_env_fingerprint)
+            .await;
+
     let result = json!({
         "deployment_id": payload.deployment_id,
         "release_id": payload.release_id,
         "commit_sha": resolved_commit,
         "artifact_digest": artifact_digest,
         "health": health_summary,
+        "env_fingerprint": final_env_fingerprint,
     });
     record_deploy_audit(
         db,
         events,
-        &job.created_by,
+        actor,
         "deployment.succeeded",
         &payload.deployment_id,
         "ok",

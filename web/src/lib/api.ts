@@ -629,6 +629,9 @@ export interface ProjectView {
   network_alias: string | null;
   migrate_command: string | null;
   stack_services: StackComponent[];
+  stack_id: string | null;
+  deploy_order: number;
+  active_env_fingerprint: string | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -671,6 +674,8 @@ export interface CreateProjectPayload {
   network_alias?: string;
   migrate_command?: string;
   stack_services?: StackComponent[];
+  stack_id?: string;
+  deploy_order?: number;
 }
 
 export interface UpdateProjectPayload {
@@ -692,6 +697,9 @@ export interface UpdateProjectPayload {
   network_alias?: string;
   migrate_command?: string;
   stack_services?: StackComponent[];
+  stack_id?: string;
+  clear_stack?: boolean;
+  deploy_order?: number;
 }
 
 export interface DeploymentView {
@@ -805,6 +813,258 @@ export async function deleteProjectSecret(
   return apiFetch<{ deleted: boolean }>(
     `/api/v1/projects/${encodeURIComponent(idOrSlug)}/secrets/${encodeURIComponent(key)}`,
     { method: 'DELETE' },
+  );
+}
+
+// --- App Stacks 2.0 & Project Lifecycle ---
+
+export type StackNetworkMode = 'isolated' | 'shared';
+export type StackDeployMode = 'smart' | 'force';
+export type ProjectLifecycleAction = 'start' | 'stop' | 'restart';
+
+export interface StackRecordView {
+  id: string;
+  slug: string;
+  name: string;
+  description: string | null;
+  network_mode: StackNetworkMode;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StackSecretMetadataView {
+  id: string;
+  stack_id: string;
+  key: string;
+  key_version: number;
+  updated_at: string;
+}
+
+export interface DetectedTopologyEdge {
+  from_project_id: string;
+  from_slug: string;
+  to_project_id: string;
+  to_slug: string;
+  to_alias: string;
+  properties: string[];
+}
+
+export interface AvailableReferenceChip {
+  expression: string;
+  label: string;
+  category: 'network' | 'domain' | 'peer_secret' | 'shared' | string;
+  target_alias: string;
+  preview: string | null;
+  is_secret: boolean;
+}
+
+export interface StackDeployStepResult {
+  project_id: string;
+  slug: string;
+  name: string;
+  alias: string;
+  deploy_order: number;
+  status: 'queued' | 'checking' | 'deploying' | 'skipped' | 'succeeded' | 'failed' | 'aborted' | string;
+  deployment_id: string | null;
+  reason: string | null;
+  duration_ms: number | null;
+}
+
+export interface StackDeployJobView {
+  id: string;
+  kind: string;
+  state: string;
+  error_message: string | null;
+  created_at: string;
+  finished_at: string | null;
+  result_json: {
+    stack_id?: string;
+    stack_slug?: string;
+    mode?: string;
+    deployed?: number;
+    skipped?: number;
+    total?: number;
+    steps?: StackDeployStepResult[];
+  } | null;
+}
+
+export interface StackMemberSummaryView {
+  project: ProjectView;
+  effective_alias: string;
+  latest_deployment_state: string | null;
+  latest_commit_sha: string | null;
+  stale_env: boolean;
+  env_error: string | null;
+}
+
+export interface StackOverviewView {
+  stack: StackRecordView;
+  network_name: string;
+  secret_count: number;
+  members: StackMemberSummaryView[];
+  topology_edges: DetectedTopologyEdge[];
+  latest_deploy_job: StackDeployJobView | null;
+}
+
+export interface ProjectEnvReferencesView {
+  stack_id: string | null;
+  stack_slug: string | null;
+  stack_name: string | null;
+  network_name: string | null;
+  effective_alias: string;
+  stale_env: boolean;
+  env_error: string | null;
+  inherited_keys: string[];
+  overridden_keys: string[];
+  chips: AvailableReferenceChip[];
+  edges: DetectedTopologyEdge[];
+}
+
+export interface StackMemberAssignment {
+  project_id: string;
+  deploy_order: number;
+}
+
+export interface StackLifecycleResponse {
+  stack_id: string;
+  slug: string;
+  action: ProjectLifecycleAction;
+  succeeded: number;
+  failed: number;
+  results: Array<{
+    project_id: string;
+    slug: string;
+    deploy_order: number;
+    ok: boolean;
+    status: string;
+    message: string;
+  }>;
+}
+
+export async function listStacks(
+  signal?: AbortSignal,
+): Promise<{ stacks: StackOverviewView[]; total: number }> {
+  return apiFetch<{ stacks: StackOverviewView[]; total: number }>('/api/v1/stacks', { signal });
+}
+
+export async function createStack(payload: {
+  slug: string;
+  name: string;
+  description?: string;
+  network_mode?: StackNetworkMode;
+  members?: StackMemberAssignment[];
+}): Promise<{ stack: StackOverviewView }> {
+  return apiFetch<{ stack: StackOverviewView }>('/api/v1/stacks', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateStack(
+  idOrSlug: string,
+  payload: {
+    name?: string;
+    description?: string;
+    clear_description?: boolean;
+    network_mode?: StackNetworkMode;
+  },
+): Promise<{ stack: StackOverviewView }> {
+  return apiFetch<{ stack: StackOverviewView }>(
+    `/api/v1/stacks/${encodeURIComponent(idOrSlug)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function deleteStack(
+  idOrSlug: string,
+): Promise<{ deleted: boolean; slug: string; network_cleanup: string | null }> {
+  return apiFetch<{ deleted: boolean; slug: string; network_cleanup: string | null }>(
+    `/api/v1/stacks/${encodeURIComponent(idOrSlug)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function setStackMembers(
+  idOrSlug: string,
+  members: StackMemberAssignment[],
+): Promise<{ stack: StackOverviewView }> {
+  return apiFetch<{ stack: StackOverviewView }>(
+    `/api/v1/stacks/${encodeURIComponent(idOrSlug)}/members`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ members }),
+    },
+  );
+}
+
+export async function triggerStackDeploy(
+  idOrSlug: string,
+  mode: StackDeployMode = 'smart',
+): Promise<{ job_id: string; stack_id: string; mode: StackDeployMode }> {
+  return apiFetch<{ job_id: string; stack_id: string; mode: StackDeployMode }>(
+    `/api/v1/stacks/${encodeURIComponent(idOrSlug)}/deploy`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    },
+  );
+}
+
+export async function runStackLifecycle(
+  idOrSlug: string,
+  action: ProjectLifecycleAction,
+): Promise<StackLifecycleResponse> {
+  return apiFetch<StackLifecycleResponse>(
+    `/api/v1/stacks/${encodeURIComponent(idOrSlug)}/${action}`,
+    { method: 'POST' },
+  );
+}
+
+export async function getStackDotenv(
+  idOrSlug: string,
+): Promise<{ dotenv: string; count: number }> {
+  return apiFetch<{ dotenv: string; count: number }>(
+    `/api/v1/stacks/${encodeURIComponent(idOrSlug)}/secrets/dotenv`,
+  );
+}
+
+export async function bulkSetStackSecrets(
+  idOrSlug: string,
+  dotenv: string,
+  replaceAll = false,
+): Promise<{ imported: number; deleted: number; secrets: StackSecretMetadataView[] }> {
+  return apiFetch<{ imported: number; deleted: number; secrets: StackSecretMetadataView[] }>(
+    `/api/v1/stacks/${encodeURIComponent(idOrSlug)}/secrets/bulk`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ dotenv, replace_all: replaceAll }),
+    },
+  );
+}
+
+export async function runProjectLifecycle(
+  idOrSlug: string,
+  action: ProjectLifecycleAction,
+): Promise<{ project_id: string; slug: string; action: string; status: string; message: string }> {
+  return apiFetch<{
+    project_id: string;
+    slug: string;
+    action: string;
+    status: string;
+    message: string;
+  }>(`/api/v1/projects/${encodeURIComponent(idOrSlug)}/${action}`, { method: 'POST' });
+}
+
+export async function getProjectEnvReferences(
+  idOrSlug: string,
+  signal?: AbortSignal,
+): Promise<ProjectEnvReferencesView> {
+  return apiFetch<ProjectEnvReferencesView>(
+    `/api/v1/projects/${encodeURIComponent(idOrSlug)}/env-references`,
+    { signal },
   );
 }
 

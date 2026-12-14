@@ -185,6 +185,36 @@ impl JobRepo {
         row.map(JobRecord::try_from).transpose()
     }
 
+    pub async fn update_progress_result(
+        pool: &SqlitePool,
+        id: &str,
+        result_json: serde_json::Value,
+    ) -> Result<(), DbError> {
+        let result_str = serde_json::to_string(&result_json)?;
+        sqlx::query("UPDATE jobs SET result_json = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(&result_str)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn latest_for_target(
+        pool: &SqlitePool,
+        kind: &str,
+        target_id: &str,
+    ) -> Result<Option<JobRecord>, DbError> {
+        let sql = format!(
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE kind = ?1 AND target_id = ?2 ORDER BY created_at DESC LIMIT 1"
+        );
+        let row = sqlx::query_as::<_, JobRow>(&sql)
+            .bind(kind)
+            .bind(target_id)
+            .fetch_optional(pool)
+            .await?;
+        row.map(JobRecord::try_from).transpose()
+    }
+
     pub async fn list(
         pool: &SqlitePool,
         limit: i64,

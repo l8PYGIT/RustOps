@@ -12,7 +12,7 @@ use rand::rngs::OsRng;
 use rustops_protocol::{
     InfraSnapshot, PostgresBackupInfo, PostgresDatabaseInfo, PostgresMode, PostgresServerStatus,
     RpcError, RpcErrorCode, SHARED_DOCKER_NETWORK, SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT,
-    SharedNetworkMember, SharedNetworkStatus,
+    SharedNetworkMember, SharedNetworkStatus, validate_stack_network_name,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -96,14 +96,14 @@ pub fn dedicated_pg_volume_name(project_slug: &str) -> String {
     format!("rustops_pg_{label}")
 }
 
-/// Ensures the shared internal Docker bridge network (`rustops-shared`) exists.
+/// Ensures a managed Docker bridge network exists idempotently.
 /// Returns `Ok(true)` if the network was created, `Ok(false)` if it already existed.
-pub async fn ensure_shared_network() -> Result<bool, RpcError> {
+async fn ensure_docker_bridge_network(network_name: &str) -> Result<bool, RpcError> {
     let lock = NETWORK_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().await;
 
     let inspect = docker_command()
-        .args(["network", "inspect", SHARED_DOCKER_NETWORK])
+        .args(["network", "inspect", network_name])
         .output()
         .await
         .map_err(|err| RpcError {
@@ -115,13 +115,7 @@ pub async fn ensure_shared_network() -> Result<bool, RpcError> {
     }
 
     let create = docker_command()
-        .args([
-            "network",
-            "create",
-            "--driver",
-            "bridge",
-            SHARED_DOCKER_NETWORK,
-        ])
+        .args(["network", "create", "--driver", "bridge", network_name])
         .output()
         .await
         .map_err(|err| RpcError {
@@ -140,9 +134,69 @@ pub async fn ensure_shared_network() -> Result<bool, RpcError> {
     Err(RpcError {
         code: RpcErrorCode::RuntimeError,
         message: format!(
-            "failed creating shared Docker network '{SHARED_DOCKER_NETWORK}': {}",
+            "failed creating Docker bridge network '{network_name}': {}",
             stderr.trim()
         ),
+    })
+}
+
+/// Ensures the shared internal Docker bridge network (`rustops-shared`) exists.
+/// Returns `Ok(true)` if the network was created, `Ok(false)` if it already existed.
+pub async fn ensure_shared_network() -> Result<bool, RpcError> {
+    ensure_docker_bridge_network(SHARED_DOCKER_NETWORK).await
+}
+
+/// Ensures an isolated per-stack Docker bridge network (`rustops-stack-<slug>`) exists.
+pub async fn ensure_stack_network(network_name: &str) -> Result<bool, RpcError> {
+    let clean = validate_stack_network_name(network_name).map_err(|msg| RpcError {
+        code: RpcErrorCode::InvalidRequest,
+        message: msg,
+    })?;
+    ensure_docker_bridge_network(&clean).await
+}
+
+/// Best-effort removes an isolated per-stack Docker bridge network (`rustops-stack-<slug>`).
+/// Returns `(removed, message)` — never errors if already missing or still has active endpoints.
+pub async fn remove_stack_network(network_name: &str) -> Result<(bool, String), RpcError> {
+    let clean = validate_stack_network_name(network_name).map_err(|msg| RpcError {
+        code: RpcErrorCode::InvalidRequest,
+        message: msg,
+    })?;
+    let lock = NETWORK_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().await;
+
+    let out = docker_command()
+        .args(["network", "rm", &clean])
+        .output()
+        .await
+        .map_err(|err| RpcError {
+            code: RpcErrorCode::RuntimeError,
+            message: format!("failed executing docker network rm: {err}"),
+        })?;
+    if out.status.success() {
+        return Ok((true, format!("Removed stack Docker network '{clean}'")));
+    }
+
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("no such network") || lower.contains("not found") {
+        return Ok((
+            false,
+            format!("Stack Docker network '{clean}' did not exist"),
+        ));
+    }
+    if lower.contains("active endpoints") || lower.contains("in use") {
+        return Ok((
+            false,
+            format!(
+                "Stack Docker network '{clean}' still has attached containers; left intact until redeployed"
+            ),
+        ));
+    }
+
+    Err(RpcError {
+        code: RpcErrorCode::RuntimeError,
+        message: format!("failed removing stack Docker network '{clean}': {stderr}"),
     })
 }
 
