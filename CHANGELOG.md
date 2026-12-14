@@ -2,6 +2,19 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [2.3.0] - 2026-12-14 — Real Deploy Cancellation, Queued Deploy Cleanup & BuildKit Acceleration
+
+### Added
+- **Deploy Cancellation & Queue Management API (`POST /api/v1/deployments/{id}/cancel`, `DELETE /api/v1/deployments/{id}`, `POST /api/v1/deployments/clear-queued`):** Cancel active or queued deployments, delete individual `queued`/`cancelled`/`failed`/`rolled_back` deployment records (preserving `succeeded` release history with `409 Conflict`), and bulk-clear all queued deployments globally or scoped to a single `project_id`.
+- **Real Child-Process Cancellation in `rustops-agent` & `rustops-server` (`ops.rs`, `server.rs`, `deploy/mod.rs`, `deploy/git.rs`, `jobs/deploy.rs`, `jobs/stack_deploy.rs`):** Tracks `StageRelease` and `ActivateRelease` in `OperationRegistry` by `request_id` (including prefix matching for `stack.deploy` members), spawns `git clone`, `docker compose up -d --build`, and `systemd-run` with `kill_on_drop(true)` and immediate child termination on `CancelOperation`, and aborts `stack.deploy` steps cleanly on cancellation.
+- **Deployments & Projects UI Queue Controls (`Deployments.svelte`, `Projects.svelte`):** Added **Cancel**, **Remove**, and **Clear Queued (N)** actions with per-row busy guards and live SSE updates in both `/deployments` and **Project → Deployments**.
+- **Updated `rustops-ready` Skill (`skills/rustops-ready/SKILL.md`):** Updated to `v2.3+` covering `v2.2` Database Operations & Built-in Cron Jobs, `v2.3` BuildKit caching + Rust/Go cache-mount guidance, and real deploy cancellation / queue cleanup.
+
+### Fixed & Improved
+- **Deployment/Job Cancellation Sync & Race Guard (`jobs/mod.rs`, `db/deploy.rs`):** Cancelling a `project.deploy` job from `/jobs` now syncs the linked `deployments` record to `cancelled` (no orphaned `queued` rows), dispatches `CancelOperation` asynchronously without blocking the HTTP cancel request, and guards `DeploymentRepo::update_progress` with `AND state != 'cancelled'` so racing unwinds cannot overwrite a cancelled deploy.
+- **Faster Deploy Builds (`crates/rustops-agent/src/deploy/mod.rs`):** Explicitly enables `DOCKER_BUILDKIT=1` and `COMPOSE_DOCKER_CLI_BUILD=1`, persists `XDG_CACHE_HOME` under `<base_root>/.docker-cache`, preserves source file `mtime` during `copy_dir_no_symlinks` release staging, and adds `--prefer-offline --no-audit --no-fund` to auto-generated Node.js Dockerfiles.
+- **Faster Local Dev Builds (`Cargo.toml`):** Sets portable `[profile.dev] debug = "line-tables-only"` to shrink debuginfo size and link time while keeping full file:line backtraces.
+
 ## [2.2.0] - 2026-12-14 — Database Operations Suite & Built-in Cron Jobs
 
 ### Added
