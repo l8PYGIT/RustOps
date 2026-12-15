@@ -3,6 +3,7 @@ pub mod backup;
 pub mod credentials;
 pub mod cron;
 pub mod deploy;
+pub mod deploy_ci;
 pub mod discovery;
 pub mod hosts;
 pub mod jobs;
@@ -33,6 +34,10 @@ pub use credentials::{
 pub use cron::{CronJobRecord, CronRepo, CronRunRecord, NewCronJob, UpdateCronJob};
 pub use deploy::{
     DeploymentProgress, DeploymentRecord, DeploymentRepo, NewDeployment, SecretMetadata, SecretRepo,
+};
+pub use deploy_ci::{
+    CiWebhookRunRecord, CiWebhookRunRepo, DeploymentMetadataRecord, DeploymentMetadataRepo,
+    ProjectDeployPolicyRecord, ProjectDeployPolicyRepo,
 };
 pub use discovery::{
     DependencyRecord, DiscoveryItemRecord, DiscoveryRepo, UpsertDependency, UpsertDiscoveryItem,

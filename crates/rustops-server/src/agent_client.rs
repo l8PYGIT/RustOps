@@ -14,8 +14,8 @@ use rustops_protocol::{
     PostgresDatabaseInfo, PostgresMode, PostgresServerStatus, ProjectDirSummary, ProjectLogEntry,
     ProjectLogsResponse, ProjectRuntimeService, ProjectRuntimeSnapshot, ProjectServiceActionKind,
     RedisBackupInfo, RedisConnectionKind, RedisInstanceStatus, RedisMetricsSnapshot, RedisMode,
-    RedisOverviewSnapshot, RedisProvisionedInfo, RpcError, RpcErrorCode, RpcRequestEnvelope,
-    RpcResponseEnvelope, Runtime, RuntimeContainerStats, SHARED_DOCKER_NETWORK,
+    RedisOverviewSnapshot, RedisProvisionedInfo, ResolvedImageDigest, RpcError, RpcErrorCode,
+    RpcRequestEnvelope, RpcResponseEnvelope, Runtime, RuntimeContainerStats, SHARED_DOCKER_NETWORK,
     SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, SHARED_REDIS_HOST, SHARED_REDIS_PORT,
     SanitizedServiceInspect, ServiceActionKind, ServiceLogsPage, ServiceMetrics,
     ServiceReconcileState, ServiceStatus, SharedNetworkMember, SharedNetworkStatus,
@@ -172,6 +172,8 @@ struct FakeAgentState {
     redis_backups: Vec<RedisBackupInfo>,
     docker_volumes: Vec<DockerVolumeInfo>,
     volume_backups: Vec<VolumeBackupInfo>,
+    image_digests: HashMap<String, String>,
+    pinned_digests: Vec<(String, String, Vec<ResolvedImageDigest>)>,
     backup_seq: u64,
     command_runs: Vec<(String, Option<String>, String)>,
     supervisor_processes: Vec<SupervisorProcessInfo>,
@@ -262,6 +264,8 @@ impl FakeAgentClient {
                     },
                 ],
                 volume_backups: Vec::new(),
+                image_digests: HashMap::new(),
+                pinned_digests: Vec::new(),
                 backup_seq: 0,
                 command_runs: Vec::new(),
                 supervisor_processes: default_fake_supervisor_processes(),
@@ -331,6 +335,22 @@ impl FakeAgentClient {
             .lock()
             .expect("fake agent mutex poisoned")
             .project_service_actions
+            .clone()
+    }
+
+    pub fn set_image_digest(&self, image_ref: impl Into<String>, digest: impl Into<String>) {
+        self.state
+            .lock()
+            .expect("fake agent mutex poisoned")
+            .image_digests
+            .insert(image_ref.into(), digest.into());
+    }
+
+    pub fn pinned_digests(&self) -> Vec<(String, String, Vec<ResolvedImageDigest>)> {
+        self.state
+            .lock()
+            .expect("fake agent mutex poisoned")
+            .pinned_digests
             .clone()
     }
 
@@ -1421,6 +1441,38 @@ impl AgentClient for FakeAgentClient {
                     removed,
                     skipped_protected,
                     reclaimed_bytes,
+                })
+            }
+            AgentOperation::ResolveImageDigests { images, .. } => {
+                let resolved = images
+                    .into_iter()
+                    .map(|(svc, img)| {
+                        let dig = guard
+                            .image_digests
+                            .get(&img)
+                            .cloned()
+                            .unwrap_or_else(|| format!("sha256:fake_{}", svc));
+                        ResolvedImageDigest {
+                            service_name: svc,
+                            image_ref: img,
+                            digest: dig,
+                        }
+                    })
+                    .collect();
+                Ok(AgentResponse::ImageDigestsResolved(resolved))
+            }
+            AgentOperation::PinReleaseDigests {
+                project_slug,
+                release_id,
+                digests,
+            } => {
+                guard
+                    .pinned_digests
+                    .push((project_slug.clone(), release_id.clone(), digests));
+                Ok(AgentResponse::ReleaseDigestsPinned {
+                    override_path: format!(
+                        "/srv/rustops/releases/{project_slug}/{release_id}/docker-compose.rustops-digests.yml"
+                    ),
                 })
             }
             AgentOperation::RunProjectCommand {

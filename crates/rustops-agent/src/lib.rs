@@ -1,4 +1,5 @@
 pub mod deploy;
+pub mod deploy_digests;
 pub mod discovery;
 pub mod host;
 pub mod infra;

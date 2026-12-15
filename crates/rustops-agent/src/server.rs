@@ -16,6 +16,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio_util::sync::CancellationToken;
 
 use crate::deploy;
+use crate::deploy_digests;
 use crate::discovery;
 use crate::host::collect_host_info;
 use crate::nginx;
@@ -1071,6 +1072,29 @@ async fn dispatch_operation(
                 skipped_protected,
                 reclaimed_bytes,
             })
+        }
+        AgentOperation::ResolveImageDigests {
+            project_slug,
+            images,
+            registry_auths,
+        } => {
+            let digests =
+                deploy_digests::resolve_image_digests(&project_slug, &images, &registry_auths)
+                    .await?;
+            Ok(AgentResponse::ImageDigestsResolved(digests))
+        }
+        AgentOperation::PinReleaseDigests {
+            project_slug,
+            release_id,
+            digests,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let override_path =
+                deploy_digests::pin_release_digests(&engine, &project_slug, &release_id, &digests)?;
+            Ok(AgentResponse::ReleaseDigestsPinned { override_path })
         }
         AgentOperation::RunProjectCommand {
             project_slug,

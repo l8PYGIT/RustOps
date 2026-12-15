@@ -45,6 +45,7 @@
     type StackOverviewView,
   } from '../lib/api';
   import ActionMenu from '../lib/ActionMenu.svelte';
+  import DeployPolicyAndDryRun from '../lib/DeployPolicyAndDryRun.svelte';
   import ProjectLogsPanel from '../lib/ProjectLogsPanel.svelte';
   import ProjectRuntimeServicesTab from '../lib/ProjectRuntimeServicesTab.svelte';
   import StackBuilderPanel from '../lib/StackBuilderPanel.svelte';
@@ -1533,6 +1534,11 @@
           {/if}
         </div>
       {:else if activeTab === 'git'}
+        <div class="space-y-5">
+          <DeployPolicyAndDryRun
+            project={detail.project}
+            onTriggerDeploy={() => void handleDeploy(detail!.project.slug)}
+          />
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
           <form class="panel-card p-5 space-y-4" onsubmit={handleSaveGitSettings}>
             <h2 class="text-sm font-semibold">Repository & Runtime</h2>
@@ -1770,6 +1776,7 @@
               {/if}
             </div>
           </div>
+        </div>
         </div>
       {:else}
         <div class="space-y-4">

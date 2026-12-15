@@ -2819,3 +2819,141 @@ export async function pruneOrphanedVolumes(
     body: JSON.stringify({ volume_names: volumeNames, confirm }),
   });
 }
+
+// ============================================================
+// v2.4 CI/CD Triggers, Image Digests & Deployment Reliability
+// ============================================================
+
+export type DeployTriggerMode =
+  | 'git_push'
+  | 'github_actions'
+  | 'registry_push'
+  | 'manual'
+  | 'scheduled';
+
+export interface ProjectDeployPolicy {
+  project_id: string;
+  trigger_mode: DeployTriggerMode;
+  ci_workflow_name: string | null;
+  ci_branch: string | null;
+  image_tag_strategy: 'latest' | 'commit_sha' | 'digest';
+  polling_bot_guard: boolean;
+  zero_downtime_enabled: boolean;
+  graceful_shutdown_secs: number;
+  updated_at: string;
+}
+
+export interface ImageChangePreview {
+  service_name: string;
+  image_ref: string;
+  previous_digest: string | null;
+  next_digest: string | null;
+  changed: boolean;
+}
+
+export interface MaskedEnvDiffItem {
+  key: string;
+  status: string;
+  masked_preview: string;
+}
+
+export interface DependencyReadinessItem {
+  name: string;
+  kind: string;
+  required: boolean;
+  ready: boolean;
+  detail: string;
+}
+
+export interface DeployDryRunReport {
+  project_slug: string;
+  trigger_mode: string;
+  image_tag_strategy: string;
+  polling_bot_guard: boolean;
+  zero_downtime_effective: boolean;
+  graceful_shutdown_secs: number;
+  image_changes: ImageChangePreview[];
+  image_changed_despite_same_git: boolean;
+  masked_env_diff: MaskedEnvDiffItem[];
+  dependency_checks: DependencyReadinessItem[];
+  estimated_cpu_cores: number;
+  estimated_memory_mb: number;
+  consistency_warnings: string[];
+  ready_to_deploy: boolean;
+}
+
+export interface CiWebhookRunView {
+  id: string;
+  event_type: string;
+  workflow_name: string | null;
+  branch: string | null;
+  commit_sha: string | null;
+  run_number: number | null;
+  status: string;
+  conclusion: string | null;
+  image_digest: string | null;
+  deployment_id: string | null;
+  received_at: string;
+}
+
+export async function getProjectDeployPolicy(
+  projectIdOrSlug: string,
+  signal?: AbortSignal,
+): Promise<ProjectDeployPolicy> {
+  return apiFetch<ProjectDeployPolicy>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/deploy-policy`,
+    { signal },
+  );
+}
+
+export async function updateProjectDeployPolicy(
+  projectIdOrSlug: string,
+  payload: {
+    trigger_mode: DeployTriggerMode;
+    ci_workflow_name?: string | null;
+    ci_branch?: string | null;
+    image_tag_strategy?: 'latest' | 'commit_sha' | 'digest';
+    polling_bot_guard?: boolean;
+    zero_downtime_enabled?: boolean;
+    graceful_shutdown_secs?: number;
+  },
+): Promise<ProjectDeployPolicy> {
+  return apiFetch<ProjectDeployPolicy>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/deploy-policy`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function dryRunProjectDeploy(
+  projectIdOrSlug: string,
+): Promise<DeployDryRunReport> {
+  return apiFetch<DeployDryRunReport>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/deploy/dry-run`,
+    { method: 'POST' },
+  );
+}
+
+export async function listProjectCiRuns(
+  projectIdOrSlug: string,
+  signal?: AbortSignal,
+): Promise<{ runs: CiWebhookRunView[] }> {
+  return apiFetch(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/ci-runs`,
+    { signal },
+  );
+}
+
+export async function rollbackDeploymentWithDigests(
+  deploymentId: string,
+): Promise<{
+  deployment: unknown;
+  pinned_digests: unknown[];
+  database_migrations_preserved: boolean;
+}> {
+  return apiFetch(`/api/v1/deployments/${encodeURIComponent(deploymentId)}/rollback-digest`, {
+    method: 'POST',
+  });
+}

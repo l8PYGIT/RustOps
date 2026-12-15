@@ -3,6 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::deploy_ci::ResolvedImageDigest;
 use crate::discovery::{DiscoverySnapshot, ProjectDirSummary};
 use crate::domain::{Runtime, ServiceStatus};
 use crate::manifest::{HealthcheckKind, ManifestComponent, PostgresMode, RedisMode};
@@ -459,6 +460,17 @@ pub enum AgentOperation {
     PruneOrphanedVolumes {
         volume_names: Vec<String>,
     },
+    ResolveImageDigests {
+        project_slug: String,
+        images: Vec<(String, String)>,
+        #[serde(default)]
+        registry_auths: Vec<RegistryAuth>,
+    },
+    PinReleaseDigests {
+        project_slug: String,
+        release_id: String,
+        digests: Vec<ResolvedImageDigest>,
+    },
     RunProjectCommand {
         project_slug: String,
         #[serde(default)]
@@ -828,6 +840,10 @@ pub enum AgentResponse {
         removed: Vec<String>,
         skipped_protected: Vec<String>,
         reclaimed_bytes: u64,
+    },
+    ImageDigestsResolved(Vec<ResolvedImageDigest>),
+    ReleaseDigestsPinned {
+        override_path: String,
     },
     ProjectCommandResult {
         exit_code: i32,

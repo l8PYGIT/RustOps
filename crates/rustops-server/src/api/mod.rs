@@ -4,6 +4,7 @@ pub mod backup;
 pub mod credentials;
 pub mod cron;
 pub mod deploy;
+pub mod deploy_ci;
 pub mod discovery;
 pub mod events;
 pub mod infra;
@@ -206,6 +207,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/projects/{id}/adopt", post(services::adopt_project))
         .route("/api/v1/projects/{id}/deploy", post(deploy::trigger_deploy))
+        .route(
+            "/api/v1/projects/{id}/deploy-policy",
+            get(deploy_ci::get_project_deploy_policy).put(deploy_ci::update_project_deploy_policy),
+        )
+        .route(
+            "/api/v1/projects/{id}/deploy/dry-run",
+            post(deploy_ci::dry_run_project_deploy),
+        )
+        .route(
+            "/api/v1/projects/{id}/deployments/compare",
+            get(deploy_ci::compare_project_deployments),
+        )
+        .route(
+            "/api/v1/projects/{id}/ci-runs",
+            get(deploy_ci::list_project_ci_runs),
+        )
+        .route(
+            "/api/v1/deployments/{id}/rollback-digest",
+            post(deploy_ci::rollback_deployment_with_digests),
+        )
         .route("/api/v1/projects/{id}/start", post(stacks::start_project))
         .route("/api/v1/projects/{id}/stop", post(stacks::stop_project))
         .route(

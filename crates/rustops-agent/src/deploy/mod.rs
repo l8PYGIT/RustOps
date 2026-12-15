@@ -557,6 +557,16 @@ pub async fn activate_release(
                 "[activate] running docker compose -p {compose_project} -f {cf_rel} up -d --build"
             ));
         }
+        let digest_override =
+            release_dir.join(crate::deploy_digests::GENERATED_DIGEST_OVERRIDE_FILE);
+        if digest_override.is_file() {
+            compose_args.push("-f".to_owned());
+            compose_args.push(digest_override.display().to_string());
+            runtime_logs.push(format!(
+                "[activate] applying pinned immutable image digests from {}",
+                crate::deploy_digests::GENERATED_DIGEST_OVERRIDE_FILE
+            ));
+        }
         compose_args.extend([
             "up".to_owned(),
             "-d".to_owned(),

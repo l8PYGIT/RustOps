@@ -7,7 +7,7 @@ use axum::extract::{Extension, Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use hmac::{Hmac, Mac};
 use rustops_protocol::{
-    AgentOperation, AgentResponse, NginxSiteSpec, NginxSslMode, PROTOCOL_VERSION,
+    AgentOperation, AgentResponse, DeploymentPhase, NginxSiteSpec, NginxSslMode, PROTOCOL_VERSION,
     RpcRequestEnvelope,
 };
 use serde::Deserialize;
@@ -19,9 +19,10 @@ use crate::api::services::map_rpc_error;
 use crate::api::{ApiError, AppState, RequestId, publish_audit_event};
 use crate::auth::Actor;
 use crate::db::{
-    AuditRepo, DeploymentRepo, DomainRepo, NewAuditEntry, NewDeployment, NewJob,
-    NginxSettingsRecord, NginxSettingsRepo, ProjectRepo, SecretRepo, UpsertDomain,
-    WebhookDeliveryRepo, new_id,
+    AuditRepo, CiWebhookRunRepo, DeploymentMetadataRecord, DeploymentMetadataRepo, DeploymentRepo,
+    DomainRepo, NewAuditEntry, NewDeployment, NewJob, NginxSettingsRecord, NginxSettingsRepo,
+    ProjectDeployPolicyRepo, ProjectRepo, SecretRepo, UpsertDomain, WebhookDeliveryRepo, new_id,
+    now_rfc3339,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -105,10 +106,37 @@ pub struct MigrateSiteItem {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct WebhookPushBody {
+struct WebhookEventBody {
     #[serde(rename = "ref")]
     git_ref: Option<String>,
     after: Option<String>,
+    action: Option<String>,
+    workflow_run: Option<WebhookWorkflowRun>,
+    package: Option<WebhookPackage>,
+    registry_package: Option<WebhookPackage>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WebhookWorkflowRun {
+    id: Option<u64>,
+    name: Option<String>,
+    head_branch: Option<String>,
+    head_sha: Option<String>,
+    run_number: Option<i64>,
+    status: Option<String>,
+    conclusion: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WebhookPackage {
+    name: Option<String>,
+    package_version: Option<WebhookPackageVersion>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WebhookPackageVersion {
+    name: Option<String>,
+    version: Option<String>,
 }
 
 pub async fn list_domains(
@@ -1084,22 +1112,181 @@ pub async fn git_webhook(
         ));
     }
 
-    let push: WebhookPushBody = serde_json::from_slice(&body).unwrap_or_default();
-    let allowed_branch = project.branch.as_deref().unwrap_or("main");
-    let pushed_branch = push
+    let event_type = headers
+        .get("x-github-event")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "push".to_owned());
+
+    let payload: WebhookEventBody = serde_json::from_slice(&body).unwrap_or_default();
+    let policy = ProjectDeployPolicyRepo::get(&state.db.reader, &project.id)
+        .await
+        .unwrap_or_else(|_| crate::db::ProjectDeployPolicyRecord::default_for(&project.id));
+
+    let allowed_branch = policy
+        .ci_branch
+        .as_deref()
+        .or(project.branch.as_deref())
+        .unwrap_or("main");
+
+    let mut commit_sha = payload.after.clone();
+    let mut pushed_branch = payload
         .git_ref
         .as_deref()
-        .and_then(|r| r.strip_prefix("refs/heads/"));
-    let branch_matched = pushed_branch.map(|b| b == allowed_branch).unwrap_or(true);
+        .and_then(|r| r.strip_prefix("refs/heads/"))
+        .map(str::to_owned);
+    let mut workflow_name: Option<String> = None;
+    let mut run_number: Option<i64> = None;
+    let mut ci_run_id: Option<String> = None;
+    let mut image_digest: Option<String> = None;
+    let mut status_label = "received".to_owned();
+    let mut conclusion_label: Option<String> = None;
+    let mut skip_reason: Option<String> = None;
+    let mut should_deploy = false;
+
+    match event_type.as_str() {
+        "workflow_run" => {
+            let wf = payload.workflow_run.unwrap_or_default();
+            workflow_name = wf.name.clone();
+            pushed_branch = wf.head_branch.clone();
+            commit_sha = wf.head_sha.clone();
+            run_number = wf.run_number;
+            ci_run_id = wf.id.map(|id| id.to_string());
+            status_label = wf.status.clone().unwrap_or_else(|| "unknown".to_owned());
+            conclusion_label = wf.conclusion.clone();
+
+            let branch_ok = pushed_branch.as_deref() == Some(allowed_branch);
+            let wf_ok = policy
+                .ci_workflow_name
+                .as_deref()
+                .map(|expected| workflow_name.as_deref() == Some(expected))
+                .unwrap_or(true);
+            let is_completed_success = payload.action.as_deref() == Some("completed")
+                && conclusion_label.as_deref() == Some("success");
+
+            if policy.trigger_mode != "github_actions" {
+                skip_reason = Some(format!(
+                    "project trigger_mode is '{}', ignoring workflow_run",
+                    policy.trigger_mode
+                ));
+            } else if !branch_ok {
+                skip_reason = Some("workflow branch did not match configured branch".to_owned());
+            } else if !wf_ok {
+                skip_reason = Some("workflow name did not match configured workflow".to_owned());
+            } else if !is_completed_success {
+                skip_reason = Some(format!(
+                    "workflow_run not completed+success (action={:?}, status={}, conclusion={:?})",
+                    payload.action, status_label, conclusion_label
+                ));
+            } else if let Some(rn) = run_number
+                && let Ok(Some(highest)) = CiWebhookRunRepo::highest_deployed_run_number(
+                    &state.db.reader,
+                    &project.id,
+                    workflow_name.as_deref(),
+                )
+                .await
+                && rn <= highest
+            {
+                skip_reason = Some(format!(
+                    "out-of-order workflow run #{rn} ignored (already deployed #{highest})"
+                ));
+            } else {
+                should_deploy = project.auto_deploy;
+            }
+        }
+        "package" | "registry_package" => {
+            let pkg = payload
+                .registry_package
+                .or(payload.package)
+                .unwrap_or_default();
+            workflow_name = pkg.name.clone();
+            image_digest = pkg
+                .package_version
+                .as_ref()
+                .and_then(|v| v.name.clone().or(v.version.clone()));
+            status_label = payload
+                .action
+                .clone()
+                .unwrap_or_else(|| "published".to_owned());
+            if policy.trigger_mode != "registry_push" {
+                skip_reason = Some(format!(
+                    "project trigger_mode is '{}', ignoring registry package event",
+                    policy.trigger_mode
+                ));
+            } else if status_label != "published" {
+                skip_reason = Some(format!("package action '{status_label}' ignored"));
+            } else {
+                should_deploy = project.auto_deploy;
+            }
+        }
+        _ => {
+            // Git push event
+            let branch_ok = pushed_branch
+                .as_deref()
+                .map(|b| b == allowed_branch)
+                .unwrap_or(true);
+            if !branch_ok {
+                skip_reason = Some("push branch did not match configured branch".to_owned());
+            } else if policy.trigger_mode == "github_actions" {
+                status_label = DeploymentPhase::WaitingForCi.as_str().to_owned();
+                skip_reason = Some(
+                    "waiting_for_ci: push deferred until configured GitHub Actions workflow succeeds"
+                        .to_owned(),
+                );
+            } else if policy.trigger_mode == "registry_push" {
+                status_label = DeploymentPhase::WaitingForRegistry.as_str().to_owned();
+                skip_reason = Some(
+                    "waiting_for_registry: push deferred until container image publication"
+                        .to_owned(),
+                );
+            } else if policy.trigger_mode == "manual" || policy.trigger_mode == "scheduled" {
+                skip_reason = Some(format!(
+                    "project trigger_mode is '{}', skipping webhook push deploy",
+                    policy.trigger_mode
+                ));
+            } else {
+                should_deploy = project.auto_deploy;
+            }
+        }
+    }
+
+    let branch_matched = pushed_branch
+        .as_deref()
+        .map(|b| b == allowed_branch)
+        .unwrap_or(true);
 
     let mut triggered_deployment_id: Option<String> = None;
     let mut triggered_job_id: Option<String> = None;
-    if project.auto_deploy && branch_matched {
+    let mut coalesced_queued = 0usize;
+
+    if should_deploy {
+        // Coalesce superseded queued deployments for this project on concurrent pushes
+        if let Ok(queued) = DeploymentRepo::list_queued(&state.db.reader, Some(&project.id)).await {
+            for stale in queued {
+                if DeploymentRepo::cancel(
+                    &state.db.writer,
+                    &stale.id,
+                    "Superseded by newer webhook deployment",
+                    None,
+                )
+                .await
+                .unwrap_or(false)
+                {
+                    coalesced_queued += 1;
+                }
+            }
+        }
+
         let prev = DeploymentRepo::latest_succeeded(&state.db.reader, &project.id)
             .await
             .ok()
             .flatten()
             .map(|d| d.release_id);
+        let prev_digests =
+            DeploymentMetadataRepo::latest_digests_for_project(&state.db.reader, &project.id)
+                .await
+                .unwrap_or_default();
         let release_id = format!(
             "rel-{}",
             new_id()
@@ -1113,13 +1300,31 @@ pub async fn git_webhook(
             NewDeployment {
                 project_id: project.id.clone(),
                 release_id: release_id.clone(),
-                commit_sha: push.after.clone(),
+                commit_sha: commit_sha.clone(),
                 previous_release_id: prev.clone(),
                 created_by: "webhook".to_owned(),
             },
         )
         .await
-            && let Ok(job) = state
+        {
+            let _ = DeploymentMetadataRepo::upsert(
+                &state.db.writer,
+                DeploymentMetadataRecord {
+                    deployment_id: dep.id.clone(),
+                    phase: DeploymentPhase::PullingImage.as_str().to_owned(),
+                    resolved_image_digests: Vec::new(),
+                    previous_image_digests: prev_digests,
+                    trigger_source: event_type.clone(),
+                    ci_run_id: ci_run_id.clone(),
+                    ci_workflow: workflow_name.clone(),
+                    env_fingerprint: project.active_env_fingerprint.clone(),
+                    duration_ms: None,
+                    updated_at: now_rfc3339(),
+                },
+            )
+            .await;
+
+            if let Ok(job) = state
                 .jobs
                 .enqueue_and_wake(NewJob {
                     kind: "project.deploy".to_owned(),
@@ -1137,16 +1342,35 @@ pub async fn git_webhook(
                         "healthcheck_kind": null,
                         "healthcheck_target": null,
                         "rollback_on_failure": true,
+                        "graceful_shutdown_secs": policy.graceful_shutdown_secs,
+                        "polling_bot_guard": policy.polling_bot_guard,
                     }),
                     max_attempts: 1,
                     created_by: "webhook".to_owned(),
                 })
                 .await
-        {
-            triggered_deployment_id = Some(dep.id);
-            triggered_job_id = Some(job.id);
+            {
+                triggered_deployment_id = Some(dep.id);
+                triggered_job_id = Some(job.id);
+            }
         }
     }
+
+    let _ = CiWebhookRunRepo::record(
+        &state.db.writer,
+        &project.id,
+        delivery_id,
+        &event_type,
+        workflow_name.as_deref(),
+        pushed_branch.as_deref(),
+        commit_sha.as_deref(),
+        run_number,
+        &status_label,
+        conclusion_label.as_deref(),
+        image_digest.as_deref(),
+        triggered_deployment_id.as_deref(),
+    )
+    .await;
 
     if let Ok(audit) = AuditRepo::record(
         &state.db.writer,
@@ -1160,10 +1384,15 @@ pub async fn git_webhook(
             request_id,
             details_json: json!({
                 "delivery_id": delivery_id,
+                "event_type": event_type,
                 "branch": pushed_branch,
                 "branch_matched": branch_matched,
-                "commit": push.after,
+                "commit": commit_sha,
+                "workflow_name": workflow_name,
+                "run_number": run_number,
                 "auto_deploy": project.auto_deploy,
+                "skip_reason": skip_reason,
+                "coalesced_queued": coalesced_queued,
                 "deployment_id": triggered_deployment_id,
                 "job_id": triggered_job_id,
             }),
@@ -1177,8 +1406,12 @@ pub async fn git_webhook(
     Ok(Json(json!({
         "accepted": true,
         "delivery_id": delivery_id,
+        "event_type": event_type,
         "branch_matched": branch_matched,
         "auto_deploy": project.auto_deploy,
+        "phase": status_label,
+        "skip_reason": skip_reason,
+        "coalesced_queued": coalesced_queued,
         "deployment_id": triggered_deployment_id,
         "job_id": triggered_job_id,
     })))

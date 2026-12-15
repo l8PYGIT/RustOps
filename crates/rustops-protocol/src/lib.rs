@@ -1,4 +1,5 @@
 pub mod compose;
+pub mod deploy_ci;
 pub mod discovery;
 pub mod domain;
 pub mod framing;
@@ -16,6 +17,11 @@ pub const MAX_FRAME_BYTES: usize = 1_048_576;
 pub use compose::{
     DetectedRedisService, ParsedComposeFile, ParsedComposeService, detect_redis_engine,
     detect_redis_service, parse_compose_file,
+};
+pub use deploy_ci::{
+    DependencyReadinessItem, DeployDryRunReport, DeployTriggerMode, DeploymentComparison,
+    DeploymentPhase, ImageChangePreview, MaskedEnvDiffItem, ResolvedImageDigest,
+    diff_image_digests,
 };
 pub use discovery::{
     Confidence, DiscoveredService, DiscoverySnapshot, ListeningPort, NginxSite, ProjectDirSummary,
