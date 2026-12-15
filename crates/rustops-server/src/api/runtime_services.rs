@@ -87,22 +87,46 @@ const COMPOSE_FILES: &[&str] = &[
     "compose.yaml",
 ];
 
+/// Resolves the best readable directory holding `rustops.toml` or a Compose file.
+/// Checks both `working_dir` directly and `<working_dir>/current` (standard active-release symlink).
+fn resolve_readable_project_dir(working_dir: &str) -> Option<std::path::PathBuf> {
+    let base = Path::new(working_dir);
+    let current = base.join("current");
+    let has_config = |d: &Path| {
+        d.join("rustops.toml").is_file() || COMPOSE_FILES.iter().any(|c| d.join(c).is_file())
+    };
+    if has_config(base) {
+        Some(base.to_path_buf())
+    } else if has_config(&current) {
+        Some(current)
+    } else if base.is_dir() {
+        Some(base.to_path_buf())
+    } else {
+        None
+    }
+}
+
 /// Builds the expected service inventory for a project from its repository Compose file,
 /// `rustops.toml` components, UI-generated `stack_services`, and RustOps-managed DB/Redis infra.
 pub fn build_expected_project_services(project: &ProjectRecord) -> Vec<ExpectedProjectService> {
     let mut expected: Vec<ExpectedProjectService> = Vec::new();
-    let dir = Path::new(&project.working_dir);
+    let dir_opt = resolve_readable_project_dir(&project.working_dir);
 
-    let manifest = dir
-        .join("rustops.toml")
-        .is_file()
-        .then(|| fs::read_to_string(dir.join("rustops.toml")).ok())
-        .flatten()
+    let manifest = dir_opt
+        .as_deref()
+        .and_then(|dir| {
+            dir.join("rustops.toml")
+                .is_file()
+                .then(|| fs::read_to_string(dir.join("rustops.toml")).ok())
+                .flatten()
+        })
         .and_then(|s| ProjectManifest::from_toml_str(&s).ok());
 
     let primary_from_manifest = manifest
         .as_ref()
         .and_then(|m| m.compose.service.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
     // 1. Repository Compose file services
@@ -111,29 +135,40 @@ pub fn build_expected_project_services(project: &ProjectRecord) -> Vec<ExpectedP
         .as_deref()
         .or_else(|| manifest.as_ref().and_then(|m| m.compose.file.as_deref()));
     let mut compose_yaml: Option<String> = None;
-    if let Some(rel) = compose_candidate {
-        let p = dir.join(rel);
-        if p.is_file() {
-            compose_yaml = fs::read_to_string(p).ok();
-        }
-    }
-    if compose_yaml.is_none() {
-        for cand in COMPOSE_FILES {
-            let p = dir.join(cand);
+    if let Some(dir) = dir_opt.as_deref() {
+        if let Some(rel) = compose_candidate {
+            let p = dir.join(rel);
             if p.is_file() {
                 compose_yaml = fs::read_to_string(p).ok();
-                break;
+            }
+        }
+        if compose_yaml.is_none() {
+            for cand in COMPOSE_FILES {
+                let p = dir.join(cand);
+                if p.is_file() {
+                    compose_yaml = fs::read_to_string(p).ok();
+                    break;
+                }
             }
         }
     }
 
     if let Some(yaml) = compose_yaml {
         let parsed = parse_compose_file(&yaml);
-        for (idx, svc) in parsed.services.into_iter().enumerate() {
-            let is_primary = primary_from_manifest
-                .as_deref()
-                .map(|p| p == svc.name)
-                .unwrap_or(idx == 0);
+        let fallback_primary = parsed
+            .services
+            .iter()
+            .find(|s| s.detected_redis.is_none())
+            .or_else(|| parsed.services.first())
+            .map(|s| s.name.clone());
+        let primary_name = primary_from_manifest
+            .as_deref()
+            .filter(|p| parsed.services.iter().any(|s| s.name == *p))
+            .map(str::to_owned)
+            .or(fallback_primary);
+
+        for svc in parsed.services {
+            let is_primary = primary_name.as_deref() == Some(svc.name.as_str());
             let is_redis = svc.detected_redis.is_some();
             expected.push(ExpectedProjectService {
                 service_name: svc.name,
@@ -150,47 +185,97 @@ pub fn build_expected_project_services(project: &ProjectRecord) -> Vec<ExpectedP
 
     // 2. UI-generated stack_services or rustops.toml [[components]]
     if !project.stack_services.is_empty() {
-        for (idx, comp) in project.stack_services.iter().enumerate() {
+        let primary_comp = project
+            .stack_services
+            .iter()
+            .find(|c| c.primary)
+            .or_else(|| {
+                ["app", "web", "api"].iter().find_map(|pref| {
+                    project
+                        .stack_services
+                        .iter()
+                        .find(|c| c.name.trim() == *pref)
+                })
+            })
+            .or_else(|| project.stack_services.first())
+            .map(|c| c.name.trim().to_owned());
+        let already_has_primary = expected.iter().any(|e| e.is_primary);
+
+        for comp in &project.stack_services {
             if expected.iter().any(|e| e.service_name == comp.name) {
                 continue;
             }
             let is_redis =
                 rustops_protocol::detect_redis_engine(comp.image.as_deref(), &comp.command)
                     .is_some();
+            let is_primary =
+                !already_has_primary && primary_comp.as_deref() == Some(comp.name.trim());
             expected.push(ExpectedProjectService {
                 service_name: comp.name.clone(),
                 origin: ServiceOrigin::UiManaged,
                 expected_image: comp.image.clone(),
                 depends_on: comp.depends_on.clone(),
-                is_primary: comp.primary || (idx == 0 && expected.is_empty()),
+                is_primary,
                 is_redis,
                 required: comp.required,
-                managed_container_name: None,
+                managed_container_name: Some(format!("rustops-app-{}-{}", project.slug, comp.name)),
             });
         }
-    } else if let Some(m) = &manifest {
-        for (idx, comp) in m.components.iter().enumerate() {
+    } else if let Some(m) = &manifest
+        && !m.components.is_empty()
+    {
+        let primary_comp = m
+            .components
+            .iter()
+            .find(|c| c.primary)
+            .or_else(|| {
+                ["app", "web", "api"]
+                    .iter()
+                    .find_map(|pref| m.components.iter().find(|c| c.name.trim() == *pref))
+            })
+            .or_else(|| m.components.first())
+            .map(|c| c.name.trim().to_owned());
+        let already_has_primary = expected.iter().any(|e| e.is_primary);
+
+        for comp in &m.components {
             if expected.iter().any(|e| e.service_name == comp.name) {
                 continue;
             }
             let is_redis =
                 rustops_protocol::detect_redis_engine(comp.image.as_deref(), &comp.command)
                     .is_some();
+            let is_primary =
+                !already_has_primary && primary_comp.as_deref() == Some(comp.name.trim());
             expected.push(ExpectedProjectService {
                 service_name: comp.name.clone(),
                 origin: ServiceOrigin::RepositoryManaged,
                 expected_image: comp.image.clone(),
                 depends_on: comp.depends_on.clone(),
-                is_primary: comp.primary || (idx == 0 && expected.is_empty()),
+                is_primary,
                 is_redis,
                 required: comp.required,
-                managed_container_name: None,
+                managed_container_name: Some(format!("rustops-app-{}-{}", project.slug, comp.name)),
             });
         }
     }
 
-    // Fallback single app service if nothing else declared
-    if expected.is_empty() {
+    // Fallback single `app` service ONLY for explicitly single-container runtimes (`docker` / `static`).
+    // Never synthesize a phantom `rustops-app-<slug>` for `compose` or unresolved `auto` projects;
+    // `rustops-agent` inspects the active release directory (`current/`) with root privileges to
+    // discover the authoritative Compose services or generated `docker-compose.rustops.yml`.
+    let effective_runtime = manifest
+        .as_ref()
+        .map(|m| m.project.runtime.as_str())
+        .filter(|r| !r.is_empty() && *r != "auto")
+        .unwrap_or(project.runtime.as_str());
+    let is_explicit_single_container = matches!(effective_runtime, "docker" | "static")
+        && project.compose_file.is_none()
+        && manifest
+            .as_ref()
+            .and_then(|m| m.compose.file.as_deref())
+            .is_none();
+
+    if expected.is_empty() && is_explicit_single_container {
         expected.push(ExpectedProjectService {
             service_name: "app".to_owned(),
             origin: ServiceOrigin::RustOpsManaged,
@@ -208,15 +293,15 @@ pub fn build_expected_project_services(project: &ProjectRecord) -> Vec<ExpectedP
         project.db_mode.as_str()
     } else if let Some((mode, _)) = manifest.as_ref().and_then(|m| m.postgres_spec()) {
         match mode {
-            rustops_protocol::PostgresMode::Shared => "postgres_shared",
-            rustops_protocol::PostgresMode::Dedicated => "postgres_dedicated",
+            rustops_protocol::PostgresMode::Shared => "shared_postgres",
+            rustops_protocol::PostgresMode::Dedicated => "dedicated_postgres",
         }
     } else {
         "none"
     };
 
     match effective_db_mode {
-        "postgres_shared" => {
+        "shared_postgres" | "postgres_shared" => {
             expected.push(ExpectedProjectService {
                 service_name: "postgres (shared)".to_owned(),
                 origin: ServiceOrigin::RustOpsManaged,
@@ -228,7 +313,7 @@ pub fn build_expected_project_services(project: &ProjectRecord) -> Vec<ExpectedP
                 managed_container_name: Some(SHARED_POSTGRES_HOST.to_owned()),
             });
         }
-        "postgres_dedicated" => {
+        "dedicated_postgres" | "postgres_dedicated" => {
             let cname = format!("rustops-pg-{}", project.slug.replace('_', "-"));
             expected.push(ExpectedProjectService {
                 service_name: "postgres (dedicated)".to_owned(),

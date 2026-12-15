@@ -486,7 +486,18 @@ pub async fn build_topology_graph(db: &DbPools) -> Result<TopologyGraph, String>
         }
 
         // Parse repo rustops.toml & docker-compose.yml for services, Redis, Postgres, volumes
-        let dir = Path::new(&p.working_dir);
+        let base_dir = Path::new(&p.working_dir);
+        let current_dir = base_dir.join("current");
+        let dir = if base_dir.join("rustops.toml").is_file()
+            || base_dir.join("docker-compose.yml").is_file()
+            || base_dir.join("compose.yml").is_file()
+        {
+            base_dir
+        } else if current_dir.is_dir() {
+            &current_dir
+        } else {
+            base_dir
+        };
         let manifest = dir
             .join("rustops.toml")
             .is_file()
@@ -494,17 +505,24 @@ pub async fn build_topology_graph(db: &DbPools) -> Result<TopologyGraph, String>
             .flatten()
             .and_then(|s| ProjectManifest::from_toml_str(&s).ok());
 
-        if p.db_mode.starts_with("postgres")
-            || manifest.as_ref().and_then(|m| m.postgres_spec()).is_some()
-        {
-            let pg_id = if p.db_mode == "postgres_dedicated" {
+        let uses_managed_pg = matches!(
+            p.db_mode.as_str(),
+            "shared_postgres" | "dedicated_postgres" | "postgres_shared" | "postgres_dedicated"
+        ) || manifest.as_ref().and_then(|m| m.postgres_spec()).is_some();
+        let is_dedicated_pg = matches!(
+            p.db_mode.as_str(),
+            "dedicated_postgres" | "postgres_dedicated"
+        );
+
+        if uses_managed_pg {
+            let pg_id = if is_dedicated_pg {
                 format!("postgres:rustops-pg-{}", p.slug)
             } else {
                 "postgres:rustops-postgres".to_owned()
             };
             push_node(TopologyNode {
                 id: pg_id.clone(),
-                label: if p.db_mode == "postgres_dedicated" {
+                label: if is_dedicated_pg {
                     format!("PostgreSQL ({})", p.slug)
                 } else {
                     "PostgreSQL (Shared)".to_owned()

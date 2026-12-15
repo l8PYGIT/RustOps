@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,10 +10,10 @@ use bollard::container::{InspectContainerOptions, ListContainersOptions, StatsOp
 use futures_util::StreamExt;
 use rustops_protocol::{
     CrashTimelineEvent, ExpectedProjectService, PortBindingInfo, ProjectLogEntry,
-    ProjectLogsResponse, ProjectRuntimeService, ProjectRuntimeSnapshot, ProjectServiceActionKind,
-    RegistryAuth, RpcError, RpcErrorCode, RuntimeContainerStats, SanitizedServiceInspect,
-    ServiceOrigin, ServiceReconcileState, VolumeMountInfo, classify_log_level, parse_compose_file,
-    redact_log_line, sanitize_env_pairs,
+    ProjectLogsResponse, ProjectManifest, ProjectRuntimeService, ProjectRuntimeSnapshot,
+    ProjectServiceActionKind, RegistryAuth, RpcError, RpcErrorCode, RuntimeContainerStats,
+    SanitizedServiceInspect, ServiceOrigin, ServiceReconcileState, VolumeMountInfo,
+    classify_log_level, parse_compose_file, redact_log_line, sanitize_env_pairs,
 };
 use tokio::process::Command;
 use tokio::sync::Semaphore;
@@ -124,12 +124,225 @@ pub fn build_isolated_service_compose_args(
     args
 }
 
+fn is_synthetic_fallback_app(exp: &ExpectedProjectService, project_slug: &str) -> bool {
+    exp.service_name == "app"
+        && exp.origin == ServiceOrigin::RustOpsManaged
+        && exp.expected_image.is_none()
+        && exp.managed_container_name.as_deref() == Some(&format!("rustops-app-{project_slug}"))
+}
+
+fn is_managed_infra_service(exp: &ExpectedProjectService) -> bool {
+    exp.origin == ServiceOrigin::RustOpsManaged
+        && (exp.service_name.starts_with("postgres ")
+            || exp.is_redis
+            || exp
+                .managed_container_name
+                .as_deref()
+                .is_some_and(|c| c == "rustops-postgres" || c.starts_with("rustops-pg-")))
+}
+
+/// Enriches and reconciles `expected_services` against the active release directory (`current/`):
+/// - Reads `rustops.toml` (when present) to discover `[compose].service` and `[[components]]` primary flags.
+/// - Reads the active Compose file (`docker-compose.rustops.yml` or repo Compose file).
+/// - Drops any stale server-synthesized fallback `app` (`rustops-app-<slug>`) when the active
+///   Compose file defines services that do not include `app`.
+/// - Promotes the exact primary service (`[compose].service`, `[[components]] primary = true`,
+///   single-container `app`, or first non-Redis service) to `is_primary = true`.
+pub fn merge_active_release_expected_services(
+    project_slug: &str,
+    current_dir: &Path,
+    explicit_compose_file: Option<&str>,
+    mut expected_services: Vec<ExpectedProjectService>,
+) -> Vec<ExpectedProjectService> {
+    if !current_dir.is_dir() {
+        return expected_services;
+    }
+
+    let manifest = current_dir
+        .join("rustops.toml")
+        .is_file()
+        .then(|| fs::read_to_string(current_dir.join("rustops.toml")).ok())
+        .flatten()
+        .and_then(|s| ProjectManifest::from_toml_str(&s).ok());
+
+    let compose_rel = explicit_compose_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && current_dir.join(s).is_file())
+        .map(str::to_owned)
+        .or_else(|| {
+            manifest
+                .as_ref()
+                .and_then(|m| m.compose.file.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && current_dir.join(s).is_file())
+                .map(str::to_owned)
+        })
+        .or_else(|| find_active_compose_file(current_dir));
+
+    let Some(rel) = compose_rel else {
+        return expected_services;
+    };
+    let path = current_dir.join(&rel);
+    let Ok(yaml) = fs::read_to_string(&path) else {
+        return expected_services;
+    };
+
+    let parsed = parse_compose_file(&yaml);
+    if parsed.services.is_empty() {
+        return expected_services;
+    }
+
+    let is_generated = rel == GENERATED_COMPOSE_FILE;
+    let is_single_generated_app =
+        is_generated && parsed.services.len() == 1 && parsed.services[0].name == "app";
+
+    // Remove phantom server-synthesized fallback `app` whenever the active Compose stack does NOT define `app`.
+    if !parsed.services.iter().any(|s| s.name == "app") {
+        expected_services.retain(|e| !is_synthetic_fallback_app(e, project_slug));
+    }
+
+    let manifest_compose_primary = manifest
+        .as_ref()
+        .and_then(|m| m.compose.service.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let manifest_component_primary = manifest.as_ref().and_then(|m| {
+        m.components
+            .iter()
+            .find(|c| c.primary)
+            .or_else(|| {
+                ["app", "web", "api"]
+                    .iter()
+                    .find_map(|pref| m.components.iter().find(|c| c.name.trim() == *pref))
+            })
+            .map(|c| c.name.trim())
+    });
+
+    let existing_non_fallback_primary = expected_services
+        .iter()
+        .find(|e| {
+            e.is_primary
+                && !is_synthetic_fallback_app(e, project_slug)
+                && parsed.services.iter().any(|s| s.name == e.service_name)
+        })
+        .map(|e| e.service_name.clone());
+
+    let primary_name: String = manifest_compose_primary
+        .filter(|p| parsed.services.iter().any(|s| s.name == *p))
+        .map(str::to_owned)
+        .or_else(|| {
+            manifest_component_primary
+                .filter(|p| parsed.services.iter().any(|s| s.name == *p))
+                .map(str::to_owned)
+        })
+        .or(existing_non_fallback_primary)
+        .or_else(|| {
+            if is_generated {
+                ["app", "web", "api"].iter().find_map(|pref| {
+                    parsed
+                        .services
+                        .iter()
+                        .find(|s| s.name == *pref)
+                        .map(|s| s.name.clone())
+                })
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            parsed
+                .services
+                .iter()
+                .find(|s| s.detected_redis.is_none())
+                .map(|s| s.name.clone())
+        })
+        .unwrap_or_else(|| parsed.services[0].name.clone());
+
+    // Clear stale primary flags on existing entries before assigning the authoritative primary.
+    for exp in &mut expected_services {
+        exp.is_primary = exp.service_name == primary_name;
+    }
+
+    // Preserve any managed infra entries (e.g. shared/dedicated Postgres) after Compose services
+    // so the primary Compose service renders first.
+    let mut infra_tail: Vec<ExpectedProjectService> = Vec::new();
+    expected_services.retain(|e| {
+        if is_managed_infra_service(e) && !parsed.services.iter().any(|s| s.name == e.service_name)
+        {
+            infra_tail.push(e.clone());
+            false
+        } else {
+            true
+        }
+    });
+
+    for svc in parsed.services {
+        let is_primary = svc.name == primary_name;
+        let is_redis = svc.detected_redis.is_some();
+        let manifest_comp = manifest
+            .as_ref()
+            .and_then(|m| m.components.iter().find(|c| c.name.trim() == svc.name));
+        let origin = if is_single_generated_app {
+            ServiceOrigin::RustOpsManaged
+        } else if is_generated {
+            if manifest_comp.is_some() {
+                ServiceOrigin::RepositoryManaged
+            } else {
+                ServiceOrigin::UiManaged
+            }
+        } else {
+            ServiceOrigin::RepositoryManaged
+        };
+        let managed_container_name = if is_single_generated_app {
+            Some(format!("rustops-app-{project_slug}"))
+        } else if is_generated {
+            Some(format!("rustops-app-{project_slug}-{}", svc.name))
+        } else {
+            None
+        };
+        let required = manifest_comp.map(|c| c.required).unwrap_or(!is_redis);
+
+        if let Some(existing) = expected_services
+            .iter_mut()
+            .find(|e| e.service_name == svc.name)
+        {
+            existing.is_primary = is_primary;
+            existing.is_redis = existing.is_redis || is_redis;
+            existing.origin = origin;
+            if existing.expected_image.is_none() {
+                existing.expected_image = svc.image;
+            }
+            if existing.depends_on.is_empty() {
+                existing.depends_on = svc.depends_on;
+            }
+            if existing.managed_container_name.is_none() {
+                existing.managed_container_name = managed_container_name;
+            }
+        } else {
+            expected_services.push(ExpectedProjectService {
+                service_name: svc.name,
+                origin,
+                expected_image: svc.image,
+                depends_on: svc.depends_on,
+                is_primary,
+                is_redis,
+                required,
+                managed_container_name,
+            });
+        }
+    }
+
+    expected_services.extend(infra_tail);
+    expected_services
+}
+
 /// Pure reconciliation function matching expected project services against inspected live containers.
 /// Produces Running, Stopped, Failed, Degraded, Missing, Orphaned, and Drift states deterministically.
 pub fn reconcile_project_services(
     project_slug: &str,
     active_release: Option<String>,
-    expected: Vec<ExpectedProjectService>,
+    mut expected: Vec<ExpectedProjectService>,
     live: Vec<ProjectRuntimeService>,
 ) -> ProjectRuntimeSnapshot {
     let mut live_by_service: HashMap<String, ProjectRuntimeService> = HashMap::new();
@@ -139,6 +352,33 @@ pub fn reconcile_project_services(
             live_by_container.insert(cname.clone(), svc.clone());
         }
         live_by_service.insert(svc.service_name.clone(), svc);
+    }
+
+    // Defense-in-depth: if `expected` has no non-infra services (or ONLY a synthetic fallback `app`
+    // that doesn't match any live container), yet live Compose containers for this project exist
+    // without an `app` container, do not report a phantom Missing `app` or falsely mark real
+    // Compose containers as Orphaned.
+    let non_infra_expected: Vec<&ExpectedProjectService> = expected
+        .iter()
+        .filter(|e| !is_managed_infra_service(e))
+        .collect();
+    let only_missing_fallback_app = non_infra_expected.len() == 1
+        && is_synthetic_fallback_app(non_infra_expected[0], project_slug)
+        && !live_by_service.contains_key("app")
+        && !live_by_container.contains_key(&format!("rustops-app-{project_slug}"));
+    let has_unmatched_live_compose = live_by_service.values().any(|svc| {
+        let matches_infra = expected.iter().any(|e| {
+            is_managed_infra_service(e)
+                && (e.service_name == svc.service_name
+                    || e.managed_container_name.as_deref() == svc.container_name.as_deref())
+        });
+        !matches_infra
+    });
+    let promote_live_as_expected =
+        (non_infra_expected.is_empty() || only_missing_fallback_app) && has_unmatched_live_compose;
+
+    if only_missing_fallback_app && has_unmatched_live_compose {
+        expected.retain(|e| !is_synthetic_fallback_app(e, project_slug));
     }
 
     let mut matched_containers: HashSet<String> = HashSet::new();
@@ -213,8 +453,8 @@ pub fn reconcile_project_services(
         }
     }
 
-    // Any remaining live containers belonging to this project are Orphaned
-    let mut orphans: Vec<ProjectRuntimeService> = live_by_service
+    // Any remaining live containers belonging to this project
+    let mut unmatched_live: Vec<ProjectRuntimeService> = live_by_service
         .into_values()
         .filter(|svc| {
             let by_name = matched_services.contains(&svc.service_name);
@@ -224,17 +464,37 @@ pub fn reconcile_project_services(
                 .is_some_and(|c| matched_containers.contains(c));
             !by_name && !by_cont
         })
-        .map(|mut svc| {
+        .collect();
+    unmatched_live.sort_by(|a, b| a.service_name.cmp(&b.service_name));
+
+    if promote_live_as_expected && !unmatched_live.is_empty() {
+        let primary_idx = unmatched_live.iter().position(|s| !s.is_redis).unwrap_or(0);
+        let mut promoted: Vec<ProjectRuntimeService> = unmatched_live
+            .into_iter()
+            .enumerate()
+            .map(|(idx, mut svc)| {
+                svc.origin = ServiceOrigin::RepositoryManaged;
+                svc.is_primary = idx == primary_idx;
+                svc.required = !svc.is_redis;
+                if svc.active_release.is_none() {
+                    svc.active_release = active_release.clone();
+                }
+                svc
+            })
+            .collect();
+        // Place promoted Compose services before any trailing managed infrastructure cards
+        promoted.extend(result_services);
+        result_services = promoted;
+    } else {
+        for mut svc in unmatched_live {
             svc.state = ServiceReconcileState::Orphaned;
             svc.drift_reasons.push(
                 "Container is present in compose project but not declared in current config"
                     .to_owned(),
             );
-            svc
-        })
-        .collect();
-    orphans.sort_by(|a, b| a.service_name.cmp(&b.service_name));
-    result_services.extend(orphans);
+            result_services.push(svc);
+        }
+    }
 
     let now_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -262,7 +522,7 @@ pub async fn inspect_project_services(
     policy: &PolicyEngine,
     project_slug: &str,
     explicit_compose_file: Option<&str>,
-    mut expected_services: Vec<ExpectedProjectService>,
+    expected_services: Vec<ExpectedProjectService>,
     active_release: Option<String>,
     include_stats: bool,
 ) -> Result<ProjectRuntimeSnapshot, RpcError> {
@@ -271,39 +531,13 @@ pub async fn inspect_project_services(
     let current_dir = resolve_project_current_dir(policy, project_slug);
     let compose_project = format!("rustops-{project_slug}");
 
-    // Also parse active release Compose file on disk so expected services are always discovered
-    if current_dir.is_dir() {
-        let cf = explicit_compose_file
-            .map(str::to_owned)
-            .or_else(|| find_active_compose_file(&current_dir));
-        if let Some(rel) = cf {
-            let path = current_dir.join(&rel);
-            if path.is_file()
-                && let Ok(yaml) = fs::read_to_string(&path)
-            {
-                let parsed = parse_compose_file(&yaml);
-                let origin = if rel == GENERATED_COMPOSE_FILE {
-                    ServiceOrigin::UiManaged
-                } else {
-                    ServiceOrigin::RepositoryManaged
-                };
-                for svc in parsed.services {
-                    if !expected_services.iter().any(|e| e.service_name == svc.name) {
-                        expected_services.push(ExpectedProjectService {
-                            service_name: svc.name,
-                            origin,
-                            expected_image: svc.image,
-                            depends_on: svc.depends_on,
-                            is_primary: false,
-                            is_redis: svc.detected_redis.is_some(),
-                            required: svc.detected_redis.is_none(),
-                            managed_container_name: None,
-                        });
-                    }
-                }
-            }
-        }
-    }
+    // Parse active release Compose file & rustops.toml on disk so expected services and Primary are exact
+    let expected_services = merge_active_release_expected_services(
+        project_slug,
+        &current_dir,
+        explicit_compose_file,
+        expected_services,
+    );
 
     let managed_containers: HashSet<String> = expected_services
         .iter()
@@ -1358,6 +1592,261 @@ mod tests {
         assert_eq!(snap.services[1].state, ServiceReconcileState::Running);
         assert_eq!(snap.services[2].state, ServiceReconcileState::Missing);
         assert_eq!(snap.services[3].state, ServiceReconcileState::Orphaned);
+    }
+
+    #[test]
+    fn compose_project_reconciles_without_phantom_app_and_promotes_primary() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let current = dir.path();
+        fs::write(
+            current.join("docker-compose.yml"),
+            r#"services:
+  cache:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--port", "0", "--unixsocket", "/data/redis.sock"]
+  selfl8-server:
+    image: ghcr.io/l8pygit/selfl8py-userbot:latest
+    ports:
+      - "127.0.0.1:8051:8051"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            current.join("rustops.toml"),
+            r#"schema_version = 1
+[project]
+name = "selfl8-server"
+runtime = "compose"
+[compose]
+file = "docker-compose.yml"
+service = "selfl8-server"
+"#,
+        )
+        .unwrap();
+
+        // Even if an older server sends a synthetic fallback `app` entry, agent MUST strip it
+        // and promote `selfl8-server` to Primary.
+        let stale_server_fallback = vec![ExpectedProjectService {
+            service_name: "app".to_owned(),
+            origin: ServiceOrigin::RustOpsManaged,
+            expected_image: None,
+            depends_on: Vec::new(),
+            is_primary: true,
+            is_redis: false,
+            required: true,
+            managed_container_name: Some("rustops-app-selfl8py-userbot".to_owned()),
+        }];
+
+        let expected = merge_active_release_expected_services(
+            "selfl8py-userbot",
+            current,
+            Some("docker-compose.yml"),
+            stale_server_fallback,
+        );
+        assert_eq!(expected.len(), 2, "got {expected:?}");
+        assert!(
+            !expected.iter().any(|e| e.service_name == "app"),
+            "phantom app must be removed"
+        );
+        let primary = expected
+            .iter()
+            .find(|e| e.service_name == "selfl8-server")
+            .unwrap();
+        assert!(primary.is_primary);
+        assert_eq!(primary.origin, ServiceOrigin::RepositoryManaged);
+        let cache = expected.iter().find(|e| e.service_name == "cache").unwrap();
+        assert!(!cache.is_primary);
+        assert!(cache.is_redis);
+        assert!(!cache.required);
+
+        let live = vec![
+            ProjectRuntimeService {
+                service_name: "selfl8-server".to_owned(),
+                container_name: Some("rustops-selfl8py-userbot-selfl8-server-1".to_owned()),
+                container_id: Some("111aaa".to_owned()),
+                origin: ServiceOrigin::External,
+                state: ServiceReconcileState::Running,
+                drift_reasons: Vec::new(),
+                image: Some("ghcr.io/l8pygit/selfl8py-userbot:latest".to_owned()),
+                image_digest: None,
+                uptime_secs: Some(600),
+                health_status: Some("healthy".to_owned()),
+                restart_count: 0,
+                last_exit_code: Some(0),
+                last_failure_reason: None,
+                oom_killed: false,
+                stats: RuntimeContainerStats::default(),
+                networks: vec!["default".to_owned()],
+                ports: Vec::new(),
+                volumes: Vec::new(),
+                depends_on: Vec::new(),
+                active_release: Some("rel-01a2790e3609".to_owned()),
+                is_primary: false,
+                is_redis: false,
+                required: true,
+            },
+            ProjectRuntimeService {
+                service_name: "cache".to_owned(),
+                container_name: Some("rustops-selfl8py-userbot-cache-1".to_owned()),
+                container_id: Some("222bbb".to_owned()),
+                origin: ServiceOrigin::External,
+                state: ServiceReconcileState::Running,
+                drift_reasons: Vec::new(),
+                image: Some("redis:7.4-alpine".to_owned()),
+                image_digest: None,
+                uptime_secs: Some(600),
+                health_status: Some("healthy".to_owned()),
+                restart_count: 0,
+                last_exit_code: Some(0),
+                last_failure_reason: None,
+                oom_killed: false,
+                stats: RuntimeContainerStats::default(),
+                networks: vec!["default".to_owned()],
+                ports: Vec::new(),
+                volumes: Vec::new(),
+                depends_on: Vec::new(),
+                active_release: Some("rel-01a2790e3609".to_owned()),
+                is_primary: false,
+                is_redis: true,
+                required: false,
+            },
+        ];
+
+        let snap = reconcile_project_services(
+            "selfl8py-userbot",
+            Some("rel-01a2790e3609".to_owned()),
+            expected,
+            live,
+        );
+        assert_eq!(snap.services.len(), 2);
+        assert!(
+            snap.services
+                .iter()
+                .all(|s| s.state == ServiceReconcileState::Running)
+        );
+        assert!(
+            snap.services
+                .iter()
+                .find(|s| s.service_name == "selfl8-server")
+                .unwrap()
+                .is_primary
+        );
+        assert!(
+            !snap
+                .services
+                .iter()
+                .find(|s| s.service_name == "cache")
+                .unwrap()
+                .is_primary
+        );
+    }
+
+    #[test]
+    fn compose_without_explicit_service_promotes_first_non_redis_service() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let current = dir.path();
+        fs::write(
+            current.join("compose.yml"),
+            r#"services:
+  cache:
+    image: redis:7.4-alpine
+  web:
+    image: nginx:alpine
+"#,
+        )
+        .unwrap();
+
+        let expected =
+            merge_active_release_expected_services("demo-compose", current, None, Vec::new());
+        assert_eq!(expected.len(), 2);
+        assert!(!expected.iter().any(|e| e.service_name == "app"));
+        assert!(
+            expected
+                .iter()
+                .find(|e| e.service_name == "web")
+                .unwrap()
+                .is_primary
+        );
+        assert!(
+            !expected
+                .iter()
+                .find(|e| e.service_name == "cache")
+                .unwrap()
+                .is_primary
+        );
+    }
+
+    #[test]
+    fn components_and_single_dockerfile_keep_exact_container_names_and_primary() {
+        // 1. [[components]] with primary = true
+        let comp_dir = tempfile::TempDir::new().unwrap();
+        fs::write(
+            comp_dir.path().join("rustops.toml"),
+            r#"schema_version = 1
+[project]
+name = "multi"
+[[components]]
+name = "worker"
+image = "python:3.12-alpine"
+[[components]]
+name = "api"
+build = "."
+port = 8080
+primary = true
+"#,
+        )
+        .unwrap();
+        fs::write(
+            comp_dir.path().join(GENERATED_COMPOSE_FILE),
+            r#"services:
+  worker:
+    container_name: rustops-app-multi-worker
+    image: python:3.12-alpine
+  api:
+    container_name: rustops-app-multi-api
+    build:
+      context: .
+      dockerfile: Dockerfile
+"#,
+        )
+        .unwrap();
+
+        let comp_expected =
+            merge_active_release_expected_services("multi", comp_dir.path(), None, Vec::new());
+        assert_eq!(comp_expected.len(), 2);
+        assert!(!comp_expected.iter().any(|e| e.service_name == "app"));
+        let api = comp_expected
+            .iter()
+            .find(|e| e.service_name == "api")
+            .unwrap();
+        assert!(api.is_primary);
+        assert_eq!(
+            api.managed_container_name.as_deref(),
+            Some("rustops-app-multi-api")
+        );
+
+        // 2. Single-Dockerfile generated compose keeps `app` Primary with `rustops-app-<slug>`
+        let single_dir = tempfile::TempDir::new().unwrap();
+        fs::write(
+            single_dir.path().join(GENERATED_COMPOSE_FILE),
+            r#"services:
+  app:
+    container_name: rustops-app-simple
+    build:
+      context: .
+      dockerfile: Dockerfile
+"#,
+        )
+        .unwrap();
+        let single_expected =
+            merge_active_release_expected_services("simple", single_dir.path(), None, Vec::new());
+        assert_eq!(single_expected.len(), 1);
+        assert_eq!(single_expected[0].service_name, "app");
+        assert!(single_expected[0].is_primary);
+        assert_eq!(
+            single_expected[0].managed_container_name.as_deref(),
+            Some("rustops-app-simple")
+        );
     }
 
     #[test]
