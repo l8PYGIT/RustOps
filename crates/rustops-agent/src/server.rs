@@ -22,6 +22,7 @@ use crate::nginx;
 use crate::ops::OperationRegistry;
 use crate::optimize;
 use crate::policy_engine::PolicyEngine;
+use crate::redis_storage;
 use crate::runtime;
 use crate::runtime_services;
 use crate::supervisor;
@@ -882,6 +883,194 @@ async fn dispatch_operation(
             };
             crate::infra::delete_sqlite_backup(&engine, &filename)?;
             Ok(AgentResponse::SqliteBackupDeleted { filename })
+        }
+        AgentOperation::ProvisionRedis(req) => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let info = redis_storage::provision_redis(&engine, &req).await?;
+            Ok(AgentResponse::RedisProvisioned(info))
+        }
+        AgentOperation::InspectRedisOverview => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let ov = redis_storage::inspect_redis_overview(&engine).await?;
+            Ok(AgentResponse::RedisOverview(ov))
+        }
+        AgentOperation::InspectRedisMetrics {
+            container_name,
+            unix_socket_path,
+            password,
+        } => {
+            let m = redis_storage::inspect_redis_metrics(
+                &container_name,
+                unix_socket_path.as_deref(),
+                password.as_deref(),
+            )
+            .await?;
+            Ok(AgentResponse::RedisMetrics(m))
+        }
+        AgentOperation::TestRedisConnection {
+            target,
+            unix_socket_path,
+            password,
+        } => {
+            let (reachable, latency_ms, detail) = redis_storage::test_redis_connection(
+                &target,
+                unix_socket_path.as_deref(),
+                password.as_deref(),
+            )
+            .await?;
+            Ok(AgentResponse::RedisConnectionTested {
+                reachable,
+                latency_ms,
+                detail,
+            })
+        }
+        AgentOperation::RotateRedisPassword {
+            container_name,
+            acl_username,
+            new_password,
+            mode,
+        } => {
+            let detail = redis_storage::rotate_redis_password(
+                &container_name,
+                acl_username.as_deref(),
+                &new_password,
+                mode,
+            )
+            .await?;
+            Ok(AgentResponse::RedisPasswordRotated {
+                container_name,
+                detail,
+            })
+        }
+        AgentOperation::BackupRedis {
+            project_slug,
+            container_name,
+            volume_name,
+            password,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let info = redis_storage::backup_redis(
+                &engine,
+                &project_slug,
+                &container_name,
+                &volume_name,
+                password.as_deref(),
+            )
+            .await?;
+            Ok(AgentResponse::RedisBackupCreated(info))
+        }
+        AgentOperation::RestoreRedis {
+            project_slug: _,
+            container_name,
+            volume_name,
+            backup_filename,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let detail = redis_storage::restore_redis(
+                &engine,
+                &container_name,
+                &volume_name,
+                &backup_filename,
+            )
+            .await?;
+            Ok(AgentResponse::RedisRestored {
+                container_name,
+                backup_filename,
+                detail,
+            })
+        }
+        AgentOperation::DeleteRedisBackup { filename } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            redis_storage::delete_redis_backup(&engine, &filename)?;
+            Ok(AgentResponse::RedisBackupDeleted { filename })
+        }
+        AgentOperation::ListVolumes { project_slugs } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (volumes, backups) = redis_storage::list_volumes(&engine, &project_slugs).await?;
+            Ok(AgentResponse::VolumesList { volumes, backups })
+        }
+        AgentOperation::BackupVolume {
+            volume_name,
+            project_slug,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let info = redis_storage::backup_volume(&engine, &volume_name, project_slug.as_deref())
+                .await?;
+            Ok(AgentResponse::VolumeBackupCreated(info))
+        }
+        AgentOperation::RestoreVolume {
+            volume_name,
+            backup_filename,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let detail =
+                redis_storage::restore_volume(&engine, &volume_name, &backup_filename).await?;
+            Ok(AgentResponse::VolumeRestored {
+                volume_name,
+                backup_filename,
+                detail,
+            })
+        }
+        AgentOperation::MigrateVolume {
+            source_volume,
+            target_volume,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let detail =
+                redis_storage::migrate_volume(&engine, &source_volume, &target_volume).await?;
+            Ok(AgentResponse::VolumeMigrated {
+                source_volume,
+                target_volume,
+                detail,
+            })
+        }
+        AgentOperation::PreviewVolumeCleanup { project_slugs } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let preview = redis_storage::preview_volume_cleanup(&engine, &project_slugs).await?;
+            Ok(AgentResponse::VolumeCleanupPreview(preview))
+        }
+        AgentOperation::PruneOrphanedVolumes { volume_names } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (removed, skipped_protected, reclaimed_bytes) =
+                redis_storage::prune_orphaned_volumes(&engine, &volume_names).await?;
+            Ok(AgentResponse::VolumesPruned {
+                removed,
+                skipped_protected,
+                reclaimed_bytes,
+            })
         }
         AgentOperation::RunProjectCommand {
             project_slug,

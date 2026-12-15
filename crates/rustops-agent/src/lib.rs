@@ -6,6 +6,7 @@ pub mod nginx;
 pub mod ops;
 pub mod optimize;
 pub mod policy_engine;
+pub mod redis_storage;
 pub mod runtime;
 pub mod runtime_services;
 pub mod server;

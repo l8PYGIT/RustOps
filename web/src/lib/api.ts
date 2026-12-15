@@ -2595,3 +2595,227 @@ export function openProjectLogsStream(
   };
   return es;
 }
+
+// ============================================================
+// v2.4 Native Managed Redis & Volume Management
+// ============================================================
+
+export type RedisMode = 'existing' | 'dedicated' | 'shared' | 'external' | 'unix';
+export type RedisEngine = 'redis' | 'valkey';
+
+export interface ProjectRedisConfig {
+  project_id: string;
+  enabled: boolean;
+  mode: RedisMode;
+  engine: RedisEngine;
+  image: string;
+  connection: 'tcp' | 'unix';
+  maxmemory: string;
+  eviction_policy: string;
+  persistence: boolean;
+  appendonly: boolean;
+  rdb_save: string | null;
+  env_key: string;
+  required: boolean;
+  unix_socket_path: string | null;
+  database_index: number;
+  container_name: string | null;
+  volume_name: string | null;
+  acl_username: string | null;
+  detected_service_name: string | null;
+  updated_at: string;
+}
+
+export interface DetectedRedisServiceView {
+  service_name: string;
+  engine: RedisEngine;
+  image: string | null;
+  connection: 'tcp' | 'unix';
+  unix_socket_path: string | null;
+  tcp_disabled: boolean;
+  maxmemory: string | null;
+  eviction_policy: string | null;
+  persistence_enabled: boolean;
+  appendonly: boolean;
+}
+
+export interface ProjectRedisResponse {
+  project_id: string;
+  project_slug: string;
+  config: ProjectRedisConfig | null;
+  detected_compose_redis: DetectedRedisServiceView[];
+}
+
+export interface RedisMetricsSnapshot {
+  container_name: string;
+  used_memory_bytes: number;
+  peak_memory_bytes: number;
+  maxmemory_bytes: number;
+  connected_clients: number;
+  ops_per_sec: number;
+  keyspace_hits: number;
+  keyspace_misses: number;
+  hit_ratio: number;
+  evicted_keys: number;
+  expired_keys: number;
+  fragmentation_ratio: number;
+  uptime_secs: number;
+  persistence_status: string;
+  ping_latency_ms: number;
+}
+
+export interface DockerVolumeInfo {
+  name: string;
+  driver: string;
+  mountpoint: string;
+  project_slug: string | null;
+  attached_containers: string[];
+  mount_paths: string[];
+  size_bytes: number | null;
+  created_at: string | null;
+  backup_count: number;
+  last_backup_at: string | null;
+  orphaned: boolean;
+  persistent_protected: boolean;
+}
+
+export interface VolumeBackupInfo {
+  filename: string;
+  volume_name: string;
+  project_slug: string | null;
+  size_bytes: number;
+  sha256_hex: string;
+  created_at: string;
+}
+
+export interface VolumeCleanupPreview {
+  orphaned_volumes: DockerVolumeInfo[];
+  reclaimable_bytes: number;
+  protected_skipped_count: number;
+}
+
+export async function getProjectRedis(
+  projectIdOrSlug: string,
+  signal?: AbortSignal,
+): Promise<ProjectRedisResponse> {
+  return apiFetch<ProjectRedisResponse>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/redis`,
+    { signal },
+  );
+}
+
+export async function applyProjectRedis(
+  projectIdOrSlug: string,
+  payload: {
+    enabled: boolean;
+    mode: RedisMode;
+    engine?: RedisEngine;
+    image?: string;
+    connection?: 'tcp' | 'unix';
+    maxmemory?: string;
+    eviction_policy?: string;
+    persistence?: boolean;
+    appendonly?: boolean;
+    rdb_save?: string;
+    env_key?: string;
+    required?: boolean;
+    unix_socket_path?: string;
+    external_url?: string;
+    force_override?: boolean;
+  },
+): Promise<{ config: ProjectRedisConfig; injected_env: boolean; detail: string }> {
+  return apiFetch(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/redis/apply`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function getProjectRedisMetrics(
+  projectIdOrSlug: string,
+  signal?: AbortSignal,
+): Promise<RedisMetricsSnapshot> {
+  return apiFetch<RedisMetricsSnapshot>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/redis/metrics`,
+    { signal },
+  );
+}
+
+export async function testProjectRedis(
+  projectIdOrSlug: string,
+): Promise<{ reachable: boolean; latency_ms: number; detail: string }> {
+  return apiFetch(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/redis/test`,
+    { method: 'POST' },
+  );
+}
+
+export async function rotateProjectRedisPassword(
+  projectIdOrSlug: string,
+): Promise<{ rotated: boolean; env_key: string; detail: string }> {
+  return apiFetch(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/redis/rotate-password`,
+    { method: 'POST' },
+  );
+}
+
+export async function backupProjectRedis(
+  projectIdOrSlug: string,
+): Promise<{ filename: string; size_bytes: number }> {
+  return apiFetch(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/redis/backup`,
+    { method: 'POST' },
+  );
+}
+
+export async function listVolumes(
+  signal?: AbortSignal,
+): Promise<{ volumes: DockerVolumeInfo[]; backups: VolumeBackupInfo[] }> {
+  return apiFetch('/api/v1/volumes', { signal });
+}
+
+export async function backupVolume(
+  volumeName: string,
+  projectSlug?: string | null,
+): Promise<VolumeBackupInfo> {
+  return apiFetch(`/api/v1/volumes/${encodeURIComponent(volumeName)}/backup`, {
+    method: 'POST',
+    body: JSON.stringify({ project_slug: projectSlug ?? undefined }),
+  });
+}
+
+export async function restoreVolume(
+  volumeName: string,
+  backupFilename: string,
+): Promise<{ detail: string }> {
+  return apiFetch(`/api/v1/volumes/${encodeURIComponent(volumeName)}/restore`, {
+    method: 'POST',
+    body: JSON.stringify({ backup_filename: backupFilename }),
+  });
+}
+
+export async function migrateVolume(
+  sourceVolume: string,
+  targetVolume: string,
+): Promise<{ detail: string }> {
+  return apiFetch(`/api/v1/volumes/${encodeURIComponent(sourceVolume)}/migrate`, {
+    method: 'POST',
+    body: JSON.stringify({ target_volume: targetVolume }),
+  });
+}
+
+export async function previewVolumeCleanup(): Promise<VolumeCleanupPreview> {
+  return apiFetch('/api/v1/volumes/cleanup-preview');
+}
+
+export async function pruneOrphanedVolumes(
+  volumeNames: string[],
+  confirm: boolean,
+): Promise<{ removed: string[]; skipped_protected: string[]; reclaimed_bytes: number }> {
+  return apiFetch('/api/v1/volumes/prune', {
+    method: 'POST',
+    body: JSON.stringify({ volume_names: volumeNames, confirm }),
+  });
+}

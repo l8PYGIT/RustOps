@@ -5,6 +5,7 @@ pub mod framing;
 pub mod manifest;
 pub mod policy;
 pub mod redact;
+pub mod redis_storage;
 pub mod rpc;
 pub mod runtime_services;
 pub mod supervisor;
@@ -37,6 +38,11 @@ pub use policy::{
     PolicyParseError, ProtectedPolicyConfig, RpcPolicyConfig,
 };
 pub use redact::{redact_log_line, redact_multiline_logs};
+pub use redis_storage::{
+    DockerVolumeInfo, RedisBackupInfo, RedisInstanceStatus, RedisMetricsSnapshot,
+    RedisOverviewSnapshot, RedisProvisionRequest, RedisProvisionedInfo, VolumeBackupInfo,
+    VolumeCleanupPreview, parse_redis_info_all,
+};
 pub use rpc::{
     AgentOperation, AgentResponse, CertbotCertInfo, DOCKER_HUB_CONFIG_KEY, HostInfoSnapshot,
     InfraSnapshot, LegacyNginxFile, LegacyNginxSite, LogEntry, NginxSiteSpec, NginxSslMode,

@@ -10,6 +10,7 @@ pub mod infra;
 pub mod jobs;
 pub mod manifest;
 pub mod paas;
+pub mod redis_volumes;
 pub mod runtime_services;
 pub mod services;
 pub mod stacks;
@@ -341,6 +342,64 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(infra::download_sqlite_backup).delete(infra::delete_sqlite_backup),
         )
         .route("/api/v1/infra/sqlite/restore", post(infra::restore_sqlite))
+        .route(
+            "/api/v1/projects/{id}/redis",
+            get(redis_volumes::get_project_redis),
+        )
+        .route(
+            "/api/v1/projects/{id}/redis/apply",
+            post(redis_volumes::apply_project_redis_wizard),
+        )
+        .route(
+            "/api/v1/projects/{id}/redis/metrics",
+            get(redis_volumes::get_project_redis_metrics),
+        )
+        .route(
+            "/api/v1/projects/{id}/redis/test",
+            post(redis_volumes::test_project_redis_connection),
+        )
+        .route(
+            "/api/v1/projects/{id}/redis/rotate-password",
+            post(redis_volumes::rotate_project_redis_password),
+        )
+        .route(
+            "/api/v1/projects/{id}/redis/backup",
+            post(redis_volumes::backup_project_redis),
+        )
+        .route(
+            "/api/v1/projects/{id}/redis/restore",
+            post(redis_volumes::restore_project_redis),
+        )
+        .route(
+            "/api/v1/projects/{id}/redis/migrate",
+            post(redis_volumes::migrate_project_redis_mode),
+        )
+        .route(
+            "/api/v1/infra/redis/overview",
+            get(redis_volumes::get_redis_overview),
+        )
+        .route(
+            "/api/v1/infra/redis/backups/{filename}",
+            delete(redis_volumes::delete_redis_backup),
+        )
+        .route("/api/v1/volumes", get(redis_volumes::list_volumes))
+        .route(
+            "/api/v1/volumes/cleanup-preview",
+            get(redis_volumes::preview_volume_cleanup),
+        )
+        .route("/api/v1/volumes/prune", post(redis_volumes::prune_volumes))
+        .route(
+            "/api/v1/volumes/{name}/backup",
+            post(redis_volumes::backup_volume),
+        )
+        .route(
+            "/api/v1/volumes/{name}/restore",
+            post(redis_volumes::restore_volume),
+        )
+        .route(
+            "/api/v1/volumes/{name}/migrate",
+            post(redis_volumes::migrate_volume),
+        )
         .route(
             "/api/v1/cron-jobs",
             get(cron::list_cron_jobs).post(cron::create_cron_job),

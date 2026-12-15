@@ -8,19 +8,21 @@ use rustops_protocol::supervisor::{
     extract_conf_programs, validate_supervisor_config_filename, validate_supervisor_signal,
 };
 use rustops_protocol::{
-    AgentOperation, AgentResponse, DiscoverySnapshot, FramingError, HostInfoSnapshot,
-    InfraSnapshot, LogEntry, MAX_FRAME_BYTES, OperationState, OperationStatusView,
-    PROTOCOL_VERSION, PolicySummaryView, PostgresBackupInfo, PostgresDatabaseInfo, PostgresMode,
-    PostgresServerStatus, ProjectDirSummary, ProjectLogEntry, ProjectLogsResponse,
-    ProjectRuntimeService, ProjectRuntimeSnapshot, ProjectServiceActionKind, RpcError,
-    RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope, Runtime, RuntimeContainerStats,
-    SHARED_DOCKER_NETWORK, SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, SanitizedServiceInspect,
-    ServiceActionKind, ServiceLogsPage, ServiceMetrics, ServiceReconcileState, ServiceStatus,
-    SharedNetworkMember, SharedNetworkStatus, SqliteBackupInfo, SqliteVolumeInfo,
-    SupervisorActionKind, SupervisorActionResult, SupervisorConfigFile,
-    SupervisorConfigFileSummary, SupervisorDaemonInfo, SupervisorLogChunk, SupervisorLogStream,
-    SupervisorProcessInfo, SupervisorSnapshot, classify_log_level, read_frame, redact_log_line,
-    write_frame,
+    AgentOperation, AgentResponse, DiscoverySnapshot, DockerVolumeInfo, FramingError,
+    HostInfoSnapshot, InfraSnapshot, LogEntry, MAX_FRAME_BYTES, OperationState,
+    OperationStatusView, PROTOCOL_VERSION, PolicySummaryView, PostgresBackupInfo,
+    PostgresDatabaseInfo, PostgresMode, PostgresServerStatus, ProjectDirSummary, ProjectLogEntry,
+    ProjectLogsResponse, ProjectRuntimeService, ProjectRuntimeSnapshot, ProjectServiceActionKind,
+    RedisBackupInfo, RedisConnectionKind, RedisInstanceStatus, RedisMetricsSnapshot, RedisMode,
+    RedisOverviewSnapshot, RedisProvisionedInfo, RpcError, RpcErrorCode, RpcRequestEnvelope,
+    RpcResponseEnvelope, Runtime, RuntimeContainerStats, SHARED_DOCKER_NETWORK,
+    SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, SHARED_REDIS_HOST, SHARED_REDIS_PORT,
+    SanitizedServiceInspect, ServiceActionKind, ServiceLogsPage, ServiceMetrics,
+    ServiceReconcileState, ServiceStatus, SharedNetworkMember, SharedNetworkStatus,
+    SqliteBackupInfo, SqliteVolumeInfo, SupervisorActionKind, SupervisorActionResult,
+    SupervisorConfigFile, SupervisorConfigFileSummary, SupervisorDaemonInfo, SupervisorLogChunk,
+    SupervisorLogStream, SupervisorProcessInfo, SupervisorSnapshot, VolumeBackupInfo,
+    VolumeCleanupPreview, classify_log_level, read_frame, redact_log_line, write_frame,
 };
 use tokio::net::UnixStream;
 
@@ -166,6 +168,10 @@ struct FakeAgentState {
     postgres_backups: Vec<PostgresBackupInfo>,
     sqlite_volumes: Vec<SqliteVolumeInfo>,
     sqlite_backups: Vec<SqliteBackupInfo>,
+    redis_instances: Vec<RedisInstanceStatus>,
+    redis_backups: Vec<RedisBackupInfo>,
+    docker_volumes: Vec<DockerVolumeInfo>,
+    volume_backups: Vec<VolumeBackupInfo>,
     backup_seq: u64,
     command_runs: Vec<(String, Option<String>, String)>,
     supervisor_processes: Vec<SupervisorProcessInfo>,
@@ -221,6 +227,41 @@ impl FakeAgentClient {
                 postgres_backups: Vec::new(),
                 sqlite_volumes: Vec::new(),
                 sqlite_backups: Vec::new(),
+                redis_instances: Vec::new(),
+                redis_backups: Vec::new(),
+                docker_volumes: vec![
+                    DockerVolumeInfo {
+                        name: "rustops_shared_pgdata".to_owned(),
+                        driver: "local".to_owned(),
+                        mountpoint: "/var/lib/docker/volumes/rustops_shared_pgdata/_data"
+                            .to_owned(),
+                        project_slug: None,
+                        attached_containers: vec!["rustops-postgres".to_owned()],
+                        mount_paths: vec!["/var/lib/postgresql/data".to_owned()],
+                        size_bytes: Some(64 * 1024 * 1024),
+                        created_at: Some("2026-12-14T00:00:00Z".to_owned()),
+                        backup_count: 1,
+                        last_backup_at: Some("2026-12-15T00:00:00Z".to_owned()),
+                        orphaned: false,
+                        persistent_protected: true,
+                    },
+                    DockerVolumeInfo {
+                        name: "unused_temp_cache_vol".to_owned(),
+                        driver: "local".to_owned(),
+                        mountpoint: "/var/lib/docker/volumes/unused_temp_cache_vol/_data"
+                            .to_owned(),
+                        project_slug: None,
+                        attached_containers: Vec::new(),
+                        mount_paths: Vec::new(),
+                        size_bytes: Some(12 * 1024 * 1024),
+                        created_at: Some("2026-12-10T00:00:00Z".to_owned()),
+                        backup_count: 0,
+                        last_backup_at: None,
+                        orphaned: true,
+                        persistent_protected: false,
+                    },
+                ],
+                volume_backups: Vec::new(),
                 backup_seq: 0,
                 command_runs: Vec::new(),
                 supervisor_processes: default_fake_supervisor_processes(),
@@ -1128,6 +1169,259 @@ impl AgentClient for FakeAgentClient {
                     });
                 }
                 Ok(AgentResponse::SqliteBackupDeleted { filename })
+            }
+            AgentOperation::ProvisionRedis(req) => {
+                let is_shared = req.mode == RedisMode::Shared;
+                let is_unix =
+                    req.mode == RedisMode::Unix || req.connection == RedisConnectionKind::Unix;
+                let container_name = if is_shared {
+                    SHARED_REDIS_HOST.to_owned()
+                } else {
+                    format!("rustops-redis-{}", req.project_slug.replace('_', "-"))
+                };
+                let volume_name = if is_shared {
+                    "rustops_shared_redis_data".to_owned()
+                } else if is_unix {
+                    format!("rustops_redis_sock_{}", req.project_slug.replace('-', "_"))
+                } else {
+                    format!("rustops_redis_{}", req.project_slug.replace('-', "_"))
+                };
+                let status = RedisInstanceStatus {
+                    container_name: container_name.clone(),
+                    mode: req.mode,
+                    engine: req.engine,
+                    image: Some(req.image.clone()),
+                    running: true,
+                    connection: if is_unix && !is_shared {
+                        RedisConnectionKind::Unix
+                    } else {
+                        RedisConnectionKind::Tcp
+                    },
+                    host: container_name.clone(),
+                    port: if is_unix && !is_shared {
+                        None
+                    } else {
+                        Some(SHARED_REDIS_PORT)
+                    },
+                    unix_socket_path: if is_unix && !is_shared {
+                        Some(
+                            req.unix_socket_path
+                                .clone()
+                                .unwrap_or_else(|| "/run/rustops-redis/redis.sock".to_owned()),
+                        )
+                    } else {
+                        None
+                    },
+                    volume_name: volume_name.clone(),
+                    project_slug: (!is_shared).then(|| req.project_slug.clone()),
+                    persistence_enabled: req.persistence,
+                    maxmemory: Some(req.maxmemory.clone()),
+                    eviction_policy: Some(req.eviction_policy.clone()),
+                };
+                guard
+                    .redis_instances
+                    .retain(|i| i.container_name != container_name);
+                guard.redis_instances.push(status);
+                Ok(AgentResponse::RedisProvisioned(RedisProvisionedInfo {
+                    container_name: container_name.clone(),
+                    mode: req.mode,
+                    engine: req.engine,
+                    connection: if is_unix && !is_shared {
+                        RedisConnectionKind::Unix
+                    } else {
+                        RedisConnectionKind::Tcp
+                    },
+                    host: container_name.clone(),
+                    port: if is_unix && !is_shared {
+                        None
+                    } else {
+                        Some(SHARED_REDIS_PORT)
+                    },
+                    unix_socket_path: if is_unix && !is_shared {
+                        Some(
+                            req.unix_socket_path
+                                .unwrap_or_else(|| "/run/rustops-redis/redis.sock".to_owned()),
+                        )
+                    } else {
+                        None
+                    },
+                    volume_name,
+                    acl_username: req.acl_username,
+                    database_index: req.database_index,
+                    detail: format!("fake provisioned Redis {container_name}"),
+                }))
+            }
+            AgentOperation::InspectRedisOverview => {
+                let shared_redis = guard
+                    .redis_instances
+                    .iter()
+                    .find(|i| i.mode == RedisMode::Shared)
+                    .cloned();
+                let dedicated_instances = guard
+                    .redis_instances
+                    .iter()
+                    .filter(|i| i.mode != RedisMode::Shared)
+                    .cloned()
+                    .collect();
+                Ok(AgentResponse::RedisOverview(RedisOverviewSnapshot {
+                    shared_redis,
+                    dedicated_instances,
+                    backups: guard.redis_backups.clone(),
+                }))
+            }
+            AgentOperation::InspectRedisMetrics { container_name, .. } => {
+                Ok(AgentResponse::RedisMetrics(RedisMetricsSnapshot {
+                    container_name,
+                    used_memory_bytes: 8 * 1024 * 1024,
+                    peak_memory_bytes: 12 * 1024 * 1024,
+                    maxmemory_bytes: 64 * 1024 * 1024,
+                    connected_clients: 4,
+                    ops_per_sec: 120,
+                    keyspace_hits: 940,
+                    keyspace_misses: 60,
+                    hit_ratio: 94.0,
+                    evicted_keys: 0,
+                    expired_keys: 18,
+                    fragmentation_ratio: 1.12,
+                    uptime_secs: 7200,
+                    persistence_status: "Cache-only (persistence disabled)".to_owned(),
+                    ping_latency_ms: 0.35,
+                }))
+            }
+            AgentOperation::TestRedisConnection { target, .. } => {
+                Ok(AgentResponse::RedisConnectionTested {
+                    reachable: true,
+                    latency_ms: 0.42,
+                    detail: format!("fake PONG from {target}"),
+                })
+            }
+            AgentOperation::RotateRedisPassword { container_name, .. } => {
+                Ok(AgentResponse::RedisPasswordRotated {
+                    detail: format!("fake rotated Redis password on {container_name}"),
+                    container_name,
+                })
+            }
+            AgentOperation::BackupRedis {
+                project_slug,
+                container_name,
+                ..
+            } => {
+                guard.backup_seq += 1;
+                let ts = 1_700_000_000 + guard.backup_seq;
+                let info = RedisBackupInfo {
+                    filename: format!("{project_slug}__{container_name}__{ts}.tar.gz"),
+                    project_slug,
+                    container_name,
+                    size_bytes: 4096,
+                    sha256_hex: "fakeredisbackup".to_owned(),
+                    created_at: ts.to_string(),
+                };
+                guard.redis_backups.push(info.clone());
+                Ok(AgentResponse::RedisBackupCreated(info))
+            }
+            AgentOperation::RestoreRedis {
+                container_name,
+                backup_filename,
+                ..
+            } => Ok(AgentResponse::RedisRestored {
+                detail: format!("fake restored {backup_filename} into {container_name}"),
+                container_name,
+                backup_filename,
+            }),
+            AgentOperation::DeleteRedisBackup { filename } => {
+                let before = guard.redis_backups.len();
+                guard.redis_backups.retain(|b| b.filename != filename);
+                if guard.redis_backups.len() == before {
+                    return Err(RpcError {
+                        code: RpcErrorCode::NotFound,
+                        message: format!("fake redis backup '{filename}' not found"),
+                    });
+                }
+                Ok(AgentResponse::RedisBackupDeleted { filename })
+            }
+            AgentOperation::ListVolumes { .. } => Ok(AgentResponse::VolumesList {
+                volumes: guard.docker_volumes.clone(),
+                backups: guard.volume_backups.clone(),
+            }),
+            AgentOperation::BackupVolume {
+                volume_name,
+                project_slug,
+            } => {
+                guard.backup_seq += 1;
+                let ts = 1_700_000_000 + guard.backup_seq;
+                let info = VolumeBackupInfo {
+                    filename: format!(
+                        "{}__{volume_name}__{ts}.tar.gz",
+                        project_slug.as_deref().unwrap_or("unassigned")
+                    ),
+                    volume_name,
+                    project_slug,
+                    size_bytes: 16384,
+                    sha256_hex: "fakevolbackup".to_owned(),
+                    created_at: ts.to_string(),
+                };
+                guard.volume_backups.push(info.clone());
+                Ok(AgentResponse::VolumeBackupCreated(info))
+            }
+            AgentOperation::RestoreVolume {
+                volume_name,
+                backup_filename,
+            } => Ok(AgentResponse::VolumeRestored {
+                detail: format!("fake restored {backup_filename} into {volume_name}"),
+                volume_name,
+                backup_filename,
+            }),
+            AgentOperation::MigrateVolume {
+                source_volume,
+                target_volume,
+            } => Ok(AgentResponse::VolumeMigrated {
+                detail: format!("fake migrated {source_volume} -> {target_volume}"),
+                source_volume,
+                target_volume,
+            }),
+            AgentOperation::PreviewVolumeCleanup { .. } => {
+                let orphaned: Vec<DockerVolumeInfo> = guard
+                    .docker_volumes
+                    .iter()
+                    .filter(|v| v.orphaned && !v.persistent_protected)
+                    .cloned()
+                    .collect();
+                let reclaimable: u64 = orphaned.iter().filter_map(|v| v.size_bytes).sum();
+                let protected_skipped = guard
+                    .docker_volumes
+                    .iter()
+                    .filter(|v| v.orphaned && v.persistent_protected)
+                    .count();
+                Ok(AgentResponse::VolumeCleanupPreview(VolumeCleanupPreview {
+                    orphaned_volumes: orphaned,
+                    reclaimable_bytes: reclaimable,
+                    protected_skipped_count: protected_skipped,
+                }))
+            }
+            AgentOperation::PruneOrphanedVolumes { volume_names } => {
+                let mut removed = Vec::new();
+                let mut skipped_protected = Vec::new();
+                let mut reclaimed_bytes = 0u64;
+                let mut remaining = Vec::new();
+                for v in guard.docker_volumes.drain(..) {
+                    if volume_names.contains(&v.name) {
+                        if !v.orphaned || v.persistent_protected {
+                            skipped_protected.push(v.name.clone());
+                            remaining.push(v);
+                        } else {
+                            reclaimed_bytes += v.size_bytes.unwrap_or(0);
+                            removed.push(v.name);
+                        }
+                    } else {
+                        remaining.push(v);
+                    }
+                }
+                guard.docker_volumes = remaining;
+                Ok(AgentResponse::VolumesPruned {
+                    removed,
+                    skipped_protected,
+                    reclaimed_bytes,
+                })
             }
             AgentOperation::RunProjectCommand {
                 project_slug,

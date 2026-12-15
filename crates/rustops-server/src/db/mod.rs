@@ -7,6 +7,7 @@ pub mod discovery;
 pub mod hosts;
 pub mod jobs;
 pub mod paas;
+pub mod redis;
 pub mod services;
 pub mod stacks;
 pub mod supervisor;
@@ -42,6 +43,7 @@ pub use paas::{
     DomainRecord, DomainRepo, NginxSettingsRecord, NginxSettingsRepo, UpsertDomain,
     WebhookDeliveryRepo,
 };
+pub use redis::{ProjectRedisConfigRecord, ProjectRedisRepo, UpsertProjectRedisConfig};
 pub use services::{
     NewProject, ProjectRecord, ProjectRepo, ServiceRecord, ServiceRepo, UpdateProject,
 };

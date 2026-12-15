@@ -17,6 +17,7 @@
     type StackComponent,
   } from './api';
   import DatabaseWizardModal from './DatabaseWizardModal.svelte';
+  import RedisWizardPanel from './RedisWizardPanel.svelte';
 
   interface Props {
     project: ProjectView;
@@ -1325,6 +1326,8 @@
       </div>
     {/if}
   </form>
+
+  <RedisWizardPanel {project} />
 </div>
 
 <DatabaseWizardModal

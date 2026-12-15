@@ -30,6 +30,7 @@
   import Projects from './routes/Projects.svelte';
   import Services from './routes/Services.svelte';
   import Supervisor from './routes/Supervisor.svelte';
+  import Volumes from './routes/Volumes.svelte';
 
   type Route =
     | 'overview'
@@ -38,6 +39,7 @@
     | 'discovery'
     | 'services'
     | 'databases'
+    | 'volumes'
     | 'supervisor'
     | 'deployments'
     | 'backups'
@@ -66,6 +68,7 @@
     discovery: '/discovery',
     services: '/services',
     databases: '/databases',
+    volumes: '/volumes',
     supervisor: '/supervisor',
     deployments: '/deployments',
     backups: '/backups',
@@ -82,6 +85,7 @@
     discovery: 'Discovery',
     services: 'Services',
     databases: 'Databases & Network',
+    volumes: 'Volumes & Storage',
     supervisor: 'Supervisor',
     deployments: 'Deployments',
     backups: 'Backups',
@@ -143,6 +147,12 @@
           icon: 'M4 7c0 2.21 3.58 4 8 4s8-1.79 8-4M4 7c0-2.21 3.58-4 8-4s8 1.79 8 4M4 7v5c0 2.21 3.58 4 8 4s8-1.79 8-4V7M4 12v5c0 2.21 3.58 4 8 4s8-1.79 8-4v-5',
         },
         {
+          route: 'volumes',
+          label: 'Volumes',
+          href: '/volumes',
+          icon: 'M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4',
+        },
+        {
           route: 'supervisor',
           label: 'Supervisor',
           href: '/supervisor',
@@ -193,6 +203,7 @@
     if (pathname.startsWith('/discovery')) return 'discovery';
     if (pathname.startsWith('/services')) return 'services';
     if (pathname.startsWith('/databases')) return 'databases';
+    if (pathname.startsWith('/volumes')) return 'volumes';
     if (pathname.startsWith('/supervisor')) return 'supervisor';
     if (pathname.startsWith('/deployments')) return 'deployments';
     if (pathname.startsWith('/backups')) return 'backups';
@@ -678,6 +689,8 @@
         <Services {subscribeSse} />
       {:else if activeRoute === 'databases'}
         <Databases />
+      {:else if activeRoute === 'volumes'}
+        <Volumes />
       {:else if activeRoute === 'supervisor'}
         <Supervisor {subscribeSse} />
       {:else if activeRoute === 'deployments'}

@@ -5,7 +5,11 @@ use thiserror::Error;
 
 use crate::discovery::{DiscoverySnapshot, ProjectDirSummary};
 use crate::domain::{Runtime, ServiceStatus};
-use crate::manifest::{HealthcheckKind, ManifestComponent, PostgresMode};
+use crate::manifest::{HealthcheckKind, ManifestComponent, PostgresMode, RedisMode};
+use crate::redis_storage::{
+    DockerVolumeInfo, RedisBackupInfo, RedisMetricsSnapshot, RedisOverviewSnapshot,
+    RedisProvisionRequest, RedisProvisionedInfo, VolumeBackupInfo, VolumeCleanupPreview,
+};
 use crate::runtime_services::{
     ExpectedProjectService, ProjectLogsResponse, ProjectRuntimeSnapshot, ProjectServiceActionKind,
     SanitizedServiceInspect, ServiceReconcileState,
@@ -392,6 +396,69 @@ pub enum AgentOperation {
     DeleteSqliteBackup {
         filename: String,
     },
+    ProvisionRedis(RedisProvisionRequest),
+    InspectRedisOverview,
+    InspectRedisMetrics {
+        container_name: String,
+        #[serde(default)]
+        unix_socket_path: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+    },
+    TestRedisConnection {
+        target: String,
+        #[serde(default)]
+        unix_socket_path: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+    },
+    RotateRedisPassword {
+        container_name: String,
+        #[serde(default)]
+        acl_username: Option<String>,
+        new_password: String,
+        mode: RedisMode,
+    },
+    BackupRedis {
+        project_slug: String,
+        container_name: String,
+        volume_name: String,
+        #[serde(default)]
+        password: Option<String>,
+    },
+    RestoreRedis {
+        project_slug: String,
+        container_name: String,
+        volume_name: String,
+        backup_filename: String,
+    },
+    DeleteRedisBackup {
+        filename: String,
+    },
+    ListVolumes {
+        #[serde(default)]
+        project_slugs: Vec<String>,
+    },
+    BackupVolume {
+        volume_name: String,
+        #[serde(default)]
+        project_slug: Option<String>,
+    },
+    RestoreVolume {
+        volume_name: String,
+        backup_filename: String,
+    },
+    MigrateVolume {
+        source_volume: String,
+        target_volume: String,
+    },
+    PreviewVolumeCleanup {
+        #[serde(default)]
+        project_slugs: Vec<String>,
+    },
+    PruneOrphanedVolumes {
+        volume_names: Vec<String>,
+    },
     RunProjectCommand {
         project_slug: String,
         #[serde(default)]
@@ -719,6 +786,48 @@ pub enum AgentResponse {
     },
     SqliteBackupDeleted {
         filename: String,
+    },
+    RedisProvisioned(RedisProvisionedInfo),
+    RedisOverview(RedisOverviewSnapshot),
+    RedisMetrics(RedisMetricsSnapshot),
+    RedisConnectionTested {
+        reachable: bool,
+        latency_ms: f64,
+        detail: String,
+    },
+    RedisPasswordRotated {
+        container_name: String,
+        detail: String,
+    },
+    RedisBackupCreated(RedisBackupInfo),
+    RedisRestored {
+        container_name: String,
+        backup_filename: String,
+        detail: String,
+    },
+    RedisBackupDeleted {
+        filename: String,
+    },
+    VolumesList {
+        volumes: Vec<DockerVolumeInfo>,
+        backups: Vec<VolumeBackupInfo>,
+    },
+    VolumeBackupCreated(VolumeBackupInfo),
+    VolumeRestored {
+        volume_name: String,
+        backup_filename: String,
+        detail: String,
+    },
+    VolumeMigrated {
+        source_volume: String,
+        target_volume: String,
+        detail: String,
+    },
+    VolumeCleanupPreview(VolumeCleanupPreview),
+    VolumesPruned {
+        removed: Vec<String>,
+        skipped_protected: Vec<String>,
+        reclaimed_bytes: u64,
     },
     ProjectCommandResult {
         exit_code: i32,
