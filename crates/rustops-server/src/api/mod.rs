@@ -10,6 +10,7 @@ pub mod infra;
 pub mod jobs;
 pub mod manifest;
 pub mod paas;
+pub mod runtime_services;
 pub mod services;
 pub mod stacks;
 pub mod supervisor;
@@ -221,6 +222,30 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/projects/{id}/manifest/preview",
             post(manifest::preview_project_effective_config),
+        )
+        .route(
+            "/api/v1/projects/{id}/runtime-services",
+            get(runtime_services::get_project_runtime_services),
+        )
+        .route(
+            "/api/v1/projects/{id}/runtime-services/{service}/action",
+            post(runtime_services::run_project_service_action),
+        )
+        .route(
+            "/api/v1/projects/{id}/runtime-services/{service}/inspect",
+            get(runtime_services::inspect_project_service),
+        )
+        .route(
+            "/api/v1/projects/{id}/runtime-services/{service}/metrics",
+            get(runtime_services::get_project_service_metrics),
+        )
+        .route(
+            "/api/v1/projects/{id}/logs",
+            get(runtime_services::get_project_logs),
+        )
+        .route(
+            "/api/v1/projects/{id}/logs/stream",
+            get(runtime_services::stream_project_logs),
         )
         .route(
             "/api/v1/stacks",

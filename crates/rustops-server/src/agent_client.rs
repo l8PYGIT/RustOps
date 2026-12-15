@@ -11,13 +11,16 @@ use rustops_protocol::{
     AgentOperation, AgentResponse, DiscoverySnapshot, FramingError, HostInfoSnapshot,
     InfraSnapshot, LogEntry, MAX_FRAME_BYTES, OperationState, OperationStatusView,
     PROTOCOL_VERSION, PolicySummaryView, PostgresBackupInfo, PostgresDatabaseInfo, PostgresMode,
-    PostgresServerStatus, ProjectDirSummary, RpcError, RpcErrorCode, RpcRequestEnvelope,
-    RpcResponseEnvelope, Runtime, SHARED_DOCKER_NETWORK, SHARED_POSTGRES_HOST,
-    SHARED_POSTGRES_PORT, ServiceActionKind, ServiceLogsPage, ServiceMetrics, ServiceStatus,
+    PostgresServerStatus, ProjectDirSummary, ProjectLogEntry, ProjectLogsResponse,
+    ProjectRuntimeService, ProjectRuntimeSnapshot, ProjectServiceActionKind, RpcError,
+    RpcErrorCode, RpcRequestEnvelope, RpcResponseEnvelope, Runtime, RuntimeContainerStats,
+    SHARED_DOCKER_NETWORK, SHARED_POSTGRES_HOST, SHARED_POSTGRES_PORT, SanitizedServiceInspect,
+    ServiceActionKind, ServiceLogsPage, ServiceMetrics, ServiceReconcileState, ServiceStatus,
     SharedNetworkMember, SharedNetworkStatus, SqliteBackupInfo, SqliteVolumeInfo,
     SupervisorActionKind, SupervisorActionResult, SupervisorConfigFile,
     SupervisorConfigFileSummary, SupervisorDaemonInfo, SupervisorLogChunk, SupervisorLogStream,
-    SupervisorProcessInfo, SupervisorSnapshot, read_frame, write_frame,
+    SupervisorProcessInfo, SupervisorSnapshot, classify_log_level, read_frame, redact_log_line,
+    write_frame,
 };
 use tokio::net::UnixStream;
 
@@ -155,6 +158,8 @@ struct FakeAgentState {
     service_statuses: HashMap<(Runtime, String), ServiceStatus>,
     service_logs: HashMap<(Runtime, String), Vec<LogEntry>>,
     project_logs: HashMap<String, String>,
+    project_runtime_services: HashMap<String, Vec<ProjectRuntimeService>>,
+    project_service_actions: Vec<(String, String, ProjectServiceActionKind)>,
     healthcheck_healthy: bool,
     activated_releases: Vec<String>,
     provisioned_postgres: Vec<(String, String, String, PostgresMode)>,
@@ -208,6 +213,8 @@ impl FakeAgentClient {
                 service_statuses: HashMap::new(),
                 service_logs: HashMap::new(),
                 project_logs: HashMap::new(),
+                project_runtime_services: HashMap::new(),
+                project_service_actions: Vec::new(),
                 healthcheck_healthy: true,
                 activated_releases: Vec::new(),
                 provisioned_postgres: Vec::new(),
@@ -264,6 +271,26 @@ impl FakeAgentClient {
     ) {
         let mut guard = self.state.lock().expect("fake agent mutex poisoned");
         guard.service_logs.insert((runtime, target.into()), entries);
+    }
+
+    pub fn set_project_runtime_services(
+        &self,
+        project_slug: impl Into<String>,
+        services: Vec<ProjectRuntimeService>,
+    ) {
+        self.state
+            .lock()
+            .expect("fake agent mutex poisoned")
+            .project_runtime_services
+            .insert(project_slug.into(), services);
+    }
+
+    pub fn project_service_actions(&self) -> Vec<(String, String, ProjectServiceActionKind)> {
+        self.state
+            .lock()
+            .expect("fake agent mutex poisoned")
+            .project_service_actions
+            .clone()
     }
 
     pub fn set_project_logs(&self, project_slug: impl Into<String>, logs: impl Into<String>) {
@@ -524,6 +551,194 @@ impl AgentClient for FakeAgentClient {
                     .unwrap_or_default();
                 let logs = rustops_protocol::redact_multiline_logs(&raw, &redact_values);
                 Ok(AgentResponse::ProjectLogs { logs })
+            }
+            AgentOperation::InspectProjectServices {
+                project_slug,
+                expected_services,
+                active_release,
+                ..
+            } => {
+                let services = if let Some(preset) =
+                    guard.project_runtime_services.get(&project_slug).cloned()
+                {
+                    preset
+                } else {
+                    expected_services
+                        .into_iter()
+                        .map(|exp| ProjectRuntimeService {
+                            service_name: exp.service_name.clone(),
+                            container_name: Some(exp.managed_container_name.unwrap_or_else(|| {
+                                format!("rustops-{project_slug}-{}-1", exp.service_name)
+                            })),
+                            container_id: Some("fake12345678".to_owned()),
+                            origin: exp.origin,
+                            state: ServiceReconcileState::Running,
+                            drift_reasons: Vec::new(),
+                            image: exp.expected_image,
+                            image_digest: Some("sha256:fake000011112222".to_owned()),
+                            uptime_secs: Some(3600),
+                            health_status: Some("healthy".to_owned()),
+                            restart_count: 0,
+                            last_exit_code: Some(0),
+                            last_failure_reason: None,
+                            oom_killed: false,
+                            stats: RuntimeContainerStats {
+                                cpu_percent: Some(1.2),
+                                memory_bytes: Some(32 * 1024 * 1024),
+                                memory_limit_bytes: Some(256 * 1024 * 1024),
+                                net_rx_bytes: Some(10240),
+                                net_tx_bytes: Some(20480),
+                                block_read_bytes: Some(4096),
+                                block_write_bytes: Some(8192),
+                                pids: Some(4),
+                            },
+                            networks: vec!["default".to_owned()],
+                            ports: Vec::new(),
+                            volumes: Vec::new(),
+                            depends_on: exp.depends_on,
+                            active_release: active_release.clone(),
+                            is_primary: exp.is_primary,
+                            is_redis: exp.is_redis,
+                            required: exp.required,
+                        })
+                        .collect()
+                };
+                Ok(AgentResponse::ProjectRuntimeSnapshot(
+                    ProjectRuntimeSnapshot {
+                        project_slug,
+                        active_release,
+                        services,
+                        collected_at: chrono::Utc::now().to_rfc3339(),
+                    },
+                ))
+            }
+            AgentOperation::ProjectServiceAction {
+                project_slug,
+                service_name,
+                action,
+                ..
+            } => {
+                guard.project_service_actions.push((
+                    project_slug.clone(),
+                    service_name.clone(),
+                    action,
+                ));
+                let next_state = match action {
+                    ProjectServiceActionKind::Stop => ServiceReconcileState::Stopped,
+                    _ => ServiceReconcileState::Running,
+                };
+                if let Some(svcs) = guard.project_runtime_services.get_mut(&project_slug)
+                    && let Some(target) = svcs.iter_mut().find(|s| s.service_name == service_name)
+                {
+                    target.state = next_state;
+                    if action == ProjectServiceActionKind::Restart {
+                        target.restart_count = target.restart_count.saturating_add(1);
+                    }
+                }
+                Ok(AgentResponse::ProjectServiceActionResult {
+                    service_name: service_name.clone(),
+                    action,
+                    status: next_state,
+                    message: format!(
+                        "fake {} on '{project_slug}/{service_name}' (isolated)",
+                        action.as_str()
+                    ),
+                    output: None,
+                })
+            }
+            AgentOperation::InspectProjectServiceDetail {
+                project_slug,
+                service_name,
+                container_name,
+                redact_values,
+            } => {
+                let raw_env = vec![
+                    "BIND_ADDR=0.0.0.0:8051".to_owned(),
+                    "DATABASE_URL=postgres://secret:pw@rustops-postgres:5432/app".to_owned(),
+                ];
+                Ok(AgentResponse::SanitizedServiceInspect(
+                    SanitizedServiceInspect {
+                        service_name: service_name.clone(),
+                        container_name: container_name
+                            .unwrap_or_else(|| format!("rustops-{project_slug}-{service_name}-1")),
+                        container_id: "fake1234567890abcdef".to_owned(),
+                        image: "ghcr.io/l8pygit/selfl8py-userbot:latest".to_owned(),
+                        image_digest: Some("sha256:fake000011112222".to_owned()),
+                        state: "running".to_owned(),
+                        health_status: Some("healthy".to_owned()),
+                        restart_count: 0,
+                        last_exit_code: Some(0),
+                        oom_killed: false,
+                        started_at: Some(chrono::Utc::now().to_rfc3339()),
+                        finished_at: None,
+                        command: Vec::new(),
+                        entrypoint: Vec::new(),
+                        working_dir: Some("/app".to_owned()),
+                        networks: vec!["default".to_owned()],
+                        ports: Vec::new(),
+                        volumes: Vec::new(),
+                        env_redacted: rustops_protocol::sanitize_env_pairs(
+                            &raw_env,
+                            &redact_values,
+                        ),
+                        labels: BTreeMap::new(),
+                    },
+                ))
+            }
+            AgentOperation::QueryProjectLogs {
+                project_slug,
+                service_name,
+                tail_lines,
+                previous,
+                redact_values,
+                ..
+            } => {
+                let raw = guard
+                    .project_logs
+                    .get(&project_slug)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut entries = Vec::new();
+                let mut services = Vec::new();
+                for line in raw.lines().take(tail_lines as usize) {
+                    let (svc, msg) = match line.split_once(" | ") {
+                        Some((s, m)) => (s.trim().to_owned(), m.trim()),
+                        None => (
+                            service_name.clone().unwrap_or_else(|| "app".to_owned()),
+                            line,
+                        ),
+                    };
+                    if let Some(filter) = &service_name
+                        && &svc != filter
+                    {
+                        continue;
+                    }
+                    if !services.contains(&svc) {
+                        services.push(svc.clone());
+                    }
+                    let redacted = redact_log_line(msg, &redact_values);
+                    let level = classify_log_level(&redacted).to_owned();
+                    entries.push(ProjectLogEntry {
+                        timestamp: Some(chrono::Utc::now().to_rfc3339()),
+                        service: svc,
+                        stream: if level == "error" {
+                            "stderr".to_owned()
+                        } else {
+                            "stdout".to_owned()
+                        },
+                        level,
+                        line: redacted,
+                        previous,
+                        deployment_id: None,
+                    });
+                }
+                Ok(AgentResponse::ProjectLogsPage(ProjectLogsResponse {
+                    project_slug,
+                    entries,
+                    services,
+                    truncated: false,
+                    crash_timeline: Vec::new(),
+                }))
             }
             AgentOperation::RemoveStackNetwork { network_name } => {
                 Ok(AgentResponse::StackNetworkRemoved {

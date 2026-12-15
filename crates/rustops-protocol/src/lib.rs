@@ -6,6 +6,7 @@ pub mod manifest;
 pub mod policy;
 pub mod redact;
 pub mod rpc;
+pub mod runtime_services;
 pub mod supervisor;
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -45,6 +46,12 @@ pub use rpc::{
     SharedNetworkMember, SharedNetworkStatus, SqliteBackupInfo, SqliteVolumeInfo,
     SystemOptimizeReport, SystemOptimizeRequest, docker_config_registry_key,
     normalize_registry_host,
+};
+pub use runtime_services::{
+    CrashTimelineEvent, ExpectedProjectService, PortBindingInfo, ProjectLogEntry,
+    ProjectLogsResponse, ProjectRuntimeService, ProjectRuntimeSnapshot, ProjectServiceActionKind,
+    RuntimeContainerStats, SanitizedServiceInspect, ServiceOrigin, ServiceReconcileState,
+    VolumeMountInfo, classify_log_level, is_sensitive_env_key, sanitize_env_pairs,
 };
 pub use supervisor::{
     SupervisorActionKind, SupervisorActionResult, SupervisorConfigFile,

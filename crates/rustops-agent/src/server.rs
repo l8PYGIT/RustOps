@@ -23,6 +23,7 @@ use crate::ops::OperationRegistry;
 use crate::optimize;
 use crate::policy_engine::PolicyEngine;
 use crate::runtime;
+use crate::runtime_services;
 use crate::supervisor;
 use crate::update;
 
@@ -519,6 +520,108 @@ async fn dispatch_operation(
             )
             .await?;
             Ok(AgentResponse::ProjectLogs { logs })
+        }
+        AgentOperation::InspectProjectServices {
+            project_slug,
+            compose_file,
+            expected_services,
+            active_release,
+            include_stats,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let snap = runtime_services::inspect_project_services(
+                &engine,
+                &project_slug,
+                compose_file.as_deref(),
+                expected_services,
+                active_release,
+                include_stats,
+            )
+            .await?;
+            Ok(AgentResponse::ProjectRuntimeSnapshot(snap))
+        }
+        AgentOperation::ProjectServiceAction {
+            project_slug,
+            service_name,
+            container_name,
+            compose_file,
+            action,
+            registry_auths,
+            stop_timeout_secs,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let (status, message, output) = runtime_services::execute_project_service_action(
+                &engine,
+                &project_slug,
+                &service_name,
+                container_name.as_deref(),
+                compose_file.as_deref(),
+                action,
+                &registry_auths,
+                stop_timeout_secs,
+            )
+            .await?;
+            Ok(AgentResponse::ProjectServiceActionResult {
+                service_name,
+                action,
+                status,
+                message,
+                output,
+            })
+        }
+        AgentOperation::InspectProjectServiceDetail {
+            project_slug,
+            service_name,
+            container_name,
+            redact_values,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let detail = runtime_services::inspect_project_service_detail(
+                &engine,
+                &project_slug,
+                &service_name,
+                container_name.as_deref(),
+                &redact_values,
+            )
+            .await?;
+            Ok(AgentResponse::SanitizedServiceInspect(detail))
+        }
+        AgentOperation::QueryProjectLogs {
+            project_slug,
+            service_name,
+            compose_file,
+            tail_lines,
+            since,
+            until,
+            previous,
+            redact_values,
+        } => {
+            let engine = {
+                let guard = policy.read().expect("policy lock poisoned");
+                guard.clone()
+            };
+            let page = runtime_services::query_project_logs(
+                &engine,
+                &project_slug,
+                service_name.as_deref(),
+                compose_file.as_deref(),
+                tail_lines,
+                since.as_deref(),
+                until.as_deref(),
+                previous,
+                &redact_values,
+            )
+            .await?;
+            Ok(AgentResponse::ProjectLogsPage(page))
         }
         AgentOperation::RemoveStackNetwork { network_name } => {
             let (removed, message) = crate::infra::remove_stack_network(&network_name).await?;

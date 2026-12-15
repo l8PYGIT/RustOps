@@ -2320,3 +2320,278 @@ export function formatPercent(used: number, total: number): number {
   if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0) return 0;
   return Math.max(0, Math.min(100, Math.round((used / total) * 100)));
 }
+
+// ============================================================
+// v2.4 Manifest Preview, Runtime Services & Centralized Logs
+// ============================================================
+
+export type ConfigSource = 'repository' | 'ui_override' | 'stack' | 'project' | 'default';
+
+export interface EffectiveConfigField {
+  key: string;
+  value: unknown;
+  source: ConfigSource;
+  note?: string | null;
+}
+
+export interface ManifestValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+}
+
+export interface EffectiveConfigPreview {
+  validation: ManifestValidationResult;
+  fields: EffectiveConfigField[];
+  detected_compose_services: string[];
+  detected_redis_services: string[];
+  duplicate_redis_prevented: boolean;
+}
+
+export type ServiceOrigin =
+  | 'repository_managed'
+  | 'rustops_managed'
+  | 'ui_managed'
+  | 'external';
+
+export type ServiceReconcileState =
+  | 'running'
+  | 'stopped'
+  | 'missing'
+  | 'orphaned'
+  | 'drift'
+  | 'degraded'
+  | 'starting'
+  | 'restarting'
+  | 'failed';
+
+export type ProjectServiceActionKind =
+  | 'start'
+  | 'stop'
+  | 'restart'
+  | 'recreate'
+  | 'pull'
+  | 'rebuild';
+
+export interface PortBindingInfo {
+  host_ip: string | null;
+  host_port: number | null;
+  container_port: number;
+  protocol: string;
+}
+
+export interface VolumeMountInfo {
+  source: string;
+  destination: string;
+  read_only: boolean;
+  mount_type: string;
+}
+
+export interface RuntimeContainerStats {
+  cpu_percent: number | null;
+  memory_bytes: number | null;
+  memory_limit_bytes: number | null;
+  net_rx_bytes: number | null;
+  net_tx_bytes: number | null;
+  block_read_bytes: number | null;
+  block_write_bytes: number | null;
+  pids: number | null;
+}
+
+export interface ProjectRuntimeService {
+  service_name: string;
+  container_name: string | null;
+  container_id: string | null;
+  origin: ServiceOrigin;
+  state: ServiceReconcileState;
+  drift_reasons: string[];
+  image: string | null;
+  image_digest: string | null;
+  uptime_secs: number | null;
+  health_status: string | null;
+  restart_count: number;
+  last_exit_code: number | null;
+  last_failure_reason: string | null;
+  oom_killed: boolean;
+  stats: RuntimeContainerStats;
+  networks: string[];
+  ports: PortBindingInfo[];
+  volumes: VolumeMountInfo[];
+  depends_on: string[];
+  active_release: string | null;
+  is_primary: boolean;
+  is_redis: boolean;
+  required: boolean;
+}
+
+export interface ProjectRuntimeSnapshot {
+  project_slug: string;
+  active_release: string | null;
+  services: ProjectRuntimeService[];
+  collected_at: string;
+}
+
+export interface SanitizedServiceInspect {
+  service_name: string;
+  container_name: string;
+  container_id: string;
+  image: string;
+  image_digest: string | null;
+  state: string;
+  health_status: string | null;
+  restart_count: number;
+  last_exit_code: number | null;
+  oom_killed: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+  command: string[];
+  entrypoint: string[];
+  working_dir: string | null;
+  networks: string[];
+  ports: PortBindingInfo[];
+  volumes: VolumeMountInfo[];
+  env_redacted: [string, string][];
+  labels: Record<string, string>;
+}
+
+export interface ProjectLogEntry {
+  timestamp: string | null;
+  service: string;
+  stream: string;
+  level: string;
+  line: string;
+  previous: boolean;
+  deployment_id: string | null;
+}
+
+export interface CrashTimelineEvent {
+  timestamp: string;
+  service: string;
+  exit_code: number | null;
+  oom_killed: boolean;
+  reason: string;
+}
+
+export interface ProjectLogsResponse {
+  project_slug: string;
+  entries: ProjectLogEntry[];
+  services: string[];
+  truncated: boolean;
+  crash_timeline: CrashTimelineEvent[];
+}
+
+export async function previewProjectEffectiveConfig(
+  projectIdOrSlug: string,
+  payload: { toml_content?: string; compose_content?: string } = {},
+  signal?: AbortSignal,
+): Promise<EffectiveConfigPreview> {
+  return apiFetch<EffectiveConfigPreview>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/manifest/preview`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    },
+  );
+}
+
+export async function getProjectRuntimeServices(
+  projectIdOrSlug: string,
+  includeStats = true,
+  signal?: AbortSignal,
+): Promise<ProjectRuntimeSnapshot> {
+  return apiFetch<ProjectRuntimeSnapshot>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/runtime-services?include_stats=${includeStats ? 'true' : 'false'}`,
+    { signal },
+  );
+}
+
+export async function runProjectServiceAction(
+  projectIdOrSlug: string,
+  serviceName: string,
+  action: ProjectServiceActionKind,
+  options: { container_name?: string | null; stop_timeout_secs?: number } = {},
+): Promise<{
+  service_name: string;
+  action: ProjectServiceActionKind;
+  status: ServiceReconcileState;
+  message: string;
+  output?: string | null;
+}> {
+  return apiFetch(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/runtime-services/${encodeURIComponent(serviceName)}/action`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        action,
+        container_name: options.container_name ?? undefined,
+        stop_timeout_secs: options.stop_timeout_secs,
+      }),
+    },
+  );
+}
+
+export async function inspectProjectService(
+  projectIdOrSlug: string,
+  serviceName: string,
+  containerName?: string | null,
+  signal?: AbortSignal,
+): Promise<SanitizedServiceInspect> {
+  const qs = containerName ? `?container_name=${encodeURIComponent(containerName)}` : '';
+  return apiFetch<SanitizedServiceInspect>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/runtime-services/${encodeURIComponent(serviceName)}/inspect${qs}`,
+    { signal },
+  );
+}
+
+export async function getProjectLogs(
+  projectIdOrSlug: string,
+  params: {
+    service?: string;
+    level?: string;
+    search?: string;
+    since?: string;
+    until?: string;
+    previous?: boolean;
+    limit?: number;
+  } = {},
+  signal?: AbortSignal,
+): Promise<ProjectLogsResponse> {
+  const sp = new URLSearchParams();
+  if (params.service && params.service !== 'all') sp.set('service', params.service);
+  if (params.level && params.level !== 'all') sp.set('level', params.level);
+  if (params.search?.trim()) sp.set('search', params.search.trim());
+  if (params.since?.trim()) sp.set('since', params.since.trim());
+  if (params.until?.trim()) sp.set('until', params.until.trim());
+  if (params.previous) sp.set('previous', 'true');
+  if (params.limit) sp.set('limit', String(params.limit));
+  const qs = sp.toString() ? `?${sp.toString()}` : '';
+  return apiFetch<ProjectLogsResponse>(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/logs${qs}`,
+    { signal },
+  );
+}
+
+export function openProjectLogsStream(
+  projectIdOrSlug: string,
+  params: { service?: string; level?: string; search?: string; since?: string; previous?: boolean } = {},
+): EventSource {
+  const sp = new URLSearchParams();
+  if (params.service && params.service !== 'all') sp.set('service', params.service);
+  if (params.level && params.level !== 'all') sp.set('level', params.level);
+  if (params.search?.trim()) sp.set('search', params.search.trim());
+  if (params.since?.trim()) sp.set('since', params.since.trim());
+  if (params.previous) sp.set('previous', 'true');
+  const qs = sp.toString() ? `?${sp.toString()}` : '';
+  const es = new EventSource(
+    `/api/v1/projects/${encodeURIComponent(projectIdOrSlug)}/logs/stream${qs}`,
+    { withCredentials: true },
+  );
+  activeEventStreams.add(es);
+  const origClose = es.close.bind(es);
+  es.close = () => {
+    activeEventStreams.delete(es);
+    origClose();
+  };
+  return es;
+}

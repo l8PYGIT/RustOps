@@ -6,6 +6,10 @@ use thiserror::Error;
 use crate::discovery::{DiscoverySnapshot, ProjectDirSummary};
 use crate::domain::{Runtime, ServiceStatus};
 use crate::manifest::{HealthcheckKind, ManifestComponent, PostgresMode};
+use crate::runtime_services::{
+    ExpectedProjectService, ProjectLogsResponse, ProjectRuntimeSnapshot, ProjectServiceActionKind,
+    SanitizedServiceInspect, ServiceReconcileState,
+};
 use crate::supervisor::{
     SupervisorActionKind, SupervisorActionResult, SupervisorConfigFile,
     SupervisorConfigFileSummary, SupervisorLogChunk, SupervisorLogStream, SupervisorSnapshot,
@@ -262,6 +266,55 @@ pub enum AgentOperation {
         tail_lines: u32,
         #[serde(default)]
         compose_file: Option<String>,
+        #[serde(default)]
+        redact_values: Vec<String>,
+    },
+    InspectProjectServices {
+        project_slug: String,
+        #[serde(default)]
+        compose_file: Option<String>,
+        #[serde(default)]
+        expected_services: Vec<ExpectedProjectService>,
+        #[serde(default)]
+        active_release: Option<String>,
+        #[serde(default = "default_true")]
+        include_stats: bool,
+    },
+    ProjectServiceAction {
+        project_slug: String,
+        service_name: String,
+        #[serde(default)]
+        container_name: Option<String>,
+        #[serde(default)]
+        compose_file: Option<String>,
+        action: ProjectServiceActionKind,
+        #[serde(default)]
+        registry_auths: Vec<RegistryAuth>,
+        #[serde(default)]
+        stop_timeout_secs: Option<u32>,
+    },
+    InspectProjectServiceDetail {
+        project_slug: String,
+        service_name: String,
+        #[serde(default)]
+        container_name: Option<String>,
+        #[serde(default)]
+        redact_values: Vec<String>,
+    },
+    QueryProjectLogs {
+        project_slug: String,
+        #[serde(default)]
+        service_name: Option<String>,
+        #[serde(default)]
+        compose_file: Option<String>,
+        #[serde(default = "default_project_log_tail")]
+        tail_lines: u32,
+        #[serde(default)]
+        since: Option<String>,
+        #[serde(default)]
+        until: Option<String>,
+        #[serde(default)]
+        previous: bool,
         #[serde(default)]
         redact_values: Vec<String>,
     },
@@ -676,6 +729,17 @@ pub enum AgentResponse {
     ProjectLogs {
         logs: String,
     },
+    ProjectRuntimeSnapshot(ProjectRuntimeSnapshot),
+    ProjectServiceActionResult {
+        service_name: String,
+        action: ProjectServiceActionKind,
+        status: ServiceReconcileState,
+        message: String,
+        #[serde(default)]
+        output: Option<String>,
+    },
+    SanitizedServiceInspect(SanitizedServiceInspect),
+    ProjectLogsPage(ProjectLogsResponse),
     StackNetworkRemoved {
         network_name: String,
         removed: bool,

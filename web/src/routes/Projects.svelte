@@ -45,6 +45,8 @@
     type StackOverviewView,
   } from '../lib/api';
   import ActionMenu from '../lib/ActionMenu.svelte';
+  import ProjectLogsPanel from '../lib/ProjectLogsPanel.svelte';
+  import ProjectRuntimeServicesTab from '../lib/ProjectRuntimeServicesTab.svelte';
   import StackBuilderPanel from '../lib/StackBuilderPanel.svelte';
   import StackCard from '../lib/StackCard.svelte';
   import StackModals, { type StackModalMode } from '../lib/StackModals.svelte';
@@ -58,7 +60,7 @@
   let { subscribeSse, onOpenCredentials, onOpenDatabases }: Props = $props();
 
   type ViewState = 'loading' | 'error' | 'empty' | 'synced';
-  type DetailTab = 'deployments' | 'stack' | 'env' | 'git' | 'domains';
+  type DetailTab = 'runtime' | 'logs' | 'deployments' | 'stack' | 'env' | 'git' | 'domains';
   type ProjectsViewMode = 'grouped' | 'all';
 
   let viewState = $state<ViewState>('loading');
@@ -120,7 +122,8 @@
   let detail = $state<ProjectDetailResponse | null>(null);
   let envRefs = $state<ProjectEnvReferencesView | null>(null);
   let detailError = $state<string | null>(null);
-  let activeTab = $state<DetailTab>('deployments');
+  let activeTab = $state<DetailTab>('runtime');
+  let logServiceFilter = $state<string>('all');
   let deploying = $state(false);
   let expandedLogId = $state<string | null>(null);
   let confirmDelete = $state(false);
@@ -1089,8 +1092,10 @@
         <p class="mt-1 text-sm">{detailError}</p>
       </div>
     {:else}
-      <div class="flex flex-wrap gap-1.5 border-b pb-2" role="tablist" aria-label="Project sections">
+      <div class="ro-tablist" role="tablist" aria-label="Project sections">
         {#each [
+          { id: 'runtime', label: 'Runtime Services' },
+          { id: 'logs', label: 'Logs' },
           { id: 'deployments', label: `Deployments (${detail.deployments.length})` },
           {
             id: 'stack',
@@ -1107,10 +1112,7 @@
             type="button"
             role="tab"
             aria-selected={activeTab === tab.id}
-            class="rounded-md px-3 py-1.5 text-xs font-medium"
-            style={activeTab === tab.id
-              ? 'background-color: var(--accent); color: var(--accent-text);'
-              : 'color: var(--muted);'}
+            class="ro-tab"
             onclick={() => (activeTab = tab.id as DetailTab)}
           >
             {tab.label}
@@ -1118,7 +1120,20 @@
         {/each}
       </div>
 
-      {#if activeTab === 'deployments'}
+      {#if activeTab === 'runtime'}
+        <ProjectRuntimeServicesTab
+          project={detail.project}
+          onOpenLogsForService={(svc) => {
+            logServiceFilter = svc;
+            activeTab = 'logs';
+          }}
+          onFeedback={(kind, text) => {
+            feedback = { kind, text };
+          }}
+        />
+      {:else if activeTab === 'logs'}
+        <ProjectLogsPanel project={detail.project} initialService={logServiceFilter} />
+      {:else if activeTab === 'deployments'}
         {#if detail.deployments.length === 0}
           <div class="panel-card p-8 text-center space-y-3">
             <h2 class="text-base font-medium">No deployments yet</h2>
