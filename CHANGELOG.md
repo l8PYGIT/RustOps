@@ -2,7 +2,7 @@
 
 All notable changes to RustOps are documented in this file.
 
-## [Unreleased] — v2.4.0 Platform Upgrade (Service Management, Managed Redis, CI Digests & Observability)
+## [2.4.0] - 2026-12-15 — Unified Runtime Services, Managed Redis/Valkey, CI Digests & Observability
 
 ### Added
 - **Unified Project Runtime Services (`ProjectRuntimeServicesTab.svelte`, `api/runtime_services.rs`, `agent/runtime_services.rs`):** Reconciles repository Compose files (`docker-compose.yml`/`.yaml`, `compose.yml`/`.yaml`), `rustops.toml` components, UI-generated components, RustOps-managed PostgreSQL/Redis infrastructure, and active Docker containers with clear origin & health states (`Running`, `Stopped`, `Missing`, `Orphaned`, `Drift`, `Degraded`, `Failed`), bounded stats concurrency, isolated per-service lifecycle actions (`start`, `stop`, `restart`, `recreate`, `pull`, `rebuild` using `--no-deps`), and sanitized runtime inspection.
