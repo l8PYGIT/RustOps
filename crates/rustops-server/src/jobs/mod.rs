@@ -195,12 +195,12 @@ impl JobRunner {
             guard.get(job_id).cloned()
         };
         let was_active_local = token.is_some();
+        let existing = JobRepo::get_by_id(&self.db.reader, job_id).await?;
+        let cancelled = JobRepo::cancel(&self.db.writer, job_id).await?;
+
         if let Some(tok) = token {
             tok.cancel();
         }
-
-        let existing = JobRepo::get_by_id(&self.db.reader, job_id).await?;
-        let cancelled = JobRepo::cancel(&self.db.writer, job_id).await?;
 
         // Best-effort abort any in-flight privileged agent operation (e.g. docker compose build)
         // asynchronously so cancelling never blocks on a slow/unresponsive agent socket.
