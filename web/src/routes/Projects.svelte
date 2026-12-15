@@ -2350,166 +2350,206 @@
             <h2 class="text-xs font-semibold uppercase tracking-wider" style="color: var(--muted);">
               Standalone Projects ({standaloneProjects.length})
             </h2>
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {#each standaloneProjects as p (p.id)}
-                <article class="panel-card p-5 flex flex-col justify-between gap-4">
-                  <div class="space-y-2 min-w-0">
-                    <div class="flex items-start justify-between gap-2">
-                      <div class="min-w-0">
-                        <h3 class="text-sm font-semibold truncate">{p.name}</h3>
-                        <div class="mono-tabular text-xs" style="color: var(--muted);">{p.slug}</div>
-                      </div>
-                      <span
-                        class="rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap shrink-0"
-                        style="background-color: var(--surface-elevated); color: var(--muted);"
-                      >
-                        {p.runtime}
-                      </span>
-                    </div>
-
-                    <div class="text-xs mono-tabular wrap-anywhere" style="color: var(--muted);">
-                      {#if p.repository_url}
-                        {p.repository_url} · {p.branch ?? 'main'}
-                      {:else}
-                        {p.working_dir}
-                      {/if}
-                    </div>
-
-                    <div class="flex flex-wrap items-center gap-2 text-[11px]">
-                      {#if p.port}
-                        <span class="rounded border px-2 py-0.5 mono-tabular" style="background-color: var(--bg); color: var(--muted);">
-                          127.0.0.1:{p.port}
-                        </span>
-                      {/if}
-                      {#if p.auto_deploy}
-                        <span
-                          class="rounded border px-2 py-0.5"
-                          style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
+            <div class="rw-canvas p-4 sm:p-5">
+              <div class="rw-grid">
+                {#each standaloneProjects as p (p.id)}
+                  <article class="rw-tile p-4 flex flex-col justify-between gap-3.5 min-w-0">
+                    <div class="space-y-2 min-w-0">
+                      <div class="flex items-start justify-between gap-2 min-w-0">
+                        <button
+                          type="button"
+                          class="min-w-0 flex-1 text-left"
+                          onclick={() => openProject(p.slug)}
                         >
-                          Auto-deploy
-                        </span>
-                      {/if}
-                    </div>
-                  </div>
+                          <h3 class="text-sm font-semibold truncate">{p.name}</h3>
+                          <div class="mono-tabular text-[11px] truncate" style="color: var(--muted);">
+                            {p.slug} · {p.runtime}
+                          </div>
+                        </button>
+                        <ActionMenu
+                          label={`Lifecycle actions for ${p.name}`}
+                          compact
+                          disabled={Boolean(busyProjectAction)}
+                          items={[
+                            {
+                              id: 'deploy',
+                              label: 'Deploy now',
+                              disabled: deploying,
+                              onSelect: () => handleDeploy(p.slug),
+                            },
+                            {
+                              id: 'start',
+                              label: 'Start',
+                              dividerBefore: true,
+                              onSelect: () => handleProjectLifecycle(p.slug, 'start'),
+                            },
+                            {
+                              id: 'restart',
+                              label: 'Restart',
+                              onSelect: () => handleProjectLifecycle(p.slug, 'restart'),
+                            },
+                            {
+                              id: 'stop',
+                              label: 'Stop',
+                              tone: 'danger',
+                              dividerBefore: true,
+                              onSelect: () => handleProjectLifecycle(p.slug, 'stop'),
+                            },
+                          ]}
+                        />
+                      </div>
 
-                  <div class="flex items-center justify-end gap-2 pt-3 border-t">
-                    <button
-                      type="button"
-                      class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
-                      onclick={() => handleDeploy(p.slug)}
-                      disabled={deploying}
+                      <div
+                        class="text-[11px] mono-tabular truncate"
+                        style="color: var(--muted);"
+                        title={p.repository_url ? `${p.repository_url} · ${p.branch ?? 'main'}` : p.working_dir}
+                      >
+                        {#if p.repository_url}
+                          {p.repository_url} · {p.branch ?? 'main'}
+                        {:else}
+                          {p.working_dir}
+                        {/if}
+                      </div>
+
+                      <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        {#if p.port}
+                          <span class="rounded border px-1.5 py-0.5 mono-tabular" style="background-color: var(--bg); color: var(--muted);">
+                            :{p.port}
+                          </span>
+                        {/if}
+                        {#if p.auto_deploy}
+                          <span
+                            class="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                            style="background-color: var(--ok-bg); color: var(--ok);"
+                          >
+                            Auto-deploy
+                          </span>
+                        {/if}
+                      </div>
+                    </div>
+
+                    <div
+                      class="flex items-center justify-end gap-2 pt-3 border-t"
+                      style="border-color: var(--border-subtle);"
                     >
-                      Deploy
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
-                      onclick={() => openProject(p.slug)}
-                    >
-                      Manage
-                    </button>
-                    <ActionMenu
-                      label={`Lifecycle actions for ${p.name}`}
-                      compact
-                      disabled={Boolean(busyProjectAction)}
-                      items={[
-                        {
-                          id: 'start',
-                          label: 'Start',
-                          onSelect: () => handleProjectLifecycle(p.slug, 'start'),
-                        },
-                        {
-                          id: 'restart',
-                          label: 'Restart',
-                          onSelect: () => handleProjectLifecycle(p.slug, 'restart'),
-                        },
-                        {
-                          id: 'stop',
-                          label: 'Stop',
-                          tone: 'warn',
-                          dividerBefore: true,
-                          onSelect: () => handleProjectLifecycle(p.slug, 'stop'),
-                        },
-                      ]}
-                    />
-                  </div>
-                </article>
-              {/each}
+                      <button
+                        type="button"
+                        class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
+                        onclick={() => openProject(p.slug)}
+                      >
+                        Manage
+                      </button>
+                    </div>
+                  </article>
+                {/each}
+              </div>
             </div>
           </div>
         {/if}
       </div>
     {:else}
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {#each projects as p (p.id)}
-          <article class="panel-card p-5 flex flex-col justify-between gap-4">
-            <div class="space-y-2 min-w-0">
-              <div class="flex items-start justify-between gap-2">
-                <div class="min-w-0">
-                  <h2 class="text-sm font-semibold truncate">{p.name}</h2>
-                  <div class="mono-tabular text-xs" style="color: var(--muted);">{p.slug}</div>
+      <div class="rw-canvas p-4 sm:p-5">
+        <div class="rw-grid">
+          {#each projects as p (p.id)}
+            <article class="rw-tile p-4 flex flex-col justify-between gap-3.5 min-w-0">
+              <div class="space-y-2 min-w-0">
+                <div class="flex items-start justify-between gap-2 min-w-0">
+                  <button
+                    type="button"
+                    class="min-w-0 flex-1 text-left"
+                    onclick={() => openProject(p.slug)}
+                  >
+                    <h2 class="text-sm font-semibold truncate">{p.name}</h2>
+                    <div class="mono-tabular text-[11px] truncate" style="color: var(--muted);">
+                      {p.slug} · {p.runtime}
+                    </div>
+                  </button>
+                  <ActionMenu
+                    label={`Lifecycle actions for ${p.name}`}
+                    compact
+                    disabled={Boolean(busyProjectAction)}
+                    items={[
+                      {
+                        id: 'deploy',
+                        label: 'Deploy now',
+                        disabled: deploying,
+                        onSelect: () => handleDeploy(p.slug),
+                      },
+                      {
+                        id: 'start',
+                        label: 'Start',
+                        dividerBefore: true,
+                        onSelect: () => handleProjectLifecycle(p.slug, 'start'),
+                      },
+                      {
+                        id: 'restart',
+                        label: 'Restart',
+                        onSelect: () => handleProjectLifecycle(p.slug, 'restart'),
+                      },
+                      {
+                        id: 'stop',
+                        label: 'Stop',
+                        tone: 'danger',
+                        dividerBefore: true,
+                        onSelect: () => handleProjectLifecycle(p.slug, 'stop'),
+                      },
+                    ]}
+                  />
                 </div>
-                <span
-                  class="rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap shrink-0"
-                  style="background-color: var(--surface-elevated); color: var(--muted);"
+
+                <div
+                  class="text-[11px] mono-tabular truncate"
+                  style="color: var(--muted);"
+                  title={p.repository_url ? `${p.repository_url} · ${p.branch ?? 'main'}` : p.working_dir}
                 >
-                  {p.runtime}
-                </span>
+                  {#if p.repository_url}
+                    {p.repository_url} · {p.branch ?? 'main'}
+                  {:else}
+                    {p.working_dir}
+                  {/if}
+                </div>
+
+                <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {#if p.port}
+                    <span class="rounded border px-1.5 py-0.5 mono-tabular" style="background-color: var(--bg); color: var(--muted);">
+                      :{p.port}
+                    </span>
+                  {/if}
+                  {#if p.stack_id}
+                    {@const parentStack = stacks.find((s) => s.stack.id === p.stack_id)}
+                    <span
+                      class="rounded px-1.5 py-0.5 mono-tabular text-[10px]"
+                      style="background-color: var(--accent-soft); color: var(--accent);"
+                    >
+                      {parentStack?.stack.slug ?? 'stack'} · #{p.deploy_order}
+                    </span>
+                  {/if}
+                  {#if p.auto_deploy}
+                    <span
+                      class="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                      style="background-color: var(--ok-bg); color: var(--ok);"
+                    >
+                      Auto-deploy
+                    </span>
+                  {/if}
+                </div>
               </div>
 
-              <div class="text-xs mono-tabular wrap-anywhere" style="color: var(--muted);">
-                {#if p.repository_url}
-                  {p.repository_url} · {p.branch ?? 'main'}
-                {:else}
-                  {p.working_dir}
-                {/if}
-              </div>
-
-              <div class="flex flex-wrap items-center gap-2 text-[11px]">
-                {#if p.port}
-                  <span class="rounded border px-2 py-0.5 mono-tabular" style="background-color: var(--bg); color: var(--muted);">
-                    127.0.0.1:{p.port}
-                  </span>
-                {/if}
-                {#if p.stack_id}
-                  {@const parentStack = stacks.find((s) => s.stack.id === p.stack_id)}
-                  <span
-                    class="rounded border px-2 py-0.5 mono-tabular"
-                    style="background-color: var(--accent-soft); border-color: var(--accent-border); color: var(--accent);"
-                  >
-                    Stack: {parentStack?.stack.slug ?? 'grouped'} · #{p.deploy_order}
-                  </span>
-                {/if}
-                {#if p.auto_deploy}
-                  <span
-                    class="rounded border px-2 py-0.5"
-                    style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
-                  >
-                    Auto-deploy
-                  </span>
-                {/if}
-              </div>
-            </div>
-
-            <div class="flex items-center justify-end gap-2 pt-2 border-t">
-              <button
-                type="button"
-                class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
-                onclick={() => openProject(p.slug)}
+              <div
+                class="flex items-center justify-end gap-2 pt-3 border-t"
+                style="border-color: var(--border-subtle);"
               >
-                Manage
-              </button>
-              <button
-                type="button"
-                class="btn-primary rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-60"
-                onclick={() => handleDeploy(p.slug)}
-                disabled={deploying}
-              >
-                Deploy
-              </button>
-            </div>
-          </article>
-        {/each}
+                <button
+                  type="button"
+                  class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
+                  onclick={() => openProject(p.slug)}
+                >
+                  Manage
+                </button>
+              </div>
+            </article>
+          {/each}
+        </div>
       </div>
     {/if}
 

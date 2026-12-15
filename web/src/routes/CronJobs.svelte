@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import ActionMenu, { type ActionMenuItem } from '../lib/ActionMenu.svelte';
   import {
     ApiClientError,
     createCronJob,
@@ -318,6 +319,30 @@
     return `pg_dump (${retLabel})`;
   }
 
+  function buildCronMenu(job: CronJobView): ActionMenuItem[] {
+    return [
+      {
+        id: 'run',
+        label: 'Run Now',
+        disabled: busyId !== null,
+        onSelect: () => void handleRunNow(job),
+      },
+      {
+        id: 'edit',
+        label: 'Edit schedule',
+        onSelect: () => openEditModal(job),
+      },
+      {
+        id: 'delete',
+        label: 'Delete',
+        tone: 'danger',
+        dividerBefore: true,
+        disabled: busyId !== null,
+        onSelect: () => void handleDelete(job),
+      },
+    ];
+  }
+
   onMount(() => {
     void loadAll();
     return () => {
@@ -527,43 +552,25 @@
                     <div class="inline-flex items-center gap-1.5">
                       <button
                         type="button"
-                        class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
-                        disabled={busyId !== null}
-                        onclick={() => handleRunNow(job)}
-                      >
-                        Run Now
-                      </button>
-                      <button
-                        type="button"
-                        class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium"
+                        class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
                         onclick={() => openHistory(job)}
                       >
                         History
                       </button>
                       <button
                         type="button"
-                        class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
+                        class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
                         disabled={busyId !== null}
                         onclick={() => handleToggleEnabled(job)}
                       >
                         {job.enabled ? 'Pause' : 'Resume'}
                       </button>
-                      <button
-                        type="button"
-                        class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium"
-                        onclick={() => openEditModal(job)}
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
-                        style="color: var(--err); border-color: var(--err-border);"
+                      <ActionMenu
+                        label={`More actions for ${job.name}`}
+                        items={buildCronMenu(job)}
                         disabled={busyId !== null}
-                        onclick={() => handleDelete(job)}
-                      >
-                        Delete
-                      </button>
+                        compact
+                      />
                     </div>
                   </td>
                 </tr>

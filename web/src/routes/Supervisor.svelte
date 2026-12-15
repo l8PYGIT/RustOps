@@ -1638,43 +1638,37 @@ stdout_logfile=/var/log/supervisor/my-worker.out.log
                               </div>
                             </div>
 
-                            <div class="flex flex-wrap items-center gap-1.5 max-w-full min-w-0">
-                              {#if isRunning}
-                                <button
-                                  type="button"
-                                  class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium disabled:opacity-60"
-                                  disabled={busyKeys[`${inst.id}:stop:${proc.full_name}`]}
-                                  onclick={() => runAction(inst.id, 'stop', proc.full_name)}
-                                >
-                                  Stop
-                                </button>
-                              {:else}
-                                <button
-                                  type="button"
-                                  class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium disabled:opacity-60"
-                                  disabled={busyKeys[`${inst.id}:start:${proc.full_name}`]}
-                                  onclick={() => runAction(inst.id, 'start', proc.full_name)}
-                                >
-                                  Start
-                                </button>
-                              {/if}
-
+                            <div class="flex items-center gap-1.5 shrink-0">
                               <button
                                 type="button"
-                                class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium disabled:opacity-60"
-                                disabled={busyKeys[`${inst.id}:restart:${proc.full_name}`]}
-                                onclick={() => runAction(inst.id, 'restart', proc.full_name)}
-                              >
-                                Restart
-                              </button>
-
-                              <button
-                                type="button"
-                                class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium"
+                                class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
                                 onclick={() => openInspector(inst.id, proc.full_name)}
                               >
                                 Logs
                               </button>
+                              <ActionMenu
+                                label={`Actions for ${proc.full_name}`}
+                                compact
+                                items={[
+                                  {
+                                    id: 'restart',
+                                    label: 'Restart',
+                                    disabled: Boolean(busyKeys[`${inst.id}:restart:${proc.full_name}`]),
+                                    onSelect: () => runAction(inst.id, 'restart', proc.full_name),
+                                  },
+                                  {
+                                    id: isRunning ? 'stop' : 'start',
+                                    label: isRunning ? 'Stop process' : 'Start process',
+                                    tone: isRunning ? 'danger' : 'default',
+                                    dividerBefore: true,
+                                    disabled: Boolean(
+                                      busyKeys[`${inst.id}:${isRunning ? 'stop' : 'start'}:${proc.full_name}`],
+                                    ),
+                                    onSelect: () =>
+                                      runAction(inst.id, isRunning ? 'stop' : 'start', proc.full_name),
+                                  },
+                                ]}
+                              />
                             </div>
                           </div>
                         {/each}
@@ -1765,29 +1759,33 @@ stdout_logfile=/var/log/supervisor/my-worker.out.log
                         {row.proc.spawnerr || row.proc.description || '—'}
                       </td>
                       <td class="py-2.5 px-3 whitespace-nowrap text-right">
-                        <div class="inline-flex items-center gap-1">
+                        <div class="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            class="btn-secondary rounded px-2 py-1 text-[11px] font-medium"
-                            onclick={() =>
-                              runAction(row.instance.id, isRunning ? 'stop' : 'start', row.proc.full_name)}
-                          >
-                            {isRunning ? 'Stop' : 'Start'}
-                          </button>
-                          <button
-                            type="button"
-                            class="btn-secondary rounded px-2 py-1 text-[11px] font-medium"
-                            onclick={() => runAction(row.instance.id, 'restart', row.proc.full_name)}
-                          >
-                            Restart
-                          </button>
-                          <button
-                            type="button"
-                            class="btn-secondary rounded px-2 py-1 text-[11px] font-medium"
+                            class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
                             onclick={() => openInspector(row.instance.id, row.proc.full_name)}
                           >
                             Logs
                           </button>
+                          <ActionMenu
+                            label={`Actions for ${row.proc.full_name}`}
+                            compact
+                            items={[
+                              {
+                                id: 'restart',
+                                label: 'Restart',
+                                onSelect: () => runAction(row.instance.id, 'restart', row.proc.full_name),
+                              },
+                              {
+                                id: isRunning ? 'stop' : 'start',
+                                label: isRunning ? 'Stop process' : 'Start process',
+                                tone: isRunning ? 'danger' : 'default',
+                                dividerBefore: true,
+                                onSelect: () =>
+                                  runAction(row.instance.id, isRunning ? 'stop' : 'start', row.proc.full_name),
+                              },
+                            ]}
+                          />
                         </div>
                       </td>
                     </tr>
@@ -2014,58 +2012,62 @@ stdout_logfile=/var/log/supervisor/my-worker.out.log
               </div>
             {/if}
 
-            <div class="flex flex-wrap items-center gap-1.5 pt-1">
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t" style="border-color: var(--border-subtle);">
               <button
                 type="button"
-                class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
                 disabled={busyKeys[`test:${inst.id}`]}
                 onclick={() => handleTestSavedInstance(inst.id)}
               >
-                {busyKeys[`test:${inst.id}`] ? 'Testing…' : 'Test'}
+                {busyKeys[`test:${inst.id}`] ? 'Testing…' : 'Test Connection'}
               </button>
 
               {#if !inst.is_local}
-                <button
-                  type="button"
-                  class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium"
-                  onclick={() => openEditInstance(inst)}
-                >
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium disabled:opacity-60"
-                  disabled={busyKeys[`toggle:${inst.id}`]}
-                  onclick={() => handleToggleInstanceEnabled(inst)}
-                >
-                  {inst.enabled ? 'Disable' : 'Enable'}
-                </button>
-
                 {#if confirmDangerKey === `del-inst:${inst.id}`}
-                  <button
-                    type="button"
-                    class="rounded-md border px-2.5 py-1 text-xs font-semibold"
-                    style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
-                    onclick={() => handleDeleteInstance(inst)}
-                  >
-                    Confirm Delete
-                  </button>
-                  <button
-                    type="button"
-                    class="text-xs px-1.5"
-                    style="color: var(--muted);"
-                    onclick={() => (confirmDangerKey = null)}
-                  >
-                    Cancel
-                  </button>
+                  <div class="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      class="h-7 rounded-md border px-2.5 text-xs font-semibold"
+                      style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
+                      onclick={() => handleDeleteInstance(inst)}
+                    >
+                      Confirm Delete
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-secondary h-7 rounded-md px-2 text-xs"
+                      onclick={() => (confirmDangerKey = null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 {:else}
-                  <button
-                    type="button"
-                    class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium"
-                    onclick={() => (confirmDangerKey = `del-inst:${inst.id}`)}
-                  >
-                    Delete
-                  </button>
+                  <ActionMenu
+                    label={`Manage instance ${inst.name}`}
+                    compact
+                    items={[
+                      {
+                        id: 'edit',
+                        label: 'Edit instance',
+                        onSelect: () => openEditInstance(inst),
+                      },
+                      {
+                        id: 'toggle',
+                        label: inst.enabled ? 'Disable instance' : 'Enable instance',
+                        disabled: Boolean(busyKeys[`toggle:${inst.id}`]),
+                        onSelect: () => handleToggleInstanceEnabled(inst),
+                      },
+                      {
+                        id: 'delete',
+                        label: 'Delete instance…',
+                        tone: 'danger',
+                        dividerBefore: true,
+                        onSelect: () => {
+                          confirmDangerKey = `del-inst:${inst.id}`;
+                        },
+                      },
+                    ]}
+                  />
                 {/if}
               {/if}
             </div>

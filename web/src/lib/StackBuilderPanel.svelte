@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ActionMenu, { type ActionMenuItem } from './ActionMenu.svelte';
   import {
     backupSqliteVolume,
     formatBytes,
@@ -559,6 +560,42 @@
       backingUpSqlite = false;
     }
   }
+  let dbOpsMenuItems = $derived<ActionMenuItem[]>([
+    ...(project.db_mode === 'shared_postgres' ||
+    project.db_mode === 'dedicated_postgres' ||
+    project.db_mode === 'external'
+      ? [
+          {
+            id: 'migrate-pg',
+            label: 'Migrate PostgreSQL…',
+            onSelect: () => openMigrateDialog(),
+          },
+        ]
+      : []),
+    ...(project.db_mode === 'sqlite'
+      ? [
+          {
+            id: 'backup-sqlite',
+            label: backingUpSqlite ? 'Snapshotting…' : 'Backup SQLite (.db)',
+            disabled: backingUpSqlite,
+            onSelect: () => void handleQuickSqliteBackup(),
+          },
+        ]
+      : []),
+    ...(project.db_mode === 'shared_postgres' || project.db_mode === 'dedicated_postgres'
+      ? [
+          {
+            id: 'rotate-pw',
+            label: 'Rotate DB Password…',
+            tone: 'warn' as const,
+            dividerBefore: true,
+            onSelect: () => {
+              confirmRotate = true;
+            },
+          },
+        ]
+      : []),
+  ]);
 </script>
 
 <div class="space-y-5">
@@ -678,73 +715,46 @@
       <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+          class="btn-secondary h-8 rounded-md px-3 text-xs font-medium disabled:opacity-60"
           onclick={handleRevealConnection}
           disabled={loadingConn}
         >
           {loadingConn ? 'Loading…' : connInfo ? 'Refresh Connection Info' : 'Connection String'}
         </button>
 
-        {#if project.db_mode === 'shared_postgres' || project.db_mode === 'dedicated_postgres' || project.db_mode === 'external'}
-          <button
-            type="button"
-            class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium"
-            onclick={openMigrateDialog}
-          >
-            Migrate PostgreSQL…
-          </button>
-        {/if}
-
-        {#if project.db_mode === 'sqlite'}
-          <button
-            type="button"
-            class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60"
-            onclick={handleQuickSqliteBackup}
-            disabled={backingUpSqlite}
-          >
-            {backingUpSqlite ? 'Snapshotting…' : 'Backup SQLite (.db)'}
-          </button>
-        {/if}
-
         <button
           type="button"
-          class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium"
+          class="btn-secondary h-8 rounded-md px-3 text-xs font-medium"
           onclick={() => (showUploadPanel = !showUploadPanel)}
         >
           {showUploadPanel ? 'Hide File Import' : 'Upload SQLite / PG Backup'}
         </button>
 
-        {#if project.db_mode === 'shared_postgres' || project.db_mode === 'dedicated_postgres'}
-          {#if !confirmRotate}
+        {#if confirmRotate}
+          <div class="inline-flex items-center gap-1.5">
             <button
               type="button"
-              class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium"
-              style="color: var(--warn); border-color: var(--warn-border);"
-              onclick={() => (confirmRotate = true)}
+              class="btn-secondary h-8 rounded-md px-2.5 text-xs font-medium"
+              disabled={rotatingPw}
+              onclick={() => (confirmRotate = false)}
             >
-              Rotate DB Password
+              Cancel
             </button>
-          {:else}
-            <div class="inline-flex items-center gap-1.5">
-              <button
-                type="button"
-                class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium"
-                disabled={rotatingPw}
-                onclick={() => (confirmRotate = false)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                class="rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
-                style="background-color: var(--warn); color: #09090b;"
-                disabled={rotatingPw}
-                onclick={handleRotatePassword}
-              >
-                {rotatingPw ? 'Rotating…' : 'Confirm Rotate'}
-              </button>
-            </div>
-          {/if}
+            <button
+              type="button"
+              class="h-8 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
+              style="background-color: var(--warn); color: #09090b;"
+              disabled={rotatingPw}
+              onclick={handleRotatePassword}
+            >
+              {rotatingPw ? 'Rotating…' : 'Confirm Rotate'}
+            </button>
+          </div>
+        {:else if dbOpsMenuItems.length > 0}
+          <ActionMenu
+            label="More database operations"
+            items={dbOpsMenuItems}
+          />
         {/if}
       </div>
 

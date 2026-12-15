@@ -315,7 +315,7 @@
     {/if}
   </div>
 
-  <!-- Member Projects List (Generous breathing room, 2 calm actions + ⋯ menu per row) -->
+  <!-- Member Projects Canvas (Railway Dot-Grid Tiles + Clean Copyable Internal Address + ⋯ Menu) -->
   {#if memberCount === 0}
     <div class="px-6 py-8 text-center space-y-2.5">
       <p class="text-sm" style="color: var(--muted);">
@@ -330,141 +330,143 @@
       </button>
     </div>
   {:else}
-    <div class="divide-y">
-      {#each overview.members as m, idx (m.project.id)}
-        {@const internalAddr = m.project.port
-          ? `http://${m.effective_alias}:${m.project.port}`
-          : m.effective_alias}
-        {@const projBusy = busyProjectAction?.startsWith(`${m.project.slug}:`) ?? false}
-        {@const memberMenuItems = [
-          {
-            id: 'start',
-            label: 'Start',
-            disabled: projBusy,
-            onSelect: () => onProjectLifecycle(m.project.slug, 'start'),
-          },
-          {
-            id: 'restart',
-            label: 'Restart',
-            disabled: projBusy,
-            onSelect: () => onProjectLifecycle(m.project.slug, 'restart'),
-          },
-          {
-            id: 'stop',
-            label: 'Stop',
-            tone: 'warn' as const,
-            disabled: projBusy,
-            dividerBefore: true,
-            onSelect: () => onProjectLifecycle(m.project.slug, 'stop'),
-          },
-        ]}
-        <div
-          class={`px-5 py-4 sm:px-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3.5 list-row ${
-            idx === memberCount - 1 ? 'rounded-b-xl' : ''
-          }`}
-        >
-          <div class="flex items-start gap-3.5 min-w-0 flex-1">
-            <span
-              class="rounded-md border px-2 py-0.5 text-[11px] font-semibold mono-tabular shrink-0 mt-0.5"
-              style="background-color: var(--bg); color: var(--muted);"
-              title="Deploy order (lower deploys first; stop runs in reverse)"
-            >
-              #{m.project.deploy_order}
-            </span>
+    <div class="p-4 sm:p-5">
+      <div class="rw-canvas p-4 sm:p-5">
+        <div class="rw-grid">
+          {#each overview.members as m (m.project.id)}
+            {@const internalAddr = m.project.port
+              ? `http://${m.effective_alias}:${m.project.port}`
+              : m.effective_alias}
+            {@const projBusy = busyProjectAction?.startsWith(`${m.project.slug}:`) ?? false}
+            {@const memberMenuItems: ActionMenuItem[] = [
+              {
+                id: 'deploy',
+                label: 'Deploy project',
+                disabled: projBusy || isStackDeploying,
+                onSelect: () => onDeployProject(m.project.slug),
+              },
+              {
+                id: 'start',
+                label: 'Start',
+                dividerBefore: true,
+                disabled: projBusy,
+                onSelect: () => onProjectLifecycle(m.project.slug, 'start'),
+              },
+              {
+                id: 'restart',
+                label: 'Restart',
+                disabled: projBusy,
+                onSelect: () => onProjectLifecycle(m.project.slug, 'restart'),
+              },
+              {
+                id: 'stop',
+                label: 'Stop',
+                tone: 'danger',
+                disabled: projBusy,
+                dividerBefore: true,
+                onSelect: () => onProjectLifecycle(m.project.slug, 'stop'),
+              },
+            ]}
 
-            <div class="min-w-0 flex-1 space-y-1">
-              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+            <div class="rw-tile p-4 flex flex-col justify-between gap-3.5 min-w-0">
+              <!-- Tile Header -->
+              <div class="flex items-start justify-between gap-2 min-w-0">
                 <button
                   type="button"
-                  class="text-sm font-semibold hover:underline text-left truncate max-w-full"
+                  class="flex items-center gap-2.5 min-w-0 flex-1 text-left"
                   onclick={() => onOpenProject(m.project.slug)}
                 >
-                  {m.project.name}
+                  <span
+                    class="h-8 w-8 rounded-lg border inline-flex items-center justify-center text-[11px] font-semibold mono-tabular shrink-0"
+                    style="background-color: var(--bg); border-color: var(--border); color: var(--muted);"
+                    title="Deploy order (lower deploys first; stop runs in reverse)"
+                  >
+                    #{m.project.deploy_order}
+                  </span>
+                  <div class="min-w-0 flex-1">
+                    <div class="text-sm font-semibold truncate" title={m.project.name}>
+                      {m.project.name}
+                    </div>
+                    <div class="text-[11px] mono-tabular truncate" style="color: var(--muted);">
+                      {m.project.slug} · {m.project.runtime}
+                    </div>
+                  </div>
                 </button>
+
+                <ActionMenu
+                  label={`Lifecycle actions for ${m.project.name}`}
+                  items={memberMenuItems}
+                  disabled={projBusy}
+                  compact
+                />
+              </div>
+
+              <!-- Internal Stack Address & Warnings -->
+              <div class="space-y-2 min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5 text-[11px] mono-tabular min-w-0">
+                  <button
+                    type="button"
+                    class="rounded px-1.5 py-0.5 border truncate max-w-full transition-colors"
+                    style={copiedAlias === m.project.id
+                      ? 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);'
+                      : 'background-color: var(--bg); border-color: var(--border); color: var(--text);'}
+                    title="Click to copy internal stack address"
+                    onclick={() => copyAddress(m.project.id, internalAddr)}
+                  >
+                    {copiedAlias === m.project.id ? 'Copied!' : internalAddr}
+                  </button>
+                  {#if m.stale_env}
+                    <span
+                      class="rounded px-1.5 py-0.5 text-[10px] font-sans font-medium whitespace-nowrap shrink-0"
+                      style="background-color: var(--warn-bg); color: var(--warn);"
+                      title="Stack or project environment changed since last deploy"
+                    >
+                      Env changed
+                    </span>
+                  {/if}
+                </div>
+
+                {#if m.env_error}
+                  <p class="text-[11px] wrap-anywhere" style="color: var(--err);">
+                    {m.env_error}
+                  </p>
+                {/if}
+              </div>
+
+              <!-- Tile Footer: Status + Commit + Manage -->
+              <div
+                class="pt-3 border-t flex items-center justify-between gap-2 text-xs min-w-0"
+                style="border-color: var(--border-subtle);"
+              >
                 <span
-                  class="inline-flex items-center gap-1.5 text-xs whitespace-nowrap shrink-0"
+                  class="inline-flex items-center gap-1.5 font-medium min-w-0 truncate"
                   style={`color: ${statusDotColor(m.latest_deployment_state)};`}
                 >
                   <span
-                    class="h-1.5 w-1.5 rounded-full shrink-0"
+                    class="h-2 w-2 rounded-full shrink-0"
                     style={`background-color: ${statusDotColor(m.latest_deployment_state)};`}
+                    aria-hidden="true"
                   ></span>
-                  {statusLabel(m.latest_deployment_state)}
+                  <span class="shrink-0">{statusLabel(m.latest_deployment_state)}</span>
+                  {#if m.latest_commit_sha}
+                    <span class="font-normal mono-tabular truncate" style="color: var(--muted);">
+                      · {m.latest_commit_sha}
+                    </span>
+                  {/if}
                 </span>
-                {#if m.stale_env}
-                  <span
-                    class="rounded-full border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0"
-                    style="background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);"
-                    title="Stack or project environment changed since last deploy"
-                  >
-                    Env changed
-                  </span>
-                {/if}
-              </div>
 
-              <div
-                class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs mono-tabular"
-                style="color: var(--muted);"
-              >
-                <span>{m.project.slug}</span>
-                <span aria-hidden="true">·</span>
-                <span>{m.project.runtime}</span>
-                {#if m.project.port}
-                  <span aria-hidden="true">·</span>
-                  <span>127.0.0.1:{m.project.port}</span>
-                {/if}
-                <span aria-hidden="true">·</span>
                 <button
                   type="button"
-                  class="rounded px-1.5 py-0.5 text-[11px] mono-tabular transition-colors hover:underline"
-                  style={copiedAlias === m.project.id
-                    ? 'background-color: var(--ok-bg); color: var(--ok);'
-                    : 'background-color: var(--surface-elevated); color: var(--text);'}
-                  title="Click to copy internal stack address"
-                  onclick={() => copyAddress(m.project.id, internalAddr)}
+                  class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium whitespace-nowrap shrink-0"
+                  onclick={() => onOpenProject(m.project.slug)}
                 >
-                  {copiedAlias === m.project.id ? 'Copied!' : internalAddr}
+                  Manage
                 </button>
-                {#if m.latest_commit_sha}
-                  <span aria-hidden="true">·</span>
-                  <span>{m.latest_commit_sha}</span>
-                {/if}
               </div>
-
-              {#if m.env_error}
-                <p class="text-xs wrap-anywhere pt-0.5" style="color: var(--err);">
-                  {m.env_error}
-                </p>
-              {/if}
             </div>
-          </div>
-
-          <!-- Clean Per-Project Controls (2 quiet buttons + ⋯ lifecycle menu) -->
-          <div class="flex items-center gap-2 shrink-0 self-start sm:self-center">
-            <button
-              type="button"
-              class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium whitespace-nowrap disabled:opacity-60"
-              disabled={projBusy || isStackDeploying}
-              onclick={() => onDeployProject(m.project.slug)}
-            >
-              Deploy
-            </button>
-            <button
-              type="button"
-              class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium whitespace-nowrap"
-              onclick={() => onOpenProject(m.project.slug)}
-            >
-              Manage
-            </button>
-            <ActionMenu
-              label={`Lifecycle actions for ${m.project.name}`}
-              items={memberMenuItems}
-              disabled={projBusy}
-              compact
-            />
-          </div>
+          {/each}
         </div>
-      {/each}
+      </div>
     </div>
   {/if}
 </article>

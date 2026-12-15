@@ -1454,6 +1454,57 @@ export function installDevBreakFetchMock() {
     if (urlStr.includes('/alerts/channels')) {
       return jsonResp(makeAlerts(activeMode));
     }
+    if (urlStr.includes('/domains')) {
+      const domains =
+        activeMode === 'empty'
+          ? []
+          : activeMode === 'worst'
+            ? [
+                {
+                  id: 'dom-worst-1',
+                  project_id: DEMO_PROJECT.id,
+                  domain: 'billing-reconciliation-webhook-ingestor-eu-central-1.northwind-industries-holdings.example.com',
+                  upstream: 'http://127.0.0.1:18080',
+                  ssl_enabled: true,
+                  ssl_mode: 'letsencrypt',
+                  ssl_cert_path: null,
+                  ssl_key_path: null,
+                  force_https: true,
+                  websocket: true,
+                  proxy_buffering: false,
+                  client_max_body_size: '50m',
+                  proxy_read_timeout_secs: 60,
+                  auto_managed: true,
+                  config_path: '/etc/nginx/sites-enabled/northwind.conf',
+                  owner: 'rustops',
+                  state: 'active',
+                  created_at: NOW_ISO,
+                },
+              ]
+            : [
+                {
+                  id: 'dom-selfl8',
+                  project_id: DEMO_PROJECT.id,
+                  domain: 'selfl8.loopy.dev',
+                  upstream: 'http://127.0.0.1:8051',
+                  ssl_enabled: true,
+                  ssl_mode: 'letsencrypt',
+                  ssl_cert_path: null,
+                  ssl_key_path: null,
+                  force_https: true,
+                  websocket: true,
+                  proxy_buffering: false,
+                  client_max_body_size: '25m',
+                  proxy_read_timeout_secs: 60,
+                  auto_managed: true,
+                  config_path: '/etc/nginx/sites-enabled/selfl8.loopy.dev.conf',
+                  owner: 'rustops',
+                  state: 'active',
+                  created_at: NOW_ISO,
+                },
+              ];
+      return jsonResp({ domains });
+    }
 
     return jsonResp({});
   };

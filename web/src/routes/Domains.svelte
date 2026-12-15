@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import ActionMenu, { type ActionMenuItem } from '../lib/ActionMenu.svelte';
   import {
     ApiClientError,
     createDomain,
@@ -484,6 +485,35 @@
       return 'background-color: var(--surface-elevated); color: var(--muted);';
     }
     return 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);';
+  }
+
+  function buildDomainMenu(d: DomainView): ActionMenuItem[] {
+    return [
+      ...(d.ssl_mode !== 'custom'
+        ? [
+            {
+              id: 'ssl',
+              label:
+                issuingDomainId === d.id
+                  ? 'Issuing SSL…'
+                  : d.ssl_mode === 'certbot'
+                    ? 'Renew SSL'
+                    : 'Issue Certbot SSL',
+              disabled: issuingDomainId === d.id,
+              onSelect: () => void handleIssueSsl(d),
+            },
+          ]
+        : []),
+      {
+        id: 'delete',
+        label: 'Delete domain…',
+        tone: 'danger' as const,
+        dividerBefore: d.ssl_mode !== 'custom',
+        onSelect: () => {
+          confirmDeleteId = d.id;
+        },
+      },
+    ];
   }
 
   onMount(() => {
@@ -1001,24 +1031,7 @@
                 </div>
               </div>
 
-              <div class="flex flex-wrap items-center gap-2 pt-1">
-                <button
-                  type="button"
-                  class="btn-secondary flex-1 rounded-lg px-3 py-1.5 text-xs font-medium"
-                  onclick={() => startEditDomain(d)}
-                >
-                  Edit
-                </button>
-                {#if d.ssl_mode !== 'custom'}
-                  <button
-                    type="button"
-                    class="btn-secondary flex-1 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60"
-                    disabled={issuingDomainId === d.id}
-                    onclick={() => handleIssueSsl(d)}
-                  >
-                    {issuingDomainId === d.id ? 'Issuing…' : d.ssl_mode === 'certbot' ? 'Renew SSL' : 'Certbot SSL'}
-                  </button>
-                {/if}
+              <div class="flex items-center justify-end gap-2 pt-1">
                 {#if confirmDeleteId === d.id}
                   <button
                     type="button"
@@ -1027,7 +1040,7 @@
                     disabled={deletingDomainId === d.id}
                     onclick={() => handleDeleteDomain(d)}
                   >
-                    {deletingDomainId === d.id ? 'Removing…' : 'Confirm'}
+                    {deletingDomainId === d.id ? 'Removing…' : 'Confirm Delete'}
                   </button>
                   <button
                     type="button"
@@ -1039,12 +1052,16 @@
                 {:else}
                   <button
                     type="button"
-                    class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium"
-                    style="color: var(--err);"
-                    onclick={() => (confirmDeleteId = d.id)}
+                    class="btn-secondary flex-1 h-7 rounded-md px-3 text-xs font-medium"
+                    onclick={() => startEditDomain(d)}
                   >
-                    Delete
+                    Edit
                   </button>
+                  <ActionMenu
+                    label={`More actions for ${d.domain}`}
+                    items={buildDomainMenu(d)}
+                    compact
+                  />
                 {/if}
               </div>
             </article>
@@ -1129,27 +1146,10 @@
                     </td>
                     <td class="py-3.5 px-4 whitespace-nowrap text-right">
                       <div class="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium"
-                          onclick={() => startEditDomain(d)}
-                        >
-                          Edit
-                        </button>
-                        {#if d.ssl_mode !== 'custom'}
-                          <button
-                            type="button"
-                            class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium disabled:opacity-60"
-                            disabled={issuingDomainId === d.id}
-                            onclick={() => handleIssueSsl(d)}
-                          >
-                            {issuingDomainId === d.id ? 'Issuing…' : d.ssl_mode === 'certbot' ? 'Renew SSL' : 'Certbot SSL'}
-                          </button>
-                        {/if}
                         {#if confirmDeleteId === d.id}
                           <button
                             type="button"
-                            class="rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                            class="h-7 rounded-md border px-2.5 text-xs font-medium disabled:opacity-60"
                             style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
                             disabled={deletingDomainId === d.id}
                             onclick={() => handleDeleteDomain(d)}
@@ -1158,7 +1158,7 @@
                           </button>
                           <button
                             type="button"
-                            class="btn-secondary rounded-md px-2 py-1 text-xs"
+                            class="btn-secondary h-7 rounded-md px-2 text-xs"
                             onclick={() => (confirmDeleteId = null)}
                           >
                             Cancel
@@ -1166,12 +1166,16 @@
                         {:else}
                           <button
                             type="button"
-                            class="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium"
-                            style="color: var(--err);"
-                            onclick={() => (confirmDeleteId = d.id)}
+                            class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
+                            onclick={() => startEditDomain(d)}
                           >
-                            Delete
+                            Edit
                           </button>
+                          <ActionMenu
+                            label={`More actions for ${d.domain}`}
+                            items={buildDomainMenu(d)}
+                            compact
+                          />
                         {/if}
                       </div>
                     </td>

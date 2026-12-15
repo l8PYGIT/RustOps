@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import ActionMenu, { type ActionMenuItem } from '../lib/ActionMenu.svelte';
+  import SlideDrawer from '../lib/SlideDrawer.svelte';
   import {
     ApiClientError,
     adoptService,
@@ -27,8 +29,9 @@
   let errorMessage = $state<string | null>(null);
   let feedback = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
   let busyIds = $state<Record<string, boolean>>({});
+  let searchQuery = $state('');
 
-  let selectedService = $state<ServiceRecordView | null>(null);
+  let selectedServiceId = $state<string | null>(null);
   let logLines = $state<Array<{ stream: string; line: string }>>([]);
   let logSearch = $state('');
   let logsLoading = $state(false);
@@ -37,6 +40,78 @@
 
   let activeController: AbortController | null = null;
   let loadSeq = 0;
+
+  let selectedService = $derived(
+    selectedServiceId ? (services.find((s) => s.id === selectedServiceId) ?? null) : null,
+  );
+
+  let filteredServices = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return services;
+    return services.filter((s) =>
+      [s.name, s.external_id, s.runtime, s.ownership, s.status].join(' ').toLowerCase().includes(q),
+    );
+  });
+
+  function statusDotColor(status: string): string {
+    const normalized = status.toLowerCase();
+    if (normalized.includes('run') || normalized.includes('active') || normalized.includes('up')) {
+      return 'var(--ok)';
+    }
+    if (normalized.includes('fail') || normalized.includes('dead') || normalized.includes('err')) {
+      return 'var(--err)';
+    }
+    if (normalized.includes('start') || normalized.includes('warn') || normalized.includes('degrad')) {
+      return 'var(--warn)';
+    }
+    return 'var(--muted)';
+  }
+
+  function buildServiceMenu(svc: ServiceRecordView): ActionMenuItem[] {
+    const items: ActionMenuItem[] = [
+      {
+        id: 'logs',
+        label: 'Inspect logs & metrics',
+        onSelect: () => void inspectLogsAndMetrics(svc),
+      },
+    ];
+
+    if (svc.ownership === 'discovered') {
+      items.push({
+        id: 'adopt',
+        label: 'Adopt service',
+        dividerBefore: true,
+        disabled: Boolean(busyIds[svc.id]),
+        onSelect: () => void handleAdopt(svc),
+      });
+    } else if (canControl(svc)) {
+      items.push(
+        {
+          id: 'start',
+          label: 'Start',
+          dividerBefore: true,
+          disabled: Boolean(busyIds[svc.id]),
+          onSelect: () => void handleAction(svc, 'start'),
+        },
+        {
+          id: 'restart',
+          label: 'Restart',
+          disabled: Boolean(busyIds[svc.id]),
+          onSelect: () => void handleAction(svc, 'restart'),
+        },
+        {
+          id: 'stop',
+          label: 'Stop',
+          tone: 'danger',
+          dividerBefore: true,
+          disabled: Boolean(busyIds[svc.id]),
+          onSelect: () => void handleAction(svc, 'stop'),
+        },
+      );
+    }
+
+    return items;
+  }
 
   async function loadServices(silent = false) {
     activeController?.abort();
@@ -103,7 +178,7 @@
   }
 
   async function inspectLogsAndMetrics(svc: ServiceRecordView) {
-    selectedService = svc;
+    selectedServiceId = svc.id;
     logsLoading = true;
     logLines = [];
     metricsMem = null;
@@ -157,32 +232,46 @@
       </p>
     </div>
 
-    <button
-      type="button"
-      class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
-      onclick={() => loadServices()}
-      disabled={viewState === 'loading'}
-    >
-      Refresh
-    </button>
+    <div class="flex items-center gap-2">
+      {#if services.length > 0}
+        <input
+          type="search"
+          bind:value={searchQuery}
+          placeholder="Search services…"
+          aria-label="Search host services"
+          class="field-input h-8 w-48 sm:w-56 !py-1 text-xs"
+        />
+      {/if}
+      <button
+        type="button"
+        class="btn-secondary h-8 rounded-md px-3 text-xs font-medium whitespace-nowrap"
+        onclick={() => loadServices()}
+        disabled={viewState === 'loading'}
+      >
+        Refresh
+      </button>
+    </div>
   </header>
 
   {#if feedback}
     <div
       role={feedback.kind === 'err' ? 'alert' : 'status'}
-      class="rounded-md border px-4 py-3 text-sm"
+      class="rounded-xl border px-4 py-3 text-xs flex items-center justify-between gap-3"
       style={feedback.kind === 'ok'
-        ? 'background-color: var(--ok-bg); border-color: var(--ok-border);'
+        ? 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);'
         : 'background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);'}
     >
-      {feedback.text}
+      <span>{feedback.text}</span>
+      <button type="button" class="underline text-xs shrink-0" onclick={() => (feedback = null)}>
+        Dismiss
+      </button>
     </div>
   {/if}
 
   {#if viewState === 'loading'}
     <div class="panel-card p-6 space-y-3 animate-pulse" aria-busy="true" aria-label="Loading services">
       {#each [1, 2, 3] as row (row)}
-        <div class="h-8 rounded" style="background-color: var(--surface-elevated);"></div>
+        <div class="h-9 rounded" style="background-color: var(--surface-elevated);"></div>
       {/each}
     </div>
   {:else if viewState === 'error'}
@@ -202,129 +291,192 @@
     </div>
   {:else}
     <div class="panel-card overflow-hidden">
-      <div class="table-scroll-region" role="region" aria-label="Services table">
-        <table class="w-full text-left border-collapse text-sm">
-          <thead>
-            <tr class="border-b text-xs uppercase tracking-wider" style="color: var(--muted); background-color: var(--surface-elevated);">
-              <th class="py-3 px-4 font-medium">Service</th>
-              <th class="py-3 px-4 font-medium">Runtime</th>
-              <th class="py-3 px-4 font-medium">Ownership</th>
-              <th class="py-3 px-4 font-medium">Status</th>
-              <th class="py-3 px-4 font-medium">Seen</th>
-              <th class="py-3 px-4 font-medium text-right">Controls</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y">
-            {#each services as svc (svc.id)}
-              <tr class="table-row">
-                <td class="py-3 px-4">
-                  <div class="font-medium text-xs">{svc.name}</div>
-                  <div class="mono-tabular text-[11px] wrap-anywhere" style="color: var(--muted);">{svc.external_id}</div>
-                </td>
-                <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs">{svc.runtime}</td>
-                <td class="py-3 px-4 whitespace-nowrap text-xs">{svc.ownership}</td>
-                <td class="py-3 px-4 whitespace-nowrap text-xs">{svc.status}</td>
-                <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs" style="color: var(--muted);">
-                  {formatTimestamp(svc.last_seen_at)}
-                </td>
-                <td class="py-3 px-4 whitespace-nowrap text-right">
-                  <div class="inline-flex items-center gap-1.5">
-                    {#if svc.ownership === 'discovered'}
-                      <button
-                        type="button"
-                        class="btn-primary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
-                        disabled={Boolean(busyIds[svc.id])}
-                        onclick={() => handleAdopt(svc)}
-                      >
-                        Adopt
-                      </button>
-                    {:else if canControl(svc)}
-                      <button
-                        type="button"
-                        class="btn-secondary rounded px-2 py-1 text-xs font-medium disabled:opacity-60"
-                        disabled={Boolean(busyIds[svc.id])}
-                        onclick={() => handleAction(svc, 'start')}
-                      >
-                        Start
-                      </button>
-                      <button
-                        type="button"
-                        class="btn-secondary rounded px-2 py-1 text-xs font-medium disabled:opacity-60"
-                        disabled={Boolean(busyIds[svc.id])}
-                        onclick={() => handleAction(svc, 'stop')}
-                      >
-                        Stop
-                      </button>
-                      <button
-                        type="button"
-                        class="btn-secondary rounded px-2 py-1 text-xs font-medium disabled:opacity-60"
-                        disabled={Boolean(busyIds[svc.id])}
-                        onclick={() => handleAction(svc, 'restart')}
-                      >
-                        Restart
-                      </button>
-                    {/if}
+      {#if filteredServices.length === 0}
+        <div class="p-8 text-center space-y-2 text-xs">
+          <div class="font-medium">No services match "{searchQuery}"</div>
+          <button
+            type="button"
+            class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
+            onclick={() => (searchQuery = '')}
+          >
+            Clear search
+          </button>
+        </div>
+      {:else}
+        <div class="table-scroll-region" role="region" aria-label="Services table">
+          <table class="w-full text-left border-collapse text-sm">
+            <thead>
+              <tr class="border-b text-[11px] uppercase tracking-wider" style="color: var(--muted); background-color: var(--surface-elevated);">
+                <th class="py-2.5 px-4 font-medium">Service</th>
+                <th class="py-2.5 px-4 font-medium">Runtime</th>
+                <th class="py-2.5 px-4 font-medium">Ownership</th>
+                <th class="py-2.5 px-4 font-medium">Status</th>
+                <th class="py-2.5 px-4 font-medium">Seen</th>
+                <th class="py-2.5 px-4 font-medium text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y">
+              {#each filteredServices as svc (svc.id)}
+                <tr class="table-row">
+                  <td class="py-3 px-4">
                     <button
                       type="button"
-                      class="btn-secondary rounded px-2 py-1 text-xs font-medium"
+                      class="text-left group min-w-0"
                       onclick={() => inspectLogsAndMetrics(svc)}
                     >
-                      Logs
+                      <div class="font-medium text-xs group-hover:underline">{svc.name}</div>
+                      <div class="mono-tabular text-[11px] wrap-anywhere" style="color: var(--muted);">
+                        {svc.external_id}
+                      </div>
                     </button>
-                  </div>
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
+                  </td>
+                  <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs">{svc.runtime}</td>
+                  <td class="py-3 px-4 whitespace-nowrap text-xs capitalize">{svc.ownership}</td>
+                  <td class="py-3 px-4 whitespace-nowrap text-xs">
+                    <span class="inline-flex items-center gap-1.5 capitalize">
+                      <span
+                        class="h-2 w-2 rounded-full shrink-0"
+                        style={`background-color: ${statusDotColor(svc.status)};`}
+                        aria-hidden="true"
+                      ></span>
+                      {svc.status}
+                    </span>
+                  </td>
+                  <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs" style="color: var(--muted);">
+                    {formatTimestamp(svc.last_seen_at)}
+                  </td>
+                  <td class="py-3 px-4 whitespace-nowrap text-right">
+                    <div class="inline-flex items-center gap-1.5">
+                      {#if svc.ownership === 'discovered'}
+                        <button
+                          type="button"
+                          class="btn-primary h-7 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
+                          disabled={Boolean(busyIds[svc.id])}
+                          onclick={() => handleAdopt(svc)}
+                        >
+                          Adopt
+                        </button>
+                      {:else}
+                        <button
+                          type="button"
+                          class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
+                          onclick={() => inspectLogsAndMetrics(svc)}
+                        >
+                          Logs
+                        </button>
+                      {/if}
+                      <ActionMenu
+                        label={`Actions for ${svc.name}`}
+                        items={buildServiceMenu(svc)}
+                        disabled={Boolean(busyIds[svc.id])}
+                        compact
+                      />
+                    </div>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    </div>
+  {/if}
+</section>
+
+<!-- Railway Slide-Over Service Inspector & Logs Drawer -->
+<SlideDrawer
+  open={Boolean(selectedService)}
+  onClose={() => (selectedServiceId = null)}
+  title={selectedService?.name ?? ''}
+  subtitle={selectedService?.external_id ?? null}
+  statusColor={selectedService ? statusDotColor(selectedService.status) : null}
+  badge={selectedService?.runtime ?? null}
+  ariaLabel={selectedService ? `Logs and controls for ${selectedService.name}` : 'Service details'}
+>
+  {#snippet headerActions()}
+    {#if selectedService}
+      <button
+        type="button"
+        class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
+        onclick={() => selectedService && inspectLogsAndMetrics(selectedService)}
+      >
+        Reload
+      </button>
+    {/if}
+  {/snippet}
+
+  {#if selectedService}
+    <div class="grid grid-cols-2 gap-3">
+      <div class="rounded-xl border p-3.5" style="background-color: var(--bg); border-color: var(--border);">
+        <div class="text-[11px]" style="color: var(--muted);">Memory</div>
+        <div class="text-base font-semibold mono-tabular mt-1">
+          {metricsMem !== null ? formatBytes(metricsMem) : '—'}
+        </div>
+      </div>
+      <div class="rounded-xl border p-3.5" style="background-color: var(--bg); border-color: var(--border);">
+        <div class="text-[11px]" style="color: var(--muted);">PIDs</div>
+        <div class="text-base font-semibold mono-tabular mt-1">
+          {metricsPids ?? '—'}
+        </div>
       </div>
     </div>
 
-    {#if selectedService}
-      <div class="panel-card p-5 space-y-3">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 class="text-sm font-semibold">Redacted Logs · {selectedService.name}</h2>
-            <div class="text-xs mono-tabular mt-0.5" style="color: var(--muted);">
-              Memory: {metricsMem !== null ? formatBytes(metricsMem) : '—'} · PIDs: {metricsPids ?? '—'}
-            </div>
-          </div>
-          <div class="flex items-center gap-2">
-            <input
-              type="search"
-              bind:value={logSearch}
-              placeholder="Filter log lines…"
-              class="rounded-md border px-2.5 py-1 text-xs"
-              style="background-color: var(--bg); color: var(--text);"
-            />
-            <button
-              type="button"
-              class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
-              onclick={() => selectedService && inspectLogsAndMetrics(selectedService)}
-            >
-              Reload
-            </button>
-            <button
-              type="button"
-              class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
-              onclick={() => (selectedService = null)}
-            >
-              Close
-            </button>
-          </div>
-        </div>
-
-        {#if logsLoading}
-          <div class="text-xs" style="color: var(--muted);">Loading bounded logs…</div>
-        {:else if filteredLogs().length === 0}
-          <div class="text-xs" style="color: var(--muted);">No matching log lines.</div>
-        {:else}
-          <pre
-            class="mono-tabular text-xs rounded-md border p-3 max-h-80 overflow-auto whitespace-pre-wrap wrap-anywhere"
-            style="background-color: var(--bg);"
-          >{filteredLogs().map((l) => `[${l.stream}] ${l.line}`).join('\n')}</pre>
-        {/if}
+    {#if canControl(selectedService)}
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="btn-primary h-8 rounded-lg px-3 text-xs font-medium disabled:opacity-50"
+          disabled={Boolean(busyIds[selectedService.id])}
+          onclick={() => selectedService && handleAction(selectedService, 'restart')}
+        >
+          Restart
+        </button>
+        <button
+          type="button"
+          class="btn-secondary h-8 rounded-lg px-3 text-xs font-medium disabled:opacity-50"
+          disabled={Boolean(busyIds[selectedService.id])}
+          onclick={() => selectedService && handleAction(selectedService, 'start')}
+        >
+          Start
+        </button>
+        <button
+          type="button"
+          class="btn-secondary h-8 rounded-lg px-3 text-xs font-medium ml-auto disabled:opacity-50"
+          style="border-color: var(--err-border); color: var(--err);"
+          disabled={Boolean(busyIds[selectedService.id])}
+          onclick={() => selectedService && handleAction(selectedService, 'stop')}
+        >
+          Stop
+        </button>
       </div>
     {/if}
+
+    <div class="space-y-2">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-[11px] font-medium" style="color: var(--muted);">Redacted Logs</span>
+        <input
+          type="search"
+          bind:value={logSearch}
+          placeholder="Filter log lines…"
+          class="field-input h-7 w-44 !py-0.5 text-xs"
+        />
+      </div>
+
+      {#if logsLoading}
+        <div class="text-xs py-4" style="color: var(--muted);">Loading bounded logs…</div>
+      {:else if filteredLogs().length === 0}
+        <div
+          class="rounded-xl border p-4 text-xs"
+          style="background-color: var(--bg); border-color: var(--border); color: var(--muted);"
+        >
+          No matching log lines.
+        </div>
+      {:else}
+        <pre
+          class="mono-tabular text-[11px] leading-relaxed rounded-xl border p-3.5 max-h-[60vh] overflow-auto whitespace-pre-wrap wrap-anywhere"
+          style="background-color: var(--bg); border-color: var(--border);"
+        >{filteredLogs().map((l) => `[${l.stream}] ${l.line}`).join('\n')}</pre>
+      {/if}
+    </div>
   {/if}
-</section>
+</SlideDrawer>

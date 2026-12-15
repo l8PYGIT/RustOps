@@ -9,8 +9,10 @@
     getProjectRuntimeServices,
     inspectProjectService,
     isAbortError,
+    listDomains,
     previewProjectEffectiveConfig,
     runProjectServiceAction,
+    type DomainView,
     type EffectiveConfigPreview,
     type ProjectRuntimeService,
     type ProjectRuntimeSnapshot,
@@ -27,6 +29,12 @@
     onFeedback?: (kind: 'ok' | 'err', text: string) => void;
   }
 
+  interface BoardPrefs {
+    order: string[];
+    serviceNotes: Record<string, string>;
+    boardNote: string;
+  }
+
   let { project, onOpenLogsForService, onFeedback }: Props = $props();
 
   type ViewState = 'loading' | 'error' | 'empty' | 'synced';
@@ -34,6 +42,7 @@
 
   let viewState = $state<ViewState>('loading');
   let snapshot = $state<ProjectRuntimeSnapshot | null>(null);
+  let allDomains = $state<DomainView[]>([]);
   let errorMessage = $state<string | null>(null);
   let busyKey = $state<string | null>(null);
   let refreshing = $state(false);
@@ -45,17 +54,192 @@
   let selectedServiceKey = $state<string | null>(null);
   let drawerTab = $state<DrawerTab>('runtime');
 
-  let totalPages = $derived(
-    snapshot ? Math.max(1, Math.ceil(snapshot.services.length / PAGE_SIZE)) : 1,
-  );
+  // Board search, drag-and-drop order, and notes (persisted per project in localStorage)
+  let searchQuery = $state('');
+  let customOrder = $state<string[]>([]);
+  let serviceNotes = $state<Record<string, string>>({});
+  let boardNote = $state('');
+  let showBoardNote = $state(false);
+  let draggedServiceName = $state<string | null>(null);
+  let dragOverServiceName = $state<string | null>(null);
+
+  function boardStorageKey(slug: string): string {
+    return `rustops:runtime-board:v1:${slug}`;
+  }
+
+  function loadBoardPrefs(slug: string) {
+    try {
+      const raw = localStorage.getItem(boardStorageKey(slug));
+      if (!raw) {
+        customOrder = [];
+        serviceNotes = {};
+        boardNote = '';
+        showBoardNote = false;
+        return;
+      }
+      const parsed = JSON.parse(raw) as Partial<BoardPrefs>;
+      customOrder = Array.isArray(parsed.order)
+        ? parsed.order.filter((x): x is string => typeof x === 'string')
+        : [];
+      serviceNotes =
+        parsed.serviceNotes && typeof parsed.serviceNotes === 'object' ? parsed.serviceNotes : {};
+      boardNote = typeof parsed.boardNote === 'string' ? parsed.boardNote : '';
+      showBoardNote = boardNote.trim().length > 0;
+    } catch {
+      customOrder = [];
+      serviceNotes = {};
+      boardNote = '';
+      showBoardNote = false;
+    }
+  }
+
+  function persistBoardPrefs() {
+    try {
+      const payload: BoardPrefs = {
+        order: customOrder,
+        serviceNotes,
+        boardNote,
+      };
+      localStorage.setItem(boardStorageKey(project.slug), JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota/privacy failures
+    }
+  }
+
+  function setServiceNote(serviceName: string, value: string) {
+    const next = { ...serviceNotes };
+    if (value.trim().length === 0) {
+      delete next[serviceName];
+    } else {
+      next[serviceName] = value;
+    }
+    serviceNotes = next;
+    persistBoardPrefs();
+  }
+
+  function updateBoardNote(value: string) {
+    boardNote = value;
+    persistBoardPrefs();
+  }
+
+  function extractPortFromUpstream(upstream: string): number | null {
+    const match = upstream.match(/:(\d+)(?:\/|$)/);
+    if (!match) return null;
+    const port = Number.parseInt(match[1], 10);
+    return Number.isFinite(port) ? port : null;
+  }
+
+  function domainsForService(svc: ProjectRuntimeService): DomainView[] {
+    if (allDomains.length === 0) return [];
+    const hostPorts = new Set(
+      svc.ports.map((p) => p.host_port).filter((p): p is number => typeof p === 'number'),
+    );
+    const matched: DomainView[] = [];
+    const seen = new Set<string>();
+
+    for (const d of allDomains) {
+      const upstreamPort = extractPortFromUpstream(d.upstream);
+      const portMatch = upstreamPort !== null && hostPorts.has(upstreamPort);
+      const projectPrimaryMatch =
+        svc.is_primary && d.project_id !== null && d.project_id === project.id;
+      const upstreamHostMatch =
+        d.upstream.toLowerCase().includes(`://${svc.service_name.toLowerCase()}:`) ||
+        d.upstream.toLowerCase().includes(`://${svc.service_name.toLowerCase()}/`);
+
+      if ((portMatch || projectPrimaryMatch || upstreamHostMatch) && !seen.has(d.id)) {
+        seen.add(d.id);
+        matched.push(d);
+      }
+    }
+    return matched;
+  }
+
+  function internalAddressesForService(svc: ProjectRuntimeService): string[] {
+    const addrs: string[] = [];
+    const pushUnique = (addr: string) => {
+      if (addr && !addrs.includes(addr)) addrs.push(addr);
+    };
+
+    const containerPorts = svc.ports.map((p) => p.container_port);
+    if (containerPorts.length > 0) {
+      for (const cport of containerPorts) {
+        pushUnique(`${svc.service_name}:${cport}`);
+        if (svc.is_primary && project.network_alias && project.network_alias !== svc.service_name) {
+          pushUnique(`${project.network_alias}:${cport}`);
+        }
+      }
+    } else if (svc.is_primary && project.port) {
+      pushUnique(`${svc.service_name}:${project.port}`);
+      if (project.network_alias && project.network_alias !== svc.service_name) {
+        pushUnique(`${project.network_alias}:${project.port}`);
+      }
+    } else if (svc.is_redis) {
+      const socketVol = svc.volumes.find((v) => v.destination.includes('/run/'));
+      if (socketVol) {
+        pushUnique(`unix://${socketVol.destination}`);
+      }
+      pushUnique(`${svc.service_name}:6379`);
+    } else if (svc.networks.length > 0) {
+      pushUnique(svc.service_name);
+    }
+
+    for (const p of svc.ports) {
+      if (p.host_port) {
+        pushUnique(`${p.host_ip ?? '127.0.0.1'}:${p.host_port}`);
+      }
+    }
+
+    return addrs;
+  }
+
+  let orderedServices = $derived.by(() => {
+    const list = snapshot?.services ?? [];
+    if (customOrder.length === 0) return list;
+    const rank = new Map<string, number>();
+    customOrder.forEach((name, idx) => rank.set(name, idx));
+    return [...list].sort((a, b) => {
+      const ra = rank.get(a.service_name);
+      const rb = rank.get(b.service_name);
+      if (ra !== undefined && rb !== undefined) return ra - rb;
+      if (ra !== undefined) return -1;
+      if (rb !== undefined) return 1;
+      return 0;
+    });
+  });
+
+  let filteredServices = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return orderedServices;
+    return orderedServices.filter((svc) => {
+      const domains = domainsForService(svc).map((d) => d.domain);
+      const internals = internalAddressesForService(svc);
+      const note = serviceNotes[svc.service_name] ?? '';
+      const haystack = [
+        svc.service_name,
+        svc.container_name ?? '',
+        svc.image ?? '',
+        svc.state,
+        ...domains,
+        ...internals,
+        ...svc.networks,
+        ...svc.volumes.map((v) => `${v.source} ${v.destination}`),
+        note,
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  });
+
+  let totalPages = $derived(Math.max(1, Math.ceil(filteredServices.length / PAGE_SIZE)));
   let visibleServices = $derived(
-    snapshot
-      ? snapshot.services.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE)
-      : [],
+    filteredServices.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
   );
   let onlineCount = $derived(
     snapshot ? snapshot.services.filter((s) => s.state === 'running').length : 0,
   );
+  let isSearchActive = $derived(searchQuery.trim().length > 0);
+  let hasCustomOrder = $derived(customOrder.length > 0);
 
   function serviceKey(svc: ProjectRuntimeService): string {
     return `${svc.service_name}:${svc.container_id ?? 'missing'}`;
@@ -66,6 +250,66 @@
       ? (snapshot.services.find((s) => serviceKey(s) === selectedServiceKey) ?? null)
       : null,
   );
+
+  // Drag-and-drop & keyboard reorder helpers
+  function reorderServices(fromName: string, toName: string) {
+    if (fromName === toName || !snapshot) return;
+    const base = orderedServices.map((s) => s.service_name);
+    const fromIdx = base.indexOf(fromName);
+    const toIdx = base.indexOf(toName);
+    if (fromIdx < 0 || toIdx < 0) return;
+    base.splice(fromIdx, 1);
+    base.splice(toIdx, 0, fromName);
+    customOrder = base;
+    persistBoardPrefs();
+  }
+
+  function nudgeServiceOrder(serviceName: string, delta: -1 | 1) {
+    const base = orderedServices.map((s) => s.service_name);
+    const idx = base.indexOf(serviceName);
+    const nextIdx = idx + delta;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= base.length) return;
+    reorderServices(serviceName, base[nextIdx]);
+  }
+
+  function resetCustomOrder() {
+    customOrder = [];
+    persistBoardPrefs();
+  }
+
+  function handleTileDragStart(e: DragEvent, serviceName: string) {
+    if (isSearchActive) {
+      e.preventDefault();
+      return;
+    }
+    draggedServiceName = serviceName;
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', serviceName);
+    }
+  }
+
+  function handleTileDragOver(e: DragEvent, serviceName: string) {
+    if (!draggedServiceName || draggedServiceName === serviceName || isSearchActive) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    dragOverServiceName = serviceName;
+  }
+
+  function handleTileDrop(e: DragEvent, targetName: string) {
+    e.preventDefault();
+    const source = draggedServiceName || e.dataTransfer?.getData('text/plain') || null;
+    if (source && source !== targetName) {
+      reorderServices(source, targetName);
+    }
+    draggedServiceName = null;
+    dragOverServiceName = null;
+  }
+
+  function handleTileDragEnd() {
+    draggedServiceName = null;
+    dragOverServiceName = null;
+  }
 
   // Inspect modal state (native <dialog>)
   let inspectDialog = $state<HTMLDialogElement | null>(null);
@@ -195,6 +439,7 @@
 
   function buildTileMenu(svc: ProjectRuntimeService): ActionMenuItem[] {
     const stopped = isServiceStopped(svc);
+    const idx = orderedServices.findIndex((s) => s.service_name === svc.service_name);
     const items: ActionMenuItem[] = [
       {
         id: 'logs',
@@ -219,6 +464,24 @@
         onSelect: () => openMetrics(svc),
       },
     ];
+
+    if (orderedServices.length > 1 && !isSearchActive) {
+      items.push(
+        {
+          id: 'move-prev',
+          label: 'Move earlier',
+          dividerBefore: true,
+          disabled: idx <= 0,
+          onSelect: () => nudgeServiceOrder(svc.service_name, -1),
+        },
+        {
+          id: 'move-next',
+          label: 'Move later',
+          disabled: idx < 0 || idx >= orderedServices.length - 1,
+          onSelect: () => nudgeServiceOrder(svc.service_name, 1),
+        },
+      );
+    }
 
     if (svc.origin !== 'rustops_managed') {
       items.push(
@@ -270,9 +533,13 @@
     }
 
     try {
-      const snap = await getProjectRuntimeServices(project.slug, true, ctrl.signal);
+      const [snap, domainsRes] = await Promise.all([
+        getProjectRuntimeServices(project.slug, true, ctrl.signal),
+        listDomains(ctrl.signal).catch(() => ({ domains: [] as DomainView[] })),
+      ]);
       if (ctrl.signal.aborted) return;
       snapshot = snap;
+      allDomains = Array.isArray(domainsRes?.domains) ? domainsRes.domains : [];
       if (!silent) {
         currentPage = 1;
       }
@@ -346,11 +613,19 @@
   }
 
   $effect(() => {
-    const _slug = project.slug;
-    if (_slug) {
+    const slug = project.slug;
+    if (slug) {
       selectedServiceKey = null;
+      searchQuery = '';
+      loadBoardPrefs(slug);
       void loadServices(false);
     }
+  });
+
+  $effect(() => {
+    const _q = searchQuery;
+    void _q;
+    currentPage = 1;
   });
 
   onMount(() => {
@@ -376,8 +651,8 @@
         {/if}
       </div>
       <p class="text-xs" style="color: var(--muted);">
-        Isolated per-service controls (<span class="mono-tabular">--no-deps</span>) across Compose,
-        <span class="mono-tabular">rustops.toml</span>, and managed sidecars.
+        Isolated per-service controls (<span class="mono-tabular">--no-deps</span>). Drag tiles to
+        arrange the board or click any tile to inspect endpoints, mounts, and actions.
       </p>
     </div>
 
@@ -445,10 +720,11 @@
   {:else}
     <!-- Railway-style Dot-Grid Service Canvas -->
     <div class="rw-canvas p-4 sm:p-6 space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+      <!-- Canvas Toolbar: Branch status + Search + Board Notes + Reset Order -->
+      <div class="flex flex-wrap items-center justify-between gap-2.5 text-xs">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           <span
-            class="inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap"
+            class="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium whitespace-nowrap"
             style="background-color: var(--surface); border-color: var(--border); color: var(--text);"
           >
             <span
@@ -458,164 +734,343 @@
             ></span>
             {project.branch || 'runtime'}
           </span>
-          <span class="text-[11px]" style="color: var(--muted);">
-            Select a service tile to inspect mounts, metrics, and actions
+
+          <span class="text-[11px] mono-tabular whitespace-nowrap" style="color: var(--muted);">
+            {formatCount(onlineCount)}/{formatCount(snapshot.services.length)} online
           </span>
-        </div>
 
-        <span class="text-[11px] mono-tabular whitespace-nowrap" style="color: var(--muted);">
-          {formatCount(onlineCount)}/{formatCount(snapshot.services.length)} online
-        </span>
-      </div>
-
-      <div class="rw-grid">
-        {#each visibleServices as svc (serviceKey(svc))}
-          {@const key = serviceKey(svc)}
-          {@const isSelected = selectedServiceKey === key}
-          {@const pct = memPercent(svc)}
-          {@const hasAttention = Boolean(svc.last_failure_reason || svc.drift_reasons.length > 0 || svc.oom_killed)}
-
-          <article
-            class="rw-tile p-4 flex flex-col justify-between gap-4 min-w-0"
-            data-selected={isSelected ? 'true' : 'false'}
-          >
-            <!-- Tile Header: Icon + Name + Short Image + Overflow Menu -->
-            <div class="flex items-start justify-between gap-2 min-w-0">
-              <button
-                type="button"
-                class="flex items-center gap-3 min-w-0 flex-1 text-left"
-                onclick={() => selectTile(svc)}
-              >
-                <span
-                  class="h-9 w-9 rounded-lg border inline-flex items-center justify-center shrink-0"
-                  style={svc.is_primary
-                    ? 'background-color: var(--accent-soft); border-color: var(--accent-border); color: var(--accent);'
-                    : svc.is_redis
-                      ? 'background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);'
-                      : 'background-color: var(--surface-elevated); border-color: var(--border); color: var(--muted);'}
-                  aria-hidden="true"
-                >
-                  {#if svc.is_redis}
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                      <ellipse cx="12" cy="5" rx="9" ry="3" />
-                      <path d="M3 5v14a9 3 0 0 0 18 0V5" />
-                      <path d="M3 12a9 3 0 0 0 18 0" />
-                    </svg>
-                  {:else if svc.is_primary}
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                      <rect x="3" y="4" width="18" height="16" rx="3" />
-                      <path d="M8 10l2.5 2-2.5 2" />
-                      <path d="M13 14h3" />
-                    </svg>
-                  {:else}
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                      <circle cx="12" cy="12" r="3" />
-                      <path d="M12 2v3m0 14v3M4.93 4.93l2.12 2.12m9.9 9.9 2.12 2.12M2 12h3m14 0h3M4.93 19.07l2.12-2.12m9.9-9.9 2.12-2.12" />
-                    </svg>
-                  {/if}
-                </span>
-
-                <div class="min-w-0 flex-1">
-                  <div
-                    class="text-sm font-semibold mono-tabular truncate"
-                    title={svc.service_name}
-                  >
-                    {svc.service_name}
-                  </div>
-                  <div
-                    class="text-[11px] mono-tabular truncate"
-                    style="color: var(--muted);"
-                    title={svc.image ?? undefined}
-                  >
-                    {shortImageLabel(svc.image)}
-                  </div>
-                </div>
-              </button>
-
-              <ActionMenu
-                label={`Actions for ${svc.service_name}`}
-                items={buildTileMenu(svc)}
-                disabled={busyKey !== null}
-                compact
-              />
-            </div>
-
-            <!-- Tile Metadata & Railway Status Footer -->
+          {#if hasCustomOrder}
             <button
               type="button"
-              class="text-left space-y-2.5 min-w-0 w-full"
-              onclick={() => selectTile(svc)}
+              class="rounded-md border px-2 py-0.5 text-[11px] font-medium btn-secondary"
+              onclick={resetCustomOrder}
             >
-              <div
-                class="flex flex-wrap items-center gap-1.5 text-[11px] mono-tabular min-w-0"
-                style="color: var(--muted);"
-              >
-                {#if svc.ports.length > 0 && svc.ports[0].host_port}
-                  <span
-                    class="rounded px-1.5 py-0.5 border whitespace-nowrap shrink-0"
-                    style="background-color: var(--bg); border-color: var(--border);"
-                  >
-                    :{svc.ports[0].host_port}
-                  </span>
-                {:else}
-                  <span
-                    class="rounded px-1.5 py-0.5 border whitespace-nowrap shrink-0"
-                    style="background-color: var(--bg); border-color: var(--border);"
-                  >
-                    {serviceKindLabel(svc)}
-                  </span>
-                {/if}
-
-                {#if svc.depends_on.length > 0}
-                  <span class="truncate max-w-[11rem]" title={`Depends on: ${svc.depends_on.join(', ')}`}>
-                    → {svc.depends_on.join(', ')}
-                  </span>
-                {:else if svc.volumes.length > 0}
-                  <span class="whitespace-nowrap">
-                    {formatCount(svc.volumes.length)} {svc.volumes.length === 1 ? 'vol' : 'vols'}
-                  </span>
-                {/if}
-
-                {#if hasAttention}
-                  <span
-                    class="rounded px-1.5 py-0.5 text-[10px] font-sans font-medium whitespace-nowrap shrink-0"
-                    style="background-color: var(--warn-bg); color: var(--warn);"
-                  >
-                    {svc.oom_killed ? 'OOM' : 'Attention'}
-                  </span>
-                {/if}
-              </div>
-
-              <div
-                class="pt-3 border-t flex items-center justify-between gap-2 text-xs min-w-0"
-                style="border-color: var(--border-subtle);"
-              >
-                <span
-                  class="inline-flex items-center gap-1.5 font-medium capitalize min-w-0 truncate"
-                  style={stateTextStyle(svc.state)}
-                >
-                  <span
-                    class="h-2 w-2 rounded-full shrink-0"
-                    style={`background-color: ${stateDotColor(svc.state)};`}
-                    aria-hidden="true"
-                  ></span>
-                  <span class="shrink-0">{svc.state === 'running' ? 'Online' : svc.state}</span>
-                  <span class="font-normal mono-tabular truncate" style="color: var(--muted);">
-                    · {formatUptime(svc.uptime_secs)}
-                  </span>
-                </span>
-
-                <span
-                  class="text-[11px] mono-tabular whitespace-nowrap shrink-0"
-                  style={pct !== null && pct >= 85 ? 'color: var(--err);' : 'color: var(--muted);'}
-                >
-                  {svc.stats.memory_bytes !== null ? formatBytes(svc.stats.memory_bytes) : '—'}
-                </span>
-              </div>
+              Reset order
             </button>
-          </article>
-        {/each}
+          {/if}
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 flex-1 sm:flex-initial justify-end min-w-0">
+          <div class="relative flex-1 sm:w-64 min-w-[11rem]">
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
+              style="color: var(--muted);"
+              aria-hidden="true"
+            >
+              <circle cx="7" cy="7" r="4.5" />
+              <path d="M10.5 10.5L14 14" />
+            </svg>
+            <input
+              type="text"
+              role="searchbox"
+              bind:value={searchQuery}
+              placeholder="Search services, domains, notes…"
+              aria-label="Search runtime services"
+              class="field-input h-8 !py-1 !pl-8 !pr-7 text-xs"
+            />
+            {#if searchQuery}
+              <button
+                type="button"
+                class="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] px-1 rounded"
+                style="color: var(--muted);"
+                aria-label="Clear search"
+                onclick={() => (searchQuery = '')}
+              >
+                ✕
+              </button>
+            {/if}
+          </div>
+
+          <button
+            type="button"
+            class="btn-secondary h-8 rounded-md px-2.5 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+            aria-expanded={showBoardNote}
+            onclick={() => (showBoardNote = !showBoardNote)}
+          >
+            <span>Board note</span>
+            {#if boardNote.trim().length > 0}
+              <span
+                class="h-1.5 w-1.5 rounded-full shrink-0"
+                style="background-color: var(--accent);"
+                aria-hidden="true"
+              ></span>
+            {/if}
+          </button>
+        </div>
       </div>
+
+      <!-- Optional Collapsible Project Board Note -->
+      {#if showBoardNote}
+        <div
+          class="rounded-xl border p-3 space-y-1.5"
+          style="background-color: var(--surface); border-color: var(--border);"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <label
+              for="runtime-board-note"
+              class="text-[11px] font-medium"
+              style="color: var(--muted);"
+            >
+              Project board note (saved locally in this browser)
+            </label>
+            <button
+              type="button"
+              class="text-[11px]"
+              style="color: var(--muted);"
+              onclick={() => (showBoardNote = false)}
+            >
+              Hide
+            </button>
+          </div>
+          <textarea
+            id="runtime-board-note"
+            rows="2"
+            value={boardNote}
+            oninput={(e) => updateBoardNote((e.currentTarget as HTMLTextAreaElement).value)}
+            placeholder="Jot down deployment order notes, internal endpoints, or troubleshooting reminders…"
+            class="field-input text-xs resize-y min-h-[2.75rem]"
+          ></textarea>
+        </div>
+      {/if}
+
+      {#if visibleServices.length === 0}
+        <div
+          class="rounded-xl border p-8 text-center space-y-2"
+          style="background-color: var(--surface); border-color: var(--border);"
+        >
+          <div class="text-xs font-medium">No services match "{searchQuery}"</div>
+          <button
+            type="button"
+            class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
+            onclick={() => (searchQuery = '')}
+          >
+            Clear search
+          </button>
+        </div>
+      {:else}
+        <div class="rw-grid">
+          {#each visibleServices as svc (serviceKey(svc))}
+            {@const key = serviceKey(svc)}
+            {@const isSelected = selectedServiceKey === key}
+            {@const isDragOver = dragOverServiceName === svc.service_name}
+            {@const isDragging = draggedServiceName === svc.service_name}
+            {@const pct = memPercent(svc)}
+            {@const svcDomains = domainsForService(svc)}
+            {@const internalAddrs = internalAddressesForService(svc)}
+            {@const noteText = serviceNotes[svc.service_name] ?? ''}
+            {@const hasAttention = Boolean(
+              svc.last_failure_reason || svc.drift_reasons.length > 0 || svc.oom_killed,
+            )}
+
+            <article
+              draggable={!isSearchActive}
+              ondragstart={(e) => handleTileDragStart(e, svc.service_name)}
+              ondragover={(e) => handleTileDragOver(e, svc.service_name)}
+              ondragleave={() => {
+                if (dragOverServiceName === svc.service_name) dragOverServiceName = null;
+              }}
+              ondrop={(e) => handleTileDrop(e, svc.service_name)}
+              ondragend={handleTileDragEnd}
+              class="rw-tile p-4 flex flex-col justify-between gap-3.5 min-w-0"
+              class:opacity-55={isDragging}
+              data-selected={isSelected ? 'true' : 'false'}
+              style={isDragOver
+                ? 'border-color: var(--accent); background-color: var(--accent-soft);'
+                : ''}
+            >
+              <!-- Tile Header: Drag Grip + Icon + Name + Short Image + Overflow Menu -->
+              <div class="flex items-start justify-between gap-2 min-w-0">
+                <button
+                  type="button"
+                  class="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+                  onclick={() => selectTile(svc)}
+                >
+                  {#if !isSearchActive}
+                    <span
+                      class="shrink-0 opacity-35 hover:opacity-80 cursor-grab active:cursor-grabbing"
+                      title="Drag tile to reorder"
+                      aria-hidden="true"
+                    >
+                      <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
+                        <circle cx="2.5" cy="2.5" r="1.1" />
+                        <circle cx="7.5" cy="2.5" r="1.1" />
+                        <circle cx="2.5" cy="7" r="1.1" />
+                        <circle cx="7.5" cy="7" r="1.1" />
+                        <circle cx="2.5" cy="11.5" r="1.1" />
+                        <circle cx="7.5" cy="11.5" r="1.1" />
+                      </svg>
+                    </span>
+                  {/if}
+
+                  <span
+                    class="h-9 w-9 rounded-lg border inline-flex items-center justify-center shrink-0"
+                    style={svc.is_primary
+                      ? 'background-color: var(--accent-soft); border-color: var(--accent-border); color: var(--accent);'
+                      : svc.is_redis
+                        ? 'background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);'
+                        : 'background-color: var(--surface-elevated); border-color: var(--border); color: var(--muted);'}
+                    aria-hidden="true"
+                  >
+                    {#if svc.is_redis}
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <ellipse cx="12" cy="5" rx="9" ry="3" />
+                        <path d="M3 5v14a9 3 0 0 0 18 0V5" />
+                        <path d="M3 12a9 3 0 0 0 18 0" />
+                      </svg>
+                    {:else if svc.is_primary}
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="4" width="18" height="16" rx="3" />
+                        <path d="M8 10l2.5 2-2.5 2" />
+                        <path d="M13 14h3" />
+                      </svg>
+                    {:else}
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="3" />
+                        <path d="M12 2v3m0 14v3M4.93 4.93l2.12 2.12m9.9 9.9 2.12 2.12M2 12h3m14 0h3M4.93 19.07l2.12-2.12m9.9-9.9 2.12-2.12" />
+                      </svg>
+                    {/if}
+                  </span>
+
+                  <div class="min-w-0 flex-1">
+                    <div
+                      class="text-sm font-semibold mono-tabular truncate"
+                      title={svc.service_name}
+                    >
+                      {svc.service_name}
+                    </div>
+                    <div
+                      class="text-[11px] mono-tabular truncate"
+                      style="color: var(--muted);"
+                      title={svc.image ?? undefined}
+                    >
+                      {shortImageLabel(svc.image)}
+                    </div>
+                  </div>
+                </button>
+
+                <ActionMenu
+                  label={`Actions for ${svc.service_name}`}
+                  items={buildTileMenu(svc)}
+                  disabled={busyKey !== null}
+                  compact
+                />
+              </div>
+
+              <!-- Tile Endpoints (Public Domain / Internal Address), Note Preview & Railway Status Footer -->
+              <button
+                type="button"
+                class="text-left space-y-2.5 min-w-0 w-full"
+                onclick={() => selectTile(svc)}
+              >
+                <div class="space-y-1.5 min-w-0">
+                  <!-- Public domain (if attached) -->
+                  {#if svcDomains.length > 0}
+                    <div class="flex items-center gap-1.5 text-[11px] mono-tabular min-w-0">
+                      <span
+                        class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 border max-w-full truncate"
+                        style="background-color: var(--accent-soft); border-color: var(--accent-border); color: var(--accent);"
+                        title={`${svcDomains[0].ssl_enabled ? 'https' : 'http'}://${svcDomains[0].domain}`}
+                      >
+                        <span class="truncate">{svcDomains[0].domain}</span>
+                      </span>
+                      {#if svcDomains.length > 1}
+                        <span class="text-[10px] shrink-0" style="color: var(--muted);">
+                          +{svcDomains.length - 1}
+                        </span>
+                      {/if}
+                    </div>
+                  {/if}
+
+                  <!-- Internal address + port / dependency / attention -->
+                  <div
+                    class="flex flex-wrap items-center gap-1.5 text-[11px] mono-tabular min-w-0"
+                    style="color: var(--muted);"
+                  >
+                    {#if internalAddrs.length > 0}
+                      <span
+                        class="rounded px-1.5 py-0.5 border truncate max-w-full"
+                        style="background-color: var(--bg); border-color: var(--border);"
+                        title={`Internal address: ${internalAddrs[0]}`}
+                      >
+                        {internalAddrs[0]}
+                      </span>
+                    {:else}
+                      <span
+                        class="rounded px-1.5 py-0.5 border whitespace-nowrap shrink-0"
+                        style="background-color: var(--bg); border-color: var(--border);"
+                      >
+                        {serviceKindLabel(svc)}
+                      </span>
+                    {/if}
+
+                    {#if svc.depends_on.length > 0}
+                      <span
+                        class="truncate max-w-[10rem]"
+                        title={`Depends on: ${svc.depends_on.join(', ')}`}
+                      >
+                        → {svc.depends_on.join(', ')}
+                      </span>
+                    {/if}
+
+                    {#if hasAttention}
+                      <span
+                        class="rounded px-1.5 py-0.5 text-[10px] font-sans font-medium whitespace-nowrap shrink-0"
+                        style="background-color: var(--warn-bg); color: var(--warn);"
+                      >
+                        {svc.oom_killed ? 'OOM' : 'Attention'}
+                      </span>
+                    {/if}
+                  </div>
+
+                  {#if noteText.trim().length > 0}
+                    <div
+                      class="text-[11px] truncate pl-2 border-l-2"
+                      style="border-color: var(--accent-border); color: var(--muted);"
+                      title={noteText}
+                    >
+                      {noteText}
+                    </div>
+                  {/if}
+                </div>
+
+                <div
+                  class="pt-3 border-t flex items-center justify-between gap-2 text-xs min-w-0"
+                  style="border-color: var(--border-subtle);"
+                >
+                  <span
+                    class="inline-flex items-center gap-1.5 font-medium capitalize min-w-0 truncate"
+                    style={stateTextStyle(svc.state)}
+                  >
+                    <span
+                      class="h-2 w-2 rounded-full shrink-0"
+                      style={`background-color: ${stateDotColor(svc.state)};`}
+                      aria-hidden="true"
+                    ></span>
+                    <span class="shrink-0">{svc.state === 'running' ? 'Online' : svc.state}</span>
+                    <span class="font-normal mono-tabular truncate" style="color: var(--muted);">
+                      · {formatUptime(svc.uptime_secs)}
+                    </span>
+                  </span>
+
+                  <span
+                    class="text-[11px] mono-tabular whitespace-nowrap shrink-0"
+                    style={pct !== null && pct >= 85 ? 'color: var(--err);' : 'color: var(--muted);'}
+                  >
+                    {svc.stats.memory_bytes !== null ? formatBytes(svc.stats.memory_bytes) : '—'}
+                  </span>
+                </div>
+              </button>
+            </article>
+          {/each}
+        </div>
+      {/if}
 
       {#if totalPages > 1}
         <div
@@ -623,7 +1078,7 @@
           style="border-color: var(--border-subtle); color: var(--muted);"
         >
           <span class="mono-tabular">
-            Showing {formatCount((currentPage - 1) * PAGE_SIZE + 1)}–{formatCount(Math.min(currentPage * PAGE_SIZE, snapshot.services.length))} of {formatCount(snapshot.services.length)} services
+            Showing {formatCount((currentPage - 1) * PAGE_SIZE + 1)}–{formatCount(Math.min(currentPage * PAGE_SIZE, filteredServices.length))} of {formatCount(filteredServices.length)} services
           </span>
           <div class="flex items-center gap-1.5">
             <button
@@ -718,6 +1173,8 @@
   {#if activeService}
     {@const pct = memPercent(activeService)}
     {@const stopped = isServiceStopped(activeService)}
+    {@const activeDomains = domainsForService(activeService)}
+    {@const activeInternals = internalAddressesForService(activeService)}
 
     {#if activeService.last_failure_reason || activeService.drift_reasons.length > 0}
       <div
@@ -736,6 +1193,69 @@
     {/if}
 
     {#if drawerTab === 'runtime'}
+      <!-- Public Domains & Internal Addresses -->
+      {#if activeDomains.length > 0 || activeInternals.length > 0}
+        <div
+          class="rounded-xl border p-4 space-y-3"
+          style="background-color: var(--bg); border-color: var(--border);"
+        >
+          <div class="text-[11px] font-medium" style="color: var(--muted);">
+            Domains &amp; Internal Addresses
+          </div>
+
+          {#if activeDomains.length > 0}
+            <div class="space-y-1.5">
+              {#each activeDomains as dom (dom.id)}
+                {@const fullUrl = `${dom.ssl_enabled ? 'https' : 'http'}://${dom.domain}`}
+                <div
+                  class="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5"
+                  style="background-color: var(--surface); border-color: var(--border);"
+                >
+                  <a
+                    href={fullUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="mono-tabular text-[11px] truncate hover:underline"
+                    style="color: var(--accent);"
+                    title={fullUrl}
+                  >
+                    {fullUrl}
+                  </a>
+                  <button
+                    type="button"
+                    class="text-[10px] px-1.5 py-0.5 rounded btn-secondary shrink-0"
+                    onclick={() => copyValue('Domain URL', fullUrl)}
+                  >
+                    Copy
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+
+          {#if activeInternals.length > 0}
+            <div class="space-y-1.5">
+              <div class="text-[10px] uppercase tracking-wider" style="color: var(--muted);">
+                Internal
+              </div>
+              <div class="flex flex-wrap gap-1.5">
+                {#each activeInternals as addr (addr)}
+                  <button
+                    type="button"
+                    class="rounded-md border px-2 py-1 mono-tabular text-[11px] btn-secondary max-w-full truncate"
+                    title={`Copy internal address (${addr})`}
+                    onclick={() => copyValue('Internal address', addr)}
+                  >
+                    {addr}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      <!-- Active Release & Runtime Identity -->
       <div
         class="rounded-xl border p-4 space-y-3"
         style="background-color: var(--bg); border-color: var(--border);"
@@ -808,6 +1328,7 @@
         </dl>
       </div>
 
+      <!-- CPU & Memory Glance -->
       <div class="grid grid-cols-2 gap-3">
         <div
           class="rounded-xl border p-3.5"
@@ -849,23 +1370,28 @@
         </div>
       </div>
 
-      {#if activeService.ports.length > 0}
-        <div
-          class="rounded-xl border p-3.5 space-y-2"
-          style="background-color: var(--bg); border-color: var(--border);"
+      <!-- Per-service Note -->
+      <div
+        class="rounded-xl border p-3.5 space-y-1.5"
+        style="background-color: var(--bg); border-color: var(--border);"
+      >
+        <label
+          for="service-drawer-note"
+          class="text-[11px] font-medium block"
+          style="color: var(--muted);"
         >
-          <div class="text-[11px] font-medium" style="color: var(--muted);">Published Ports</div>
-          <div class="space-y-1">
-            {#each activeService.ports as p (`${p.host_port ?? 'int'}:${p.container_port}/${p.protocol}`)}
-              <div class="mono-tabular wrap-anywhere">
-                {p.host_port
-                  ? `${p.host_ip ?? '127.0.0.1'}:${p.host_port} → ${p.container_port}/${p.protocol}`
-                  : `${p.container_port}/${p.protocol}`}
-              </div>
-            {/each}
-          </div>
-        </div>
-      {/if}
+          Service Note
+        </label>
+        <textarea
+          id="service-drawer-note"
+          rows="2"
+          value={serviceNotes[activeService.service_name] ?? ''}
+          oninput={(e) =>
+            setServiceNote(activeService.service_name, (e.currentTarget as HTMLTextAreaElement).value)}
+          placeholder="Add a short note for this service (shown on its tile)…"
+          class="field-input text-xs resize-y min-h-[2.75rem]"
+        ></textarea>
+      </div>
     {:else if drawerTab === 'storage'}
       <div class="space-y-4">
         <div class="space-y-2">
@@ -909,6 +1435,26 @@
             </div>
           {/if}
         </div>
+
+        {#if activeService.ports.length > 0}
+          <div class="space-y-2">
+            <div class="text-[11px] font-medium" style="color: var(--muted);">
+              Published Ports ({formatCount(activeService.ports.length)})
+            </div>
+            <div class="space-y-1.5">
+              {#each activeService.ports as p (`${p.host_port ?? 'int'}:${p.container_port}/${p.protocol}`)}
+                <div
+                  class="rounded-xl border px-3 py-2 mono-tabular wrap-anywhere"
+                  style="background-color: var(--bg); border-color: var(--border);"
+                >
+                  {p.host_port
+                    ? `${p.host_ip ?? '127.0.0.1'}:${p.host_port} → ${p.container_port}/${p.protocol}`
+                    : `${p.container_port}/${p.protocol}`}
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
 
         <div class="space-y-2">
           <div class="text-[11px] font-medium" style="color: var(--muted);">
