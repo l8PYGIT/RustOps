@@ -9,7 +9,7 @@ description: Prepare, audit, and adapt any software project (Node.js, Vite/SPA, 
 
 Prepare any single repository—or set of interconnected repositories—so it passes every RustOps security gate, declares its exact runtime, port, subdomain, database mode (**Shared PostgreSQL**, **Dedicated PostgreSQL**, **Persistent SQLite**, **External DB**, or **None**), networking (`rustops-stack-<slug>` isolated App Stacks or global `rustops-shared`), single-repo `[[components]]` (or `compose.yml` with public or private GHCR/Docker Hub/custom registry images), post-deploy `migrate_command`, healthcheck, and required secrets in **`rustops.toml`**, builds fast with Docker BuildKit caching on constrained Linux VPS hosts (e.g. 2 vCPU / 3.7 GiB RAM), and persists state safely across immutable releases.
 
-## How RustOps Deploys a Repository (`v2.3+`)
+## How RustOps Deploys a Repository (`v2.4+`)
 
 1. `rustops-server` shallow-clones the configured branch into `/var/lib/rustops/staging/<slug>/<release_id>` using the project's attached **Saved Credential** (GitHub/GitLab repos can be imported directly from **Projects → + New Project**).
 2. `rustops-server` resolves the project's effective environment in memory (**Auto-injected Stack vars** `RUSTOPS_STACK` / `RUSTOPS_SERVICE_ALIAS` < **Stack Shared Env** < **Project Secrets**, excluding `GIT_TOKEN`/`WEBHOOK_SECRET`), expanding single-pass `${{shared.KEY}}` and same-stack `${{alias.INTERNAL_URL|HOST|PORT|HOSTPORT|PUBLIC_URL|<SECRET>}}` references and adding all resolved values to the log redactor.
@@ -19,10 +19,12 @@ Prepare any single repository—or set of interconnected repositories—so it pa
    - **Dedicated PostgreSQL** (`[services.postgres] mode = "dedicated"`): boots an isolated per-project `rustops-pg-<slug>` container with its own named volume `rustops_pg_<slug>`, creates `app_<slug>_<6hex>`, and injects encrypted `DATABASE_URL`.
    - **Persistent SQLite** (`[services] sqlite = true` or `[services.sqlite]`): mounts named Docker volume `rustops_sqlite_<slug>` onto the parent directory (default `/data`) across single-`Dockerfile`, multi-part `[[components]]`, and custom `compose.yml` stacks, and injects the configured SQLite URL format (`format = "file"` → `file:<path>`, `"sqlite"` → `sqlite://<path>`, `"sqlalchemy"` → `sqlite:///<path>`, `"raw"` → `<path>`; defaults to `file:` for `*_URL` keys and `raw` otherwise) before `[env].required`.
    - **External DB override**: if the user manually sets an external `DATABASE_URL` (or selects **External** in the Database Wizard), managed provisioning is skipped and the external URL is preserved.
-   - **Least-Privilege Dual Networking (App Stacks):** When a project belongs to an **isolated App Stack** (`network_mode = "isolated"`), RustOps creates & attaches an isolated Docker bridge **`rustops-stack-<stack_slug>`** with stack-scoped DNS alias (`http://<alias>:<port>`), so two stacks (`shop-prod` & `shop-staging`) can both use `alias = "api"` without colliding. If the member also uses Managed PostgreSQL, RustOps attaches an **aliasless DB-only leg** to `rustops-shared` without exposing the service globally.
+   - **Native Managed Redis / Valkey (`v2.4+`):** Declare `[services.redis]` (`mode = "dedicated" | "shared" | "unix" | "external" | "existing"`, `engine = "redis" | "valkey"`, private by default with zero host ports and no unrestricted command console) OR ship your own Redis/Valkey service in `docker-compose.yml` (under any name such as `cache`, `redis`, `queue`, or `session-store`). RustOps auto-detects repository Redis services (including Unix sockets with `--port 0`, `--maxmemory`, eviction, and persistence flags) and prevents duplicate provisioning automatically.
+   - **Least-Privilege Dual Networking & Sidecar Isolation (App Stacks, `v2.4+`):** When a project belongs to an **isolated App Stack** (`network_mode = "isolated"`), RustOps creates & attaches an isolated Docker bridge **`rustops-stack-<stack_slug>`** with stack-scoped DNS alias (`http://<alias>:<port>`), so two stacks (`shop-prod` & `shop-staging`) can both use `alias = "api"` without colliding. Only the primary service (and explicitly selected consumers) attach to `rustops-stack-<slug>` or `rustops-shared`; sidecars such as private Redis (`cache`) stay isolated on the project's default network unless explicitly linked in **Topology**. If the member also uses Managed PostgreSQL, RustOps attaches an **aliasless DB-only leg** to `rustops-shared` without exposing the service globally.
    - Fails fast if any key in `[env].required` is still missing, or if `[network].alias` uses a reserved name (`shared`, `rustops-*`, `postgres`, `localhost`, etc.) or collides within its network scope (stack-scoped for isolated stacks; global for `rustops-shared`).
 5. `rustops-agent` copies files (skipping `.git`, `.venv`, `target`, `node_modules`, and symlinks, while preserving source file `mtime` so Docker layer caches stay warm across immutable releases) into `/srv/rustops/stacks/<slug>/releases/<release_id>/`, writes resolved runtime secrets to `.env` (`0600`), generates `docker-compose.rustops.yml` (for `[[components]]`, `Dockerfile`, Node, or Static) or `docker-compose.rustops-network.yml` (non-invasive override for custom `compose.yml` attaching `rustops-stack-<slug>`, `rustops-shared`, and/or `rustops_sqlite_<slug>`), validates Compose security policy, swaps the `current` symlink atomically, and runs `docker compose -p rustops-<slug> up -d --build --remove-orphans` with `DOCKER_BUILDKIT=1`, `COMPOSE_DOCKER_CLI_BUILD=1`, persistent BuildKit/CLI cache under `<base_root>/.docker-cache`, and an isolated writable Docker home under `/run/rustops-agent/docker-home`.
    - **Private Container Registry Auth (`v2.1+`):** When pulling private images from GHCR (`ghcr.io`), Docker Hub (`docker.io` → `https://index.docker.io/v1/`), or custom registries, `rustops-server` resolves encrypted credentials in precedence order (**Global Default registry credentials** < **Project's GitHub Git Credential reused for `ghcr.io`** < **Project's explicit `registry_credential_id`**) and passes them strictly over the authenticated `ActivateRelease` RPC (never in `.env` or repo files). `rustops-agent` writes an ephemeral per-activation `0600` `$DOCKER_CONFIG/config.json`, redacts raw & base64 tokens from logs, and zeroes + deletes the scoped auth directory immediately after `docker compose` exits.
+   - **CI/CD Workflow & Image-Digest Deploys (`v2.4+`):** Under **Project → Git & Webhook**, set trigger mode to **Successful GitHub Actions workflow** (`workflow_run`) or **Container image publication** (`package`) so RustOps enters `waiting_for_ci` instead of pulling stale `:latest` images mid-build, persists resolved immutable `sha256:` image digests for digest-pinned rollback, and enforces **Single-Instance Polling Guard** on Telegram polling bots (preventing competing polling containers).
    - **Real Deploy Cancellation & Queue Control (`v2.3+`):** Active or queued deployments can be cancelled directly from **Deployments** or **Project → Deployments** (immediately killing in-flight `git clone` or `docker compose` builds in `rustops-agent` and syncing `jobs` + `deployments` to `cancelled`), and stale `queued`/`cancelled`/`failed` entries can be removed individually or bulk-cleared via **Clear Queued**.
 6. **Post-Activate Migrations:** If `[deployment].migrate_command` (or the UI Wizard migration command) is set, RustOps runs it inside the primary container (`docker compose exec -T <primary> sh -lc "<cmd>"`) with redacted logs. You can also trigger it on-demand via **Project → Database & Services → Run Migration Now**.
 7. **Healthcheck, Crash Logs, Manifest Sync, Fingerprint & Auto-Rollback:** Optional SSRF-safe HTTP/TCP/Process healthcheck runs, retrying transient startup errors (`Connection refused`, `Connection reset`, `HTTP status 0/502/503`, timeouts) across the full `[healthcheck].timeout_secs` window (up to 30s, preserved during Stack Deploys). On success, RustOps syncs unset `port` and `network.alias` defaults from `rustops.toml` into the project record (so `${{alias.INTERNAL_URL}}` resolves automatically) and records `active_env_fingerprint` (SHA-256) to detect **Env changed** drift later. On failure, `rustops-agent` captures the last 40 lines of `docker compose logs --no-color` (redacting project secrets), appends them to the deployment log, and then automatically rolls back to the previous release (without touching database schemas).
@@ -269,7 +271,71 @@ env = "DATABASE_PATH"
 [env]
 required = ["BOT_TOKEN", "DATABASE_PATH"]
 ```
-> Omit `[network]` and `[healthcheck]` for polling bots without an HTTP server. If the bot has a webhook/admin HTTP endpoint, add `[network] port = 8000, subdomain = "bot"` and `[healthcheck] type = "http", path = "/health"`.
+> Omit `[network]` and `[healthcheck]` for polling bots without an HTTP server, and keep **Single-Instance Polling Guard** enabled under **Project → Git & Webhook** so rolling deployments never start two competing polling loops. If the bot has a webhook/admin HTTP endpoint, add `[network] port = 8000, subdomain = "bot"` and `[healthcheck] type = "http", path = "/health"`.
+
+##### Scenario H — Native Managed Redis / Valkey (`[services.redis]`) & Extended `[[components]]` (`v2.4+`)
+Use `[services.redis]` for private managed Redis/Valkey (no public ports; if `docker-compose.yml` already defines a Redis/Valkey service like `cache`, RustOps auto-detects it as `existing` and skips duplicate provisioning):
+```toml
+schema_version = 1
+
+[project]
+name = "media-api"
+runtime = "auto"
+
+[network]
+port = 8080
+alias = "media"
+
+[services.postgres]
+enabled = true
+mode = "shared"
+
+[services.redis]
+enabled = true
+mode = "unix"                    # existing | dedicated | shared | external | unix | valkey
+engine = "redis"                 # redis | valkey
+image = "redis:7.4-alpine"       # or "valkey/valkey:8-alpine"
+connection = "unix"              # tcp | unix
+maxmemory = "64mb"
+eviction_policy = "allkeys-lru"
+persistence = false              # false = cache-only; true = RDB/AOF on named volume
+env_key = "REDIS_URL"
+required = false                 # false => Degraded (not Failed) if Redis is unavailable
+
+[[components]]
+name = "api"
+build = "."
+port = 8080
+primary = true
+required = true
+cpu_limit = "1.0"
+memory_limit = "512m"
+cpu_reservation = "0.25"
+memory_reservation = "128m"
+restart_policy = "unless-stopped"
+stop_grace_period_secs = 20
+pull_policy = "missing"
+volumes = ["app_data:/data", "config_vol:/etc/app:ro"]
+env_allowlist = ["DATABASE_URL", "REDIS_URL", "LOG_LEVEL"]
+
+[components.depends_on_conditions]
+worker = "service_started"
+
+[components.healthcheck]
+type = "http"                    # http | tcp | process | docker_native | redis_ping | postgres_ready | unix_socket
+target = "http://127.0.0.1:8080/healthz"
+interval_secs = 15
+timeout_secs = 5
+retries = 3
+
+[[components]]
+name = "worker"
+build = "."
+command = ["python3", "-m", "app.worker"]
+required = false
+memory_limit = "256m"
+```
+> See `docs/rustops-toml.md` for the complete schema reference, and validate before deploying via `POST /api/v1/projects/{id}/manifest/preview` (or **Runtime Services → Effective Config & Drift**).
 
 ##### Scenario G — Multi-Repo App Stack (`api` + `bot` / `web` in Separate Repositories)
 When 2+ separate repos belong to one application (e.g. `shop-api` + `shop-bot` + `shop-web`), keep each repo clean and independent—do **not** set `shared_network = true` unless external standalone projects must reach it! Instead, group them in **Projects & Stacks → + New Stack** (`Isolated per-stack bridge`):
@@ -393,8 +459,8 @@ RustOps `v2.3+` always enables `DOCKER_BUILDKIT=1` and `COMPOSE_DOCKER_CLI_BUILD
 ### 5. Local Pre-Flight Verification (Before Handing Off)
 Run before declaring the project RustOps-ready:
 1. Verify no tracked secrets (`git ls-files` has no `.env`, `*.pem`, `*.key`, or hardcoded tokens).
-2. Verify `rustops.toml` has `schema_version = 1`, valid alphanumeric `project.name`, valid single-label `network.subdomain` and `network.alias` (no reserved names like `shared`, `postgres`, `redis`, `localhost`, `rustops-*`), valid `network.max_body_size`, safe relative `compose.file`, valid `compose.service` matching a service in `compose.yml` (if set), valid `[services.postgres]` / `[services.sqlite]` paths (subdirectory like `/data/app.db`, never `/etc` or root `/`), valid `[[components]]` (named volumes only, valid `depends_on`), single-line `[deployment].migrate_command`, `UPPER_SNAKE_CASE` keys in `[env].required`, and loopback/path-based `[healthcheck]`.
-3. Verify Compose policy: zero `privileged`, `network_mode: host`, `pid: host`, or `docker.sock` — and no redundant local `postgres` container when using RustOps managed Postgres.
+2. Verify `rustops.toml` has `schema_version = 1`, valid alphanumeric `project.name`, valid single-label `network.subdomain` and `network.alias` (no reserved names like `shared`, `postgres`, `redis`, `localhost`, `rustops-*`), valid `network.max_body_size`, safe relative `compose.file`, valid `compose.service` matching a service in `compose.yml` (if set), valid `[services.postgres]` / `[services.sqlite]` / `[services.redis]` fields (private by default, subdirectory SQLite path like `/data/app.db`, never `/etc` or root `/`), valid `[[components]]` (named volumes with optional `:ro` only, valid `depends_on`/`depends_on_conditions`, valid `env_allowlist` keys, realistic VPS resource caps), single-line `[deployment].migrate_command`, `UPPER_SNAKE_CASE` keys in `[env].required`, and loopback/supported `[healthcheck]` (`http`, `tcp`, `process`, `docker_native`, `redis_ping`, `postgres_ready`, `unix_socket`).
+3. Verify Compose policy: zero `privileged`, `network_mode: host`, `pid: host`, or `docker.sock` — no redundant local `postgres` container when using RustOps managed Postgres, and no duplicate managed Redis when the repo's `docker-compose.yml` already provides a private Redis/Valkey sidecar (which stays isolated off `rustops-shared`/`rustops-stack-*` automatically).
 4. Verify container build & config locally if Docker is available (`docker compose config`, `docker build .`).
 
 ---
