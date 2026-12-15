@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import ActionMenu, { type ActionMenuItem } from './ActionMenu.svelte';
+  import type { ActionMenuItem } from './ActionMenu.svelte';
   import SlideDrawer from './SlideDrawer.svelte';
+  import SpatialServiceBoard from './SpatialServiceBoard.svelte';
   import {
     formatBytes,
     formatCount,
@@ -29,12 +30,6 @@
     onFeedback?: (kind: 'ok' | 'err', text: string) => void;
   }
 
-  interface BoardPrefs {
-    order: string[];
-    serviceNotes: Record<string, string>;
-    boardNote: string;
-  }
-
   let { project, onOpenLogsForService, onFeedback }: Props = $props();
 
   type ViewState = 'loading' | 'error' | 'empty' | 'synced';
@@ -54,73 +49,40 @@
   let selectedServiceKey = $state<string | null>(null);
   let drawerTab = $state<DrawerTab>('runtime');
 
-  // Board search, drag-and-drop order, and notes (persisted per project in localStorage)
-  let searchQuery = $state('');
-  let customOrder = $state<string[]>([]);
-  let serviceNotes = $state<Record<string, string>>({});
-  let boardNote = $state('');
-  let showBoardNote = $state(false);
-  let draggedServiceName = $state<string | null>(null);
-  let dragOverServiceName = $state<string | null>(null);
+  let totalPages = $derived(
+    snapshot ? Math.max(1, Math.ceil(snapshot.services.length / PAGE_SIZE)) : 1,
+  );
+  let visibleServices = $derived(
+    snapshot
+      ? snapshot.services.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE)
+      : [],
+  );
 
-  function boardStorageKey(slug: string): string {
-    return `rustops:runtime-board:v1:${slug}`;
+  function serviceKey(svc: ProjectRuntimeService): string {
+    return `${svc.service_name}:${svc.container_id ?? 'missing'}`;
   }
 
-  function loadBoardPrefs(slug: string) {
-    try {
-      const raw = localStorage.getItem(boardStorageKey(slug));
-      if (!raw) {
-        customOrder = [];
-        serviceNotes = {};
-        boardNote = '';
-        showBoardNote = false;
-        return;
-      }
-      const parsed = JSON.parse(raw) as Partial<BoardPrefs>;
-      customOrder = Array.isArray(parsed.order)
-        ? parsed.order.filter((x): x is string => typeof x === 'string')
-        : [];
-      serviceNotes =
-        parsed.serviceNotes && typeof parsed.serviceNotes === 'object' ? parsed.serviceNotes : {};
-      boardNote = typeof parsed.boardNote === 'string' ? parsed.boardNote : '';
-      showBoardNote = boardNote.trim().length > 0;
-    } catch {
-      customOrder = [];
-      serviceNotes = {};
-      boardNote = '';
-      showBoardNote = false;
-    }
-  }
+  let activeService = $derived(
+    selectedServiceKey && snapshot
+      ? (snapshot.services.find((s) => serviceKey(s) === selectedServiceKey) ?? null)
+      : null,
+  );
 
-  function persistBoardPrefs() {
-    try {
-      const payload: BoardPrefs = {
-        order: customOrder,
-        serviceNotes,
-        boardNote,
-      };
-      localStorage.setItem(boardStorageKey(project.slug), JSON.stringify(payload));
-    } catch {
-      // Ignore storage quota/privacy failures
-    }
-  }
+  // Inspect modal state (native <dialog>)
+  let inspectDialog = $state<HTMLDialogElement | null>(null);
+  let inspectLoading = $state(false);
+  let inspectError = $state<string | null>(null);
+  let inspectData = $state<SanitizedServiceInspect | null>(null);
 
-  function setServiceNote(serviceName: string, value: string) {
-    const next = { ...serviceNotes };
-    if (value.trim().length === 0) {
-      delete next[serviceName];
-    } else {
-      next[serviceName] = value;
-    }
-    serviceNotes = next;
-    persistBoardPrefs();
-  }
+  // Metrics modal state (native <dialog>)
+  let metricsDialog = $state<HTMLDialogElement | null>(null);
+  let metricsTarget = $state<ProjectRuntimeService | null>(null);
 
-  function updateBoardNote(value: string) {
-    boardNote = value;
-    persistBoardPrefs();
-  }
+  // Manifest / Effective Config Preview modal state
+  let configDialog = $state<HTMLDialogElement | null>(null);
+  let configLoading = $state(false);
+  let configError = $state<string | null>(null);
+  let configPreview = $state<EffectiveConfigPreview | null>(null);
 
   function extractPortFromUpstream(upstream: string): number | null {
     const match = upstream.match(/:(\d+)(?:\/|$)/);
@@ -192,141 +154,6 @@
     return addrs;
   }
 
-  let orderedServices = $derived.by(() => {
-    const list = snapshot?.services ?? [];
-    if (customOrder.length === 0) return list;
-    const rank = new Map<string, number>();
-    customOrder.forEach((name, idx) => rank.set(name, idx));
-    return [...list].sort((a, b) => {
-      const ra = rank.get(a.service_name);
-      const rb = rank.get(b.service_name);
-      if (ra !== undefined && rb !== undefined) return ra - rb;
-      if (ra !== undefined) return -1;
-      if (rb !== undefined) return 1;
-      return 0;
-    });
-  });
-
-  let filteredServices = $derived.by(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return orderedServices;
-    return orderedServices.filter((svc) => {
-      const domains = domainsForService(svc).map((d) => d.domain);
-      const internals = internalAddressesForService(svc);
-      const note = serviceNotes[svc.service_name] ?? '';
-      const haystack = [
-        svc.service_name,
-        svc.container_name ?? '',
-        svc.image ?? '',
-        svc.state,
-        ...domains,
-        ...internals,
-        ...svc.networks,
-        ...svc.volumes.map((v) => `${v.source} ${v.destination}`),
-        note,
-      ]
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(q);
-    });
-  });
-
-  let totalPages = $derived(Math.max(1, Math.ceil(filteredServices.length / PAGE_SIZE)));
-  let visibleServices = $derived(
-    filteredServices.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
-  );
-  let onlineCount = $derived(
-    snapshot ? snapshot.services.filter((s) => s.state === 'running').length : 0,
-  );
-  let isSearchActive = $derived(searchQuery.trim().length > 0);
-  let hasCustomOrder = $derived(customOrder.length > 0);
-
-  function serviceKey(svc: ProjectRuntimeService): string {
-    return `${svc.service_name}:${svc.container_id ?? 'missing'}`;
-  }
-
-  let activeService = $derived(
-    selectedServiceKey && snapshot
-      ? (snapshot.services.find((s) => serviceKey(s) === selectedServiceKey) ?? null)
-      : null,
-  );
-
-  // Drag-and-drop & keyboard reorder helpers
-  function reorderServices(fromName: string, toName: string) {
-    if (fromName === toName || !snapshot) return;
-    const base = orderedServices.map((s) => s.service_name);
-    const fromIdx = base.indexOf(fromName);
-    const toIdx = base.indexOf(toName);
-    if (fromIdx < 0 || toIdx < 0) return;
-    base.splice(fromIdx, 1);
-    base.splice(toIdx, 0, fromName);
-    customOrder = base;
-    persistBoardPrefs();
-  }
-
-  function nudgeServiceOrder(serviceName: string, delta: -1 | 1) {
-    const base = orderedServices.map((s) => s.service_name);
-    const idx = base.indexOf(serviceName);
-    const nextIdx = idx + delta;
-    if (idx < 0 || nextIdx < 0 || nextIdx >= base.length) return;
-    reorderServices(serviceName, base[nextIdx]);
-  }
-
-  function resetCustomOrder() {
-    customOrder = [];
-    persistBoardPrefs();
-  }
-
-  function handleTileDragStart(e: DragEvent, serviceName: string) {
-    if (isSearchActive) {
-      e.preventDefault();
-      return;
-    }
-    draggedServiceName = serviceName;
-    if (e.dataTransfer) {
-      e.dataTransfer.effectAllowed = 'move';
-      e.dataTransfer.setData('text/plain', serviceName);
-    }
-  }
-
-  function handleTileDragOver(e: DragEvent, serviceName: string) {
-    if (!draggedServiceName || draggedServiceName === serviceName || isSearchActive) return;
-    e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-    dragOverServiceName = serviceName;
-  }
-
-  function handleTileDrop(e: DragEvent, targetName: string) {
-    e.preventDefault();
-    const source = draggedServiceName || e.dataTransfer?.getData('text/plain') || null;
-    if (source && source !== targetName) {
-      reorderServices(source, targetName);
-    }
-    draggedServiceName = null;
-    dragOverServiceName = null;
-  }
-
-  function handleTileDragEnd() {
-    draggedServiceName = null;
-    dragOverServiceName = null;
-  }
-
-  // Inspect modal state (native <dialog>)
-  let inspectDialog = $state<HTMLDialogElement | null>(null);
-  let inspectLoading = $state(false);
-  let inspectError = $state<string | null>(null);
-  let inspectData = $state<SanitizedServiceInspect | null>(null);
-
-  // Metrics modal state (native <dialog>)
-  let metricsDialog = $state<HTMLDialogElement | null>(null);
-  let metricsTarget = $state<ProjectRuntimeService | null>(null);
-
-  // Manifest / Effective Config Preview modal state
-  let configDialog = $state<HTMLDialogElement | null>(null);
-  let configLoading = $state(false);
-  let configError = $state<string | null>(null);
-  let configPreview = $state<EffectiveConfigPreview | null>(null);
-
   function originLabel(origin: ServiceOrigin): string {
     switch (origin) {
       case 'repository_managed':
@@ -358,10 +185,6 @@
     }
   }
 
-  function stateTextStyle(st: ServiceReconcileState): string {
-    return `color: ${stateDotColor(st)};`;
-  }
-
   function stateBadgeStyle(st: ServiceReconcileState): string {
     switch (st) {
       case 'running':
@@ -386,12 +209,6 @@
     return `sha256:${clean.slice(0, 12)}`;
   }
 
-  function shortImageLabel(image: string | null): string {
-    if (!image) return '—';
-    const parts = image.split('/');
-    return parts[parts.length - 1] || image;
-  }
-
   function shortVolumeName(source: string): string {
     if (source.startsWith('/')) return source;
     const idx = source.indexOf('_');
@@ -405,13 +222,6 @@
 
   function isServiceStopped(svc: ProjectRuntimeService): boolean {
     return svc.state === 'stopped' || svc.state === 'missing' || svc.state === 'failed';
-  }
-
-  function serviceKindLabel(svc: ProjectRuntimeService): string {
-    if (svc.is_redis) return 'Cache';
-    if (svc.is_primary) return 'Primary';
-    if (!svc.required) return 'Optional';
-    return 'Service';
   }
 
   function selectTile(svc: ProjectRuntimeService) {
@@ -439,7 +249,6 @@
 
   function buildTileMenu(svc: ProjectRuntimeService): ActionMenuItem[] {
     const stopped = isServiceStopped(svc);
-    const idx = orderedServices.findIndex((s) => s.service_name === svc.service_name);
     const items: ActionMenuItem[] = [
       {
         id: 'logs',
@@ -464,24 +273,6 @@
         onSelect: () => openMetrics(svc),
       },
     ];
-
-    if (orderedServices.length > 1 && !isSearchActive) {
-      items.push(
-        {
-          id: 'move-prev',
-          label: 'Move earlier',
-          dividerBefore: true,
-          disabled: idx <= 0,
-          onSelect: () => nudgeServiceOrder(svc.service_name, -1),
-        },
-        {
-          id: 'move-next',
-          label: 'Move later',
-          disabled: idx < 0 || idx >= orderedServices.length - 1,
-          onSelect: () => nudgeServiceOrder(svc.service_name, 1),
-        },
-      );
-    }
 
     if (svc.origin !== 'rustops_managed') {
       items.push(
@@ -616,16 +407,8 @@
     const slug = project.slug;
     if (slug) {
       selectedServiceKey = null;
-      searchQuery = '';
-      loadBoardPrefs(slug);
       void loadServices(false);
     }
-  });
-
-  $effect(() => {
-    const _q = searchQuery;
-    void _q;
-    currentPage = 1;
   });
 
   onMount(() => {
@@ -651,8 +434,8 @@
         {/if}
       </div>
       <p class="text-xs" style="color: var(--muted);">
-        Isolated per-service controls (<span class="mono-tabular">--no-deps</span>). Drag tiles to
-        arrange the board or click any tile to inspect endpoints, mounts, and actions.
+        Freeform magnetic canvas (<span class="mono-tabular">--no-deps</span> isolated actions). Drag
+        services and sticky notes freely, pan &amp; zoom, or click any node to inspect.
       </p>
     </div>
 
@@ -718,390 +501,48 @@
       </p>
     </div>
   {:else}
-    <!-- Railway-style Dot-Grid Service Canvas -->
-    <div class="rw-canvas p-4 sm:p-6 space-y-4">
-      <!-- Canvas Toolbar: Branch status + Search + Board Notes + Reset Order -->
-      <div class="flex flex-wrap items-center justify-between gap-2.5 text-xs">
-        <div class="flex flex-wrap items-center gap-2 min-w-0">
-          <span
-            class="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium whitespace-nowrap"
-            style="background-color: var(--surface); border-color: var(--border); color: var(--text);"
-          >
-            <span
-              class="h-1.5 w-1.5 rounded-full shrink-0"
-              style={`background-color: ${onlineCount > 0 ? 'var(--ok)' : 'var(--muted)'};`}
-              aria-hidden="true"
-            ></span>
-            {project.branch || 'runtime'}
-          </span>
+    <SpatialServiceBoard
+      projectSlug={project.slug}
+      branchLabel={project.branch || 'runtime'}
+      services={visibleServices}
+      {selectedServiceKey}
+      {busyKey}
+      getServiceKey={serviceKey}
+      getDomains={domainsForService}
+      getInternalAddresses={internalAddressesForService}
+      getMenuItems={buildTileMenu}
+      onSelectService={selectTile}
+    />
 
-          <span class="text-[11px] mono-tabular whitespace-nowrap" style="color: var(--muted);">
-            {formatCount(onlineCount)}/{formatCount(snapshot.services.length)} online
-          </span>
-
-          {#if hasCustomOrder}
-            <button
-              type="button"
-              class="rounded-md border px-2 py-0.5 text-[11px] font-medium btn-secondary"
-              onclick={resetCustomOrder}
-            >
-              Reset order
-            </button>
-          {/if}
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2 flex-1 sm:flex-initial justify-end min-w-0">
-          <div class="relative flex-1 sm:w-64 min-w-[11rem]">
-            <svg
-              width="13"
-              height="13"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
-              style="color: var(--muted);"
-              aria-hidden="true"
-            >
-              <circle cx="7" cy="7" r="4.5" />
-              <path d="M10.5 10.5L14 14" />
-            </svg>
-            <input
-              type="text"
-              role="searchbox"
-              bind:value={searchQuery}
-              placeholder="Search services, domains, notes…"
-              aria-label="Search runtime services"
-              class="field-input h-8 !py-1 !pl-8 !pr-7 text-xs"
-            />
-            {#if searchQuery}
-              <button
-                type="button"
-                class="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] px-1 rounded"
-                style="color: var(--muted);"
-                aria-label="Clear search"
-                onclick={() => (searchQuery = '')}
-              >
-                ✕
-              </button>
-            {/if}
-          </div>
-
+    {#if totalPages > 1}
+      <div
+        class="flex flex-wrap items-center justify-between gap-2 text-xs pt-1"
+        style="color: var(--muted);"
+      >
+        <span class="mono-tabular">
+          Showing {formatCount((currentPage - 1) * PAGE_SIZE + 1)}–{formatCount(Math.min(currentPage * PAGE_SIZE, snapshot.services.length))} of {formatCount(snapshot.services.length)} services
+        </span>
+        <div class="flex items-center gap-1.5">
           <button
             type="button"
-            class="btn-secondary h-8 rounded-md px-2.5 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-            aria-expanded={showBoardNote}
-            onclick={() => (showBoardNote = !showBoardNote)}
+            class="btn-secondary rounded px-2.5 py-1 text-xs disabled:opacity-50"
+            disabled={currentPage <= 1}
+            onclick={() => (currentPage = Math.max(1, currentPage - 1))}
           >
-            <span>Board note</span>
-            {#if boardNote.trim().length > 0}
-              <span
-                class="h-1.5 w-1.5 rounded-full shrink-0"
-                style="background-color: var(--accent);"
-                aria-hidden="true"
-              ></span>
-            {/if}
+            Previous
+          </button>
+          <span class="mono-tabular">Page {currentPage} / {totalPages}</span>
+          <button
+            type="button"
+            class="btn-secondary rounded px-2.5 py-1 text-xs disabled:opacity-50"
+            disabled={currentPage >= totalPages}
+            onclick={() => (currentPage = Math.min(totalPages, currentPage + 1))}
+          >
+            Next
           </button>
         </div>
       </div>
-
-      <!-- Optional Collapsible Project Board Note -->
-      {#if showBoardNote}
-        <div
-          class="rounded-xl border p-3 space-y-1.5"
-          style="background-color: var(--surface); border-color: var(--border);"
-        >
-          <div class="flex items-center justify-between gap-2">
-            <label
-              for="runtime-board-note"
-              class="text-[11px] font-medium"
-              style="color: var(--muted);"
-            >
-              Project board note (saved locally in this browser)
-            </label>
-            <button
-              type="button"
-              class="text-[11px]"
-              style="color: var(--muted);"
-              onclick={() => (showBoardNote = false)}
-            >
-              Hide
-            </button>
-          </div>
-          <textarea
-            id="runtime-board-note"
-            rows="2"
-            value={boardNote}
-            oninput={(e) => updateBoardNote((e.currentTarget as HTMLTextAreaElement).value)}
-            placeholder="Jot down deployment order notes, internal endpoints, or troubleshooting reminders…"
-            class="field-input text-xs resize-y min-h-[2.75rem]"
-          ></textarea>
-        </div>
-      {/if}
-
-      {#if visibleServices.length === 0}
-        <div
-          class="rounded-xl border p-8 text-center space-y-2"
-          style="background-color: var(--surface); border-color: var(--border);"
-        >
-          <div class="text-xs font-medium">No services match "{searchQuery}"</div>
-          <button
-            type="button"
-            class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
-            onclick={() => (searchQuery = '')}
-          >
-            Clear search
-          </button>
-        </div>
-      {:else}
-        <div class="rw-grid">
-          {#each visibleServices as svc (serviceKey(svc))}
-            {@const key = serviceKey(svc)}
-            {@const isSelected = selectedServiceKey === key}
-            {@const isDragOver = dragOverServiceName === svc.service_name}
-            {@const isDragging = draggedServiceName === svc.service_name}
-            {@const pct = memPercent(svc)}
-            {@const svcDomains = domainsForService(svc)}
-            {@const internalAddrs = internalAddressesForService(svc)}
-            {@const noteText = serviceNotes[svc.service_name] ?? ''}
-            {@const hasAttention = Boolean(
-              svc.last_failure_reason || svc.drift_reasons.length > 0 || svc.oom_killed,
-            )}
-
-            <article
-              draggable={!isSearchActive}
-              ondragstart={(e) => handleTileDragStart(e, svc.service_name)}
-              ondragover={(e) => handleTileDragOver(e, svc.service_name)}
-              ondragleave={() => {
-                if (dragOverServiceName === svc.service_name) dragOverServiceName = null;
-              }}
-              ondrop={(e) => handleTileDrop(e, svc.service_name)}
-              ondragend={handleTileDragEnd}
-              class="rw-tile p-4 flex flex-col justify-between gap-3.5 min-w-0"
-              class:opacity-55={isDragging}
-              data-selected={isSelected ? 'true' : 'false'}
-              style={isDragOver
-                ? 'border-color: var(--accent); background-color: var(--accent-soft);'
-                : ''}
-            >
-              <!-- Tile Header: Drag Grip + Icon + Name + Short Image + Overflow Menu -->
-              <div class="flex items-start justify-between gap-2 min-w-0">
-                <button
-                  type="button"
-                  class="flex items-center gap-2.5 min-w-0 flex-1 text-left"
-                  onclick={() => selectTile(svc)}
-                >
-                  {#if !isSearchActive}
-                    <span
-                      class="shrink-0 opacity-35 hover:opacity-80 cursor-grab active:cursor-grabbing"
-                      title="Drag tile to reorder"
-                      aria-hidden="true"
-                    >
-                      <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
-                        <circle cx="2.5" cy="2.5" r="1.1" />
-                        <circle cx="7.5" cy="2.5" r="1.1" />
-                        <circle cx="2.5" cy="7" r="1.1" />
-                        <circle cx="7.5" cy="7" r="1.1" />
-                        <circle cx="2.5" cy="11.5" r="1.1" />
-                        <circle cx="7.5" cy="11.5" r="1.1" />
-                      </svg>
-                    </span>
-                  {/if}
-
-                  <span
-                    class="h-9 w-9 rounded-lg border inline-flex items-center justify-center shrink-0"
-                    style={svc.is_primary
-                      ? 'background-color: var(--accent-soft); border-color: var(--accent-border); color: var(--accent);'
-                      : svc.is_redis
-                        ? 'background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);'
-                        : 'background-color: var(--surface-elevated); border-color: var(--border); color: var(--muted);'}
-                    aria-hidden="true"
-                  >
-                    {#if svc.is_redis}
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                        <ellipse cx="12" cy="5" rx="9" ry="3" />
-                        <path d="M3 5v14a9 3 0 0 0 18 0V5" />
-                        <path d="M3 12a9 3 0 0 0 18 0" />
-                      </svg>
-                    {:else if svc.is_primary}
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                        <rect x="3" y="4" width="18" height="16" rx="3" />
-                        <path d="M8 10l2.5 2-2.5 2" />
-                        <path d="M13 14h3" />
-                      </svg>
-                    {:else}
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                        <circle cx="12" cy="12" r="3" />
-                        <path d="M12 2v3m0 14v3M4.93 4.93l2.12 2.12m9.9 9.9 2.12 2.12M2 12h3m14 0h3M4.93 19.07l2.12-2.12m9.9-9.9 2.12-2.12" />
-                      </svg>
-                    {/if}
-                  </span>
-
-                  <div class="min-w-0 flex-1">
-                    <div
-                      class="text-sm font-semibold mono-tabular truncate"
-                      title={svc.service_name}
-                    >
-                      {svc.service_name}
-                    </div>
-                    <div
-                      class="text-[11px] mono-tabular truncate"
-                      style="color: var(--muted);"
-                      title={svc.image ?? undefined}
-                    >
-                      {shortImageLabel(svc.image)}
-                    </div>
-                  </div>
-                </button>
-
-                <ActionMenu
-                  label={`Actions for ${svc.service_name}`}
-                  items={buildTileMenu(svc)}
-                  disabled={busyKey !== null}
-                  compact
-                />
-              </div>
-
-              <!-- Tile Endpoints (Public Domain / Internal Address), Note Preview & Railway Status Footer -->
-              <button
-                type="button"
-                class="text-left space-y-2.5 min-w-0 w-full"
-                onclick={() => selectTile(svc)}
-              >
-                <div class="space-y-1.5 min-w-0">
-                  <!-- Public domain (if attached) -->
-                  {#if svcDomains.length > 0}
-                    <div class="flex items-center gap-1.5 text-[11px] mono-tabular min-w-0">
-                      <span
-                        class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 border max-w-full truncate"
-                        style="background-color: var(--accent-soft); border-color: var(--accent-border); color: var(--accent);"
-                        title={`${svcDomains[0].ssl_enabled ? 'https' : 'http'}://${svcDomains[0].domain}`}
-                      >
-                        <span class="truncate">{svcDomains[0].domain}</span>
-                      </span>
-                      {#if svcDomains.length > 1}
-                        <span class="text-[10px] shrink-0" style="color: var(--muted);">
-                          +{svcDomains.length - 1}
-                        </span>
-                      {/if}
-                    </div>
-                  {/if}
-
-                  <!-- Internal address + port / dependency / attention -->
-                  <div
-                    class="flex flex-wrap items-center gap-1.5 text-[11px] mono-tabular min-w-0"
-                    style="color: var(--muted);"
-                  >
-                    {#if internalAddrs.length > 0}
-                      <span
-                        class="rounded px-1.5 py-0.5 border truncate max-w-full"
-                        style="background-color: var(--bg); border-color: var(--border);"
-                        title={`Internal address: ${internalAddrs[0]}`}
-                      >
-                        {internalAddrs[0]}
-                      </span>
-                    {:else}
-                      <span
-                        class="rounded px-1.5 py-0.5 border whitespace-nowrap shrink-0"
-                        style="background-color: var(--bg); border-color: var(--border);"
-                      >
-                        {serviceKindLabel(svc)}
-                      </span>
-                    {/if}
-
-                    {#if svc.depends_on.length > 0}
-                      <span
-                        class="truncate max-w-[10rem]"
-                        title={`Depends on: ${svc.depends_on.join(', ')}`}
-                      >
-                        → {svc.depends_on.join(', ')}
-                      </span>
-                    {/if}
-
-                    {#if hasAttention}
-                      <span
-                        class="rounded px-1.5 py-0.5 text-[10px] font-sans font-medium whitespace-nowrap shrink-0"
-                        style="background-color: var(--warn-bg); color: var(--warn);"
-                      >
-                        {svc.oom_killed ? 'OOM' : 'Attention'}
-                      </span>
-                    {/if}
-                  </div>
-
-                  {#if noteText.trim().length > 0}
-                    <div
-                      class="text-[11px] truncate pl-2 border-l-2"
-                      style="border-color: var(--accent-border); color: var(--muted);"
-                      title={noteText}
-                    >
-                      {noteText}
-                    </div>
-                  {/if}
-                </div>
-
-                <div
-                  class="pt-3 border-t flex items-center justify-between gap-2 text-xs min-w-0"
-                  style="border-color: var(--border-subtle);"
-                >
-                  <span
-                    class="inline-flex items-center gap-1.5 font-medium capitalize min-w-0 truncate"
-                    style={stateTextStyle(svc.state)}
-                  >
-                    <span
-                      class="h-2 w-2 rounded-full shrink-0"
-                      style={`background-color: ${stateDotColor(svc.state)};`}
-                      aria-hidden="true"
-                    ></span>
-                    <span class="shrink-0">{svc.state === 'running' ? 'Online' : svc.state}</span>
-                    <span class="font-normal mono-tabular truncate" style="color: var(--muted);">
-                      · {formatUptime(svc.uptime_secs)}
-                    </span>
-                  </span>
-
-                  <span
-                    class="text-[11px] mono-tabular whitespace-nowrap shrink-0"
-                    style={pct !== null && pct >= 85 ? 'color: var(--err);' : 'color: var(--muted);'}
-                  >
-                    {svc.stats.memory_bytes !== null ? formatBytes(svc.stats.memory_bytes) : '—'}
-                  </span>
-                </div>
-              </button>
-            </article>
-          {/each}
-        </div>
-      {/if}
-
-      {#if totalPages > 1}
-        <div
-          class="flex flex-wrap items-center justify-between gap-2 text-xs pt-2 border-t"
-          style="border-color: var(--border-subtle); color: var(--muted);"
-        >
-          <span class="mono-tabular">
-            Showing {formatCount((currentPage - 1) * PAGE_SIZE + 1)}–{formatCount(Math.min(currentPage * PAGE_SIZE, filteredServices.length))} of {formatCount(filteredServices.length)} services
-          </span>
-          <div class="flex items-center gap-1.5">
-            <button
-              type="button"
-              class="btn-secondary rounded px-2.5 py-1 text-xs disabled:opacity-50"
-              disabled={currentPage <= 1}
-              onclick={() => (currentPage = Math.max(1, currentPage - 1))}
-            >
-              Previous
-            </button>
-            <span class="mono-tabular">Page {currentPage} / {totalPages}</span>
-            <button
-              type="button"
-              class="btn-secondary rounded px-2.5 py-1 text-xs disabled:opacity-50"
-              disabled={currentPage >= totalPages}
-              onclick={() => (currentPage = Math.min(totalPages, currentPage + 1))}
-            >
-              Next
-            </button>
-          </div>
-        </div>
-      {/if}
-    </div>
+    {/if}
   {/if}
 </section>
 
@@ -1368,29 +809,6 @@
             </div>
           {/if}
         </div>
-      </div>
-
-      <!-- Per-service Note -->
-      <div
-        class="rounded-xl border p-3.5 space-y-1.5"
-        style="background-color: var(--bg); border-color: var(--border);"
-      >
-        <label
-          for="service-drawer-note"
-          class="text-[11px] font-medium block"
-          style="color: var(--muted);"
-        >
-          Service Note
-        </label>
-        <textarea
-          id="service-drawer-note"
-          rows="2"
-          value={serviceNotes[activeService.service_name] ?? ''}
-          oninput={(e) =>
-            setServiceNote(activeService.service_name, (e.currentTarget as HTMLTextAreaElement).value)}
-          placeholder="Add a short note for this service (shown on its tile)…"
-          class="field-input text-xs resize-y min-h-[2.75rem]"
-        ></textarea>
       </div>
     {:else if drawerTab === 'storage'}
       <div class="space-y-4">
