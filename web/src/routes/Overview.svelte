@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import ActionMenu from '../lib/ActionMenu.svelte';
   import {
     ApiClientError,
     applySystemUpdate,
@@ -333,31 +334,33 @@
       </p>
     </div>
 
-    <div class="flex items-center gap-2.5">
+    <div class="flex items-center gap-2">
       <button
         type="button"
-        class="btn-secondary rounded-md px-3 py-2 text-xs font-medium"
-        onclick={() => loadSystemInfo()}
-        disabled={viewState === 'loading'}
-      >
-        Refresh
-      </button>
-      <button
-        type="button"
-        class="btn-secondary rounded-md px-3 py-2 text-xs font-medium disabled:opacity-60"
-        onclick={handleQuickOptimize}
-        disabled={optimizing || !info?.agent.connected}
-      >
-        {optimizing ? 'Optimizing…' : 'Optimize RAM & Swap'}
-      </button>
-      <button
-        type="button"
-        class="btn-primary rounded-md px-3.5 py-2 text-xs font-medium disabled:opacity-60"
+        class="btn-primary h-8 rounded-md px-3.5 text-xs font-medium disabled:opacity-60 whitespace-nowrap"
         onclick={handleRunSystemCheck}
         disabled={checking}
       >
         {checking ? 'Starting check…' : 'Run System Check'}
       </button>
+      <ActionMenu
+        label="More overview actions"
+        items={[
+          {
+            id: 'optimize',
+            label: optimizing ? 'Optimizing…' : 'Optimize RAM & Swap',
+            disabled: optimizing || !info?.agent.connected,
+            onSelect: () => void handleQuickOptimize(),
+          },
+          {
+            id: 'refresh',
+            label: 'Refresh telemetry',
+            dividerBefore: true,
+            disabled: viewState === 'loading',
+            onSelect: () => void loadSystemInfo(),
+          },
+        ]}
+      />
     </div>
   </header>
 

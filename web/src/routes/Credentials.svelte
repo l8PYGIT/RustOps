@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import ActionMenu, { type ActionMenuItem } from '../lib/ActionMenu.svelte';
   import {
     ApiClientError,
     createCredential,
@@ -300,6 +301,56 @@
     }
   }
 
+  function buildCredMenu(cred: CredentialView): ActionMenuItem[] {
+    return [
+      {
+        id: 'rotate',
+        label: rotatingId === cred.id ? 'Close rotate' : 'Rotate token',
+        onSelect: () => {
+          rotatingId = rotatingId === cred.id ? null : cred.id;
+          rotateSecret = '';
+        },
+      },
+      {
+        id: 'delete',
+        label: 'Delete credential…',
+        tone: 'danger',
+        dividerBefore: true,
+        onSelect: () => {
+          confirmingDeleteId = cred.id;
+        },
+      },
+    ];
+  }
+
+  function buildRegistryMenu(reg: RegistryCredentialView): ActionMenuItem[] {
+    return [
+      {
+        id: 'default',
+        label: reg.is_default ? 'Unset global default' : 'Set as global default',
+        disabled: togglingRegDefaultId === reg.id,
+        onSelect: () => void handleToggleRegistryDefault(reg),
+      },
+      {
+        id: 'rotate',
+        label: rotatingRegId === reg.id ? 'Close rotate' : 'Rotate token',
+        onSelect: () => {
+          rotatingRegId = rotatingRegId === reg.id ? null : reg.id;
+          rotateRegSecret = '';
+        },
+      },
+      {
+        id: 'delete',
+        label: 'Delete registry…',
+        tone: 'danger',
+        dividerBefore: true,
+        onSelect: () => {
+          confirmingDeleteRegId = reg.id;
+        },
+      },
+    ];
+  }
+
   onMount(() => {
     void loadCredentials();
     return () => activeController?.abort();
@@ -517,44 +568,43 @@
                 <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs" style="color: var(--muted);">
                   {formatTimestamp(cred.updated_at)}
                 </td>
-                <td class="py-3 px-4 whitespace-nowrap text-right space-x-1.5">
-                  <button
-                    type="button"
-                    class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
-                    onclick={() => {
-                      rotatingId = rotatingId === cred.id ? null : cred.id;
-                      rotateSecret = '';
-                    }}
-                  >
-                    {rotatingId === cred.id ? 'Close' : 'Rotate'}
-                  </button>
-                  {#if confirmingDeleteId === cred.id}
-                    <button
-                      type="button"
-                      class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
-                      style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
-                      onclick={() => handleDelete(cred.id, cred.name)}
-                      disabled={deletingId === cred.id}
-                    >
-                      {deletingId === cred.id ? 'Deleting…' : 'Confirm'}
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-secondary rounded px-2 py-1 text-xs font-medium"
-                      onclick={() => (confirmingDeleteId = null)}
-                    >
-                      Cancel
-                    </button>
-                  {:else}
-                    <button
-                      type="button"
-                      class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
-                      style="color: var(--err);"
-                      onclick={() => (confirmingDeleteId = cred.id)}
-                    >
-                      Delete
-                    </button>
-                  {/if}
+                <td class="py-3 px-4 whitespace-nowrap text-right">
+                  <div class="inline-flex items-center gap-1.5">
+                    {#if confirmingDeleteId === cred.id}
+                      <button
+                        type="button"
+                        class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
+                        style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
+                        onclick={() => handleDelete(cred.id, cred.name)}
+                        disabled={deletingId === cred.id}
+                      >
+                        {deletingId === cred.id ? 'Deleting…' : 'Confirm'}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn-secondary h-7 rounded-md px-2 text-xs font-medium"
+                        onclick={() => (confirmingDeleteId = null)}
+                      >
+                        Cancel
+                      </button>
+                    {:else}
+                      <button
+                        type="button"
+                        class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
+                        onclick={() => {
+                          rotatingId = rotatingId === cred.id ? null : cred.id;
+                          rotateSecret = '';
+                        }}
+                      >
+                        {rotatingId === cred.id ? 'Close' : 'Rotate'}
+                      </button>
+                      <ActionMenu
+                        label={`Actions for credential ${cred.name}`}
+                        items={buildCredMenu(cred)}
+                        compact
+                      />
+                    {/if}
+                  </div>
                 </td>
               </tr>
               {#if rotatingId === cred.id}
@@ -799,52 +849,43 @@
                   <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs" style="color: var(--muted);">
                     {formatTimestamp(reg.updated_at)}
                   </td>
-                  <td class="py-3 px-4 whitespace-nowrap text-right space-x-1.5">
-                    <button
-                      type="button"
-                      class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
-                      disabled={togglingRegDefaultId === reg.id}
-                      onclick={() => handleToggleRegistryDefault(reg)}
-                    >
-                      {reg.is_default ? 'Unset Default' : 'Set Default'}
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
-                      onclick={() => {
-                        rotatingRegId = rotatingRegId === reg.id ? null : reg.id;
-                        rotateRegSecret = '';
-                      }}
-                    >
-                      {rotatingRegId === reg.id ? 'Close' : 'Rotate'}
-                    </button>
-                    {#if confirmingDeleteRegId === reg.id}
-                      <button
-                        type="button"
-                        class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
-                        style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
-                        onclick={() => handleDeleteRegistry(reg.id, reg.name)}
-                        disabled={deletingRegId === reg.id}
-                      >
-                        {deletingRegId === reg.id ? 'Deleting…' : 'Confirm'}
-                      </button>
-                      <button
-                        type="button"
-                        class="btn-secondary rounded px-2 py-1 text-xs font-medium"
-                        onclick={() => (confirmingDeleteRegId = null)}
-                      >
-                        Cancel
-                      </button>
-                    {:else}
-                      <button
-                        type="button"
-                        class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
-                        style="color: var(--err);"
-                        onclick={() => (confirmingDeleteRegId = reg.id)}
-                      >
-                        Delete
-                      </button>
-                    {/if}
+                  <td class="py-3 px-4 whitespace-nowrap text-right">
+                    <div class="inline-flex items-center gap-1.5">
+                      {#if confirmingDeleteRegId === reg.id}
+                        <button
+                          type="button"
+                          class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
+                          style="background-color: var(--err-bg); border-color: var(--err-border); color: var(--err);"
+                          onclick={() => handleDeleteRegistry(reg.id, reg.name)}
+                          disabled={deletingRegId === reg.id}
+                        >
+                          {deletingRegId === reg.id ? 'Deleting…' : 'Confirm'}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-secondary h-7 rounded-md px-2 text-xs font-medium"
+                          onclick={() => (confirmingDeleteRegId = null)}
+                        >
+                          Cancel
+                        </button>
+                      {:else}
+                        <button
+                          type="button"
+                          class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
+                          onclick={() => {
+                            rotatingRegId = rotatingRegId === reg.id ? null : reg.id;
+                            rotateRegSecret = '';
+                          }}
+                        >
+                          {rotatingRegId === reg.id ? 'Close' : 'Rotate'}
+                        </button>
+                        <ActionMenu
+                          label={`Actions for registry ${reg.name}`}
+                          items={buildRegistryMenu(reg)}
+                          compact
+                        />
+                      {/if}
+                    </div>
                   </td>
                 </tr>
                 {#if rotatingRegId === reg.id}

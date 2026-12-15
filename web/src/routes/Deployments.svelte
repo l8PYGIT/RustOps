@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import ActionMenu, { type ActionMenuItem } from '../lib/ActionMenu.svelte';
+  import SlideDrawer from '../lib/SlideDrawer.svelte';
   import {
     ApiClientError,
     cancelDeployment,
@@ -35,6 +37,59 @@
   let cancellingIds = $state<Record<string, boolean>>({});
   let deletingIds = $state<Record<string, boolean>>({});
   let expandedLogId = $state<string | null>(null);
+  let selectedDeployment = $derived(
+    expandedLogId ? (deployments.find((d) => d.id === expandedLogId) ?? null) : null,
+  );
+
+  function depStatusDotColor(state: string): string {
+    if (state === 'live' || state === 'succeeded' || state === 'healthy') return 'var(--ok)';
+    if (state === 'failed' || state === 'error' || state === 'cancelled') return 'var(--err)';
+    if (state === 'queued' || state === 'building' || state === 'deploying' || state === 'running') {
+      return 'var(--warn)';
+    }
+    return 'var(--muted)';
+  }
+
+  function buildDeploymentMenu(dep: DeploymentView): ActionMenuItem[] {
+    const items: ActionMenuItem[] = [];
+    if (dep.build_log) {
+      items.push({
+        id: 'log',
+        label: 'View build log',
+        onSelect: () => {
+          expandedLogId = dep.id;
+        },
+      });
+    }
+    if (dep.previous_release_id) {
+      items.push({
+        id: 'rollback',
+        label: 'Rollback to previous',
+        onSelect: () => void handleRollback(dep.id),
+      });
+    }
+    if (isCancellable(dep.state)) {
+      items.push({
+        id: 'cancel',
+        label: cancellingIds[dep.id] ? 'Cancelling…' : 'Cancel deployment',
+        tone: 'warn',
+        dividerBefore: items.length > 0,
+        disabled: Boolean(cancellingIds[dep.id]),
+        onSelect: () => void handleCancel(dep.id),
+      });
+    }
+    if (isDeletable(dep.state)) {
+      items.push({
+        id: 'remove',
+        label: deletingIds[dep.id] ? 'Removing…' : 'Remove record',
+        tone: 'danger',
+        dividerBefore: items.length > 0,
+        disabled: Boolean(deletingIds[dep.id]),
+        onSelect: () => void handleDelete(dep.id),
+      });
+    }
+    return items;
+  }
 
   let queuedCount = $derived(deployments.filter((d) => d.state === 'queued').length);
 
@@ -324,58 +379,29 @@
                 <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs" style="color: var(--muted);">
                   {formatTimestamp(dep.created_at)}
                 </td>
-                <td class="py-3 px-4 whitespace-nowrap text-right space-x-1.5">
-                  {#if isCancellable(dep.state)}
-                    <button
-                      type="button"
-                      class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
-                      style="border-color: var(--warn-border); color: var(--warn);"
-                      disabled={Boolean(cancellingIds[dep.id])}
-                      onclick={() => handleCancel(dep.id)}
-                    >
-                      {cancellingIds[dep.id] ? 'Cancelling…' : 'Cancel'}
-                    </button>
-                  {/if}
-                  {#if isDeletable(dep.state)}
-                    <button
-                      type="button"
-                      class="btn-secondary rounded px-2.5 py-1 text-xs font-medium disabled:opacity-60"
-                      style="border-color: var(--err-border); color: var(--err);"
-                      disabled={Boolean(deletingIds[dep.id])}
-                      onclick={() => handleDelete(dep.id)}
-                    >
-                      {deletingIds[dep.id] ? 'Removing…' : 'Remove'}
-                    </button>
-                  {/if}
-                  {#if dep.build_log}
-                    <button
-                      type="button"
-                      class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
-                      onclick={() => (expandedLogId = expandedLogId === dep.id ? null : dep.id)}
-                    >
-                      {expandedLogId === dep.id ? 'Hide Log' : 'Log'}
-                    </button>
-                  {/if}
-                  {#if dep.previous_release_id}
-                    <button
-                      type="button"
-                      class="btn-secondary rounded px-2.5 py-1 text-xs font-medium"
-                      onclick={() => handleRollback(dep.id)}
-                    >
-                      Rollback
-                    </button>
-                  {:else if !dep.build_log && !isCancellable(dep.state) && !isDeletable(dep.state)}
+                <td class="py-3 px-4 whitespace-nowrap text-right">
+                  {#if buildDeploymentMenu(dep).length === 0}
                     <span class="text-xs" style="color: var(--muted);">—</span>
+                  {:else}
+                    <div class="inline-flex items-center gap-1.5">
+                      {#if dep.build_log}
+                        <button
+                          type="button"
+                          class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
+                          onclick={() => (expandedLogId = expandedLogId === dep.id ? null : dep.id)}
+                        >
+                          Log
+                        </button>
+                      {/if}
+                      <ActionMenu
+                        label={`Actions for release ${dep.release_id}`}
+                        items={buildDeploymentMenu(dep)}
+                        compact
+                      />
+                    </div>
                   {/if}
                 </td>
               </tr>
-              {#if expandedLogId === dep.id && dep.build_log}
-                <tr>
-                  <td colspan="6" class="px-4 py-3" style="background-color: var(--bg);">
-                    <pre class="text-xs mono-tabular overflow-x-auto max-h-64 overflow-y-auto whitespace-pre-wrap wrap-anywhere">{dep.build_log}</pre>
-                  </td>
-                </tr>
-              {/if}
             {/each}
           </tbody>
         </table>
@@ -383,3 +409,49 @@
     </div>
   {/if}
 </section>
+
+<!-- Railway Slide-Over Build Log & Release Drawer -->
+<SlideDrawer
+  open={Boolean(selectedDeployment)}
+  onClose={() => (expandedLogId = null)}
+  title={selectedDeployment?.release_id ?? ''}
+  subtitle={selectedDeployment?.id ?? null}
+  statusColor={selectedDeployment ? depStatusDotColor(selectedDeployment.state) : null}
+  badge={selectedDeployment?.state ?? null}
+  ariaLabel={selectedDeployment ? `Build log for ${selectedDeployment.release_id}` : 'Deployment details'}
+>
+  {#if selectedDeployment}
+    <div class="rounded-xl border p-4 space-y-2" style="background-color: var(--bg); border-color: var(--border);">
+      <dl class="space-y-2">
+        <div class="flex items-baseline justify-between gap-3">
+          <dt style="color: var(--muted);">Commit</dt>
+          <dd class="mono-tabular">{selectedDeployment.commit_sha ?? '—'}</dd>
+        </div>
+        <div class="flex items-baseline justify-between gap-3">
+          <dt style="color: var(--muted);">Created</dt>
+          <dd class="mono-tabular">{formatTimestamp(selectedDeployment.created_at)}</dd>
+        </div>
+        <div class="flex items-baseline justify-between gap-3">
+          <dt style="color: var(--muted);">Health / Note</dt>
+          <dd class="text-right wrap-anywhere">
+            {selectedDeployment.error_message ?? selectedDeployment.health_result ?? '—'}
+          </dd>
+        </div>
+      </dl>
+    </div>
+
+    {#if selectedDeployment.build_log}
+      <div class="space-y-1.5">
+        <div class="text-[11px] font-medium" style="color: var(--muted);">Build Log</div>
+        <pre
+          class="text-[11px] leading-relaxed mono-tabular rounded-xl border p-3.5 max-h-[65vh] overflow-auto whitespace-pre-wrap wrap-anywhere"
+          style="background-color: var(--bg); border-color: var(--border);"
+        >{selectedDeployment.build_log}</pre>
+      </div>
+    {:else}
+      <div class="rounded-xl border p-4" style="background-color: var(--bg); color: var(--muted);">
+        No build log captured for this release.
+      </div>
+    {/if}
+  {/if}
+</SlideDrawer>

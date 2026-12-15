@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import ActionMenu, { type ActionMenuItem } from '../lib/ActionMenu.svelte';
   import {
     ApiClientError,
     backupPostgresDatabase,
@@ -365,6 +366,34 @@
     return new Date(secs * 1000).toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, 'Z');
   }
 
+  function buildDbMenu(db: PostgresDatabaseInfo, rowKey: string): ActionMenuItem[] {
+    return [
+      ...(db.project_slug
+        ? [
+            {
+              id: 'conn',
+              label: loadingConnSlug === db.project_slug ? 'Loading URL…' : 'Connection URL',
+              disabled: loadingConnSlug !== null,
+              onSelect: () => void openConnectionDialog(db.project_slug!),
+            },
+          ]
+        : []),
+      {
+        id: 'backup',
+        label: backingUpKey === rowKey ? 'Dumping…' : 'Backup database',
+        disabled: backingUpKey !== null,
+        onSelect: () => void handleBackupDb(db),
+      },
+      {
+        id: 'drop',
+        label: 'Drop database…',
+        tone: 'danger',
+        dividerBefore: true,
+        onSelect: () => openDropDialog(db),
+      },
+    ];
+  }
+
   onMount(() => {
     void loadInfra();
     return () => {
@@ -583,29 +612,27 @@
                       {#if db.project_slug}
                         <button
                           type="button"
-                          class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
+                          class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
                           onclick={() => openConnectionDialog(db.project_slug!)}
                           disabled={loadingConnSlug !== null}
                         >
                           {loadingConnSlug === db.project_slug ? 'Loading…' : 'Conn URL'}
                         </button>
+                      {:else}
+                        <button
+                          type="button"
+                          class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
+                          onclick={() => handleBackupDb(db)}
+                          disabled={backingUpKey !== null}
+                        >
+                          {backingUpKey === rowKey ? 'Dumping…' : 'Backup'}
+                        </button>
                       {/if}
-                      <button
-                        type="button"
-                        class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
-                        onclick={() => handleBackupDb(db)}
-                        disabled={backingUpKey !== null}
-                      >
-                        {backingUpKey === rowKey ? 'Dumping…' : 'Backup'}
-                      </button>
-                      <button
-                        type="button"
-                        class="btn-secondary rounded-lg px-2.5 py-1.5 text-xs font-medium"
-                        style="color: var(--err); border-color: var(--err-border);"
-                        onclick={() => openDropDialog(db)}
-                      >
-                        Drop
-                      </button>
+                      <ActionMenu
+                        label={`Actions for database ${db.name}`}
+                        items={buildDbMenu(db, rowKey)}
+                        compact
+                      />
                     </div>
                   </td>
                 </tr>
