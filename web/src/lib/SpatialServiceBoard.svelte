@@ -109,33 +109,68 @@
     return `rustops:spatial-board:v2:${slug}`;
   }
 
+  function computeColumnCount(count: number): number {
+    const rect = viewportEl?.getBoundingClientRect();
+    const availW = rect && rect.width > 0 ? rect.width : window.innerWidth;
+    const availH = rect && rect.height > 0 ? rect.height : 560;
+    const gapX = 32;
+    const fitAt1x = Math.max(1, Math.floor((availW - 32 + gapX) / (CARD_W + gapX)));
+    if (count <= fitAt1x) return Math.max(1, count);
+    const aspect = Math.max(1.2, availW / Math.max(320, availH));
+    const balanced = Math.ceil(Math.sqrt(count * aspect));
+    return Math.min(6, Math.max(fitAt1x, Math.min(balanced, fitAt1x + 2)));
+  }
+
   function defaultLayout(list: ProjectRuntimeService[]): Record<string, NodePos> {
     const out: Record<string, NodePos> = {};
-    // Place services with dependencies to the left and dependencies to the right (like Railway/n8n)
+    if (list.length === 0) return out;
+
+    const maxCols = computeColumnCount(list.length);
     const depSet = new Set<string>();
     for (const s of list) {
       for (const d of s.depends_on) depSet.add(d);
     }
 
     const primaries = list.filter((s) => s.is_primary);
-    const consumers = list.filter((s) => !s.is_primary && !depSet.has(s.service_name));
     const deps = list.filter((s) => !s.is_primary && depSet.has(s.service_name));
+    const others = list.filter((s) => !s.is_primary && !depSet.has(s.service_name));
 
-    const cols: ProjectRuntimeService[][] = [];
-    if (primaries.length > 0) cols.push(primaries);
-    if (deps.length > 0) cols.push(deps);
-    if (consumers.length > 0) cols.push(consumers);
-    if (cols.length === 0) cols.push(list);
+    // Order nodes logically: primaries -> dependencies -> remaining services
+    const ordered = [...primaries, ...deps, ...others];
 
-    cols.forEach((col, cIdx) => {
-      col.forEach((svc, rIdx) => {
-        out[svc.service_name] = {
-          x: snap(20 + cIdx * 360),
-          y: snap(20 + rIdx * 220),
-        };
-      });
+    const colStride = CARD_W + 32;
+    const rowStride = CARD_H + 56;
+    const cols = Math.max(1, Math.min(maxCols, ordered.length));
+
+    ordered.forEach((svc, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      out[svc.service_name] = {
+        x: snap(20 + col * colStride),
+        y: snap(20 + row * rowStride),
+      };
     });
     return out;
+  }
+
+  function arrangeNotesBelowServices(
+    servicePositions: Record<string, NodePos>,
+    currentNotes: StickyNote[],
+  ): StickyNote[] {
+    if (currentNotes.length === 0) return currentNotes;
+    const coords = Object.values(servicePositions);
+    const maxServiceBottom =
+      coords.length > 0 ? Math.max(...coords.map((p) => p.y)) + CARD_H + 24 : 20;
+    const startY = snap(maxServiceBottom + 36);
+    const availW = viewportEl?.getBoundingClientRect().width ?? 1120;
+    const noteStrideX = NOTE_W + 28;
+    const noteCols = Math.max(1, Math.min(6, Math.floor((availW - 48) / noteStrideX)));
+
+    return currentNotes.map((note, idx) => ({
+      ...note,
+      x: snap(20 + (idx % noteCols) * noteStrideX),
+      y: snap(startY + Math.floor(idx / noteCols) * 160),
+    }));
   }
 
   function loadState(slug: string, list: ProjectRuntimeService[]) {
@@ -444,7 +479,9 @@
   }
 
   function autoArrange() {
-    positions = defaultLayout(services);
+    const nextPositions = defaultLayout(services);
+    positions = nextPositions;
+    notes = arrangeNotesBelowServices(nextPositions, notes);
     persistState();
     fitView();
   }
