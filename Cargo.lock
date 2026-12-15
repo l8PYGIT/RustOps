@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "rustops-agent"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "base64 0.22.1",
  "bollard",
@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "rustops-cli"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "axum",
  "clap",
@@ -1927,7 +1927,7 @@ dependencies = [
 
 [[package]]
 name = "rustops-protocol"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1938,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "rustops-server"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "argon2",
  "async-trait",

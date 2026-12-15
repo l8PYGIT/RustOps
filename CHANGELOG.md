@@ -2,6 +2,13 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [2.4.1] - 2026-12-15 — Compose Runtime Services Primary Promotion & Phantom App Fix
+
+### Fixed
+- **Eliminate Phantom `app` (`Missing`) Service on Compose Projects (`api/runtime_services.rs`, `agent/runtime_services.rs`):** Stops `rustops-server` from synthesizing a fallback `app` (`rustops-app-<slug>`) container for `compose` and unresolved `auto` projects when `working_dir` is unreadable or releases live under `current/`, strips stale fallback `app` entries in `rustops-agent` when the active release Compose file defines real services, reads `current/rustops.toml` (`[compose].service` and `[[components]] primary = true`), and promotes the authoritative Compose or component service to `Primary` while preserving single-container (`docker`/`static`) `rustops-app-<slug>` tracking.
+- **Managed PostgreSQL `db_mode` Consistency in Runtime Services & Topology (`api/runtime_services.rs`, `observability.rs`):** Recognizes canonical `"shared_postgres"` and `"dedicated_postgres"` database modes (plus `<working_dir>/current` active releases) in both Runtime Services discovery and Topology graph construction.
+- **`rustops-ready` Skill v2.4 Templates (`skills/rustops-ready/SKILL.md`):** Added copy-paste `[services.redis]` and extended `[[components]]` templates and updated pre-flight checks for v2.4.
+
 ## [2.4.0] - 2026-12-15 — Unified Runtime Services, Managed Redis/Valkey, CI Digests & Observability
 
 ### Added
