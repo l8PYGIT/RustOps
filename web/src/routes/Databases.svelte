@@ -996,7 +996,7 @@
   }}
 >
   {#if dropTarget}
-    <div class="p-5 space-y-4">
+    <div class="p-5 space-y-4 overflow-y-auto">
       <div class="space-y-1">
         <h1 id="drop-db-title" class="text-base font-semibold" style="color: var(--err);">
           Drop PostgreSQL Database?
@@ -1015,7 +1015,11 @@
           </span>
           <input
             type="text"
-            class="ro-input w-full rounded-lg px-3 py-2 text-xs mono-tabular"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            class="field-input mono-tabular"
             bind:value={dropConfirmName}
             placeholder={dropTarget.name}
           />
@@ -1069,7 +1073,7 @@
   }}
 >
   {#if connModalInfo}
-    <div class="p-5 space-y-4 text-xs">
+    <div class="p-5 space-y-4 text-xs overflow-y-auto">
       <div class="space-y-1">
         <h1 id="conn-modal-title" class="text-base font-semibold">
           Connection String — {connModalInfo.project_slug}
@@ -1141,7 +1145,7 @@
   }}
 >
   {#if sqliteRestoreTarget}
-    <div class="p-5 space-y-4 text-xs">
+    <div class="p-5 space-y-4 text-xs overflow-y-auto">
       <div class="space-y-1">
         <h1 id="sqlite-restore-title" class="text-base font-semibold">
           Restore SQLite Snapshot?
@@ -1157,7 +1161,11 @@
         <span class="text-[11px]" style="color: var(--muted);">Target SQLite Path in Container</span>
         <input
           type="text"
-          class="ro-input w-full rounded-lg px-3 py-2 text-xs mono-tabular"
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          class="field-input mono-tabular"
           bind:value={sqliteRestorePath}
           placeholder="/data/app.db"
         />

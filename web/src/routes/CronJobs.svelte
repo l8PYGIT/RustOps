@@ -592,7 +592,7 @@
     if (editorDialogEl) editorDialogEl.returnValue = '';
   }}
 >
-  <form method="POST" onsubmit={submitEditor} class="p-5 space-y-4 text-xs">
+  <form method="POST" autocomplete="off" onsubmit={submitEditor} class="p-5 space-y-4 text-xs overflow-y-auto">
     <div>
       <h1 id="cron-editor-title" class="text-base font-semibold">
         {editingJob ? `Edit Cron Job — ${editingJob.name}` : 'New Cron Job'}
@@ -617,7 +617,7 @@
         <span class="text-[11px] font-medium" style="color: var(--muted);">Name</span>
         <input
           type="text"
-          class="ro-input w-full rounded-lg px-3 py-2 text-xs"
+          class="field-input"
           bind:value={formName}
           placeholder="Nightly Postgres Backup"
           required
@@ -628,7 +628,7 @@
         <label class="block space-y-1">
           <span class="text-[11px] font-medium" style="color: var(--muted);">Action Type</span>
           <select
-            class="ro-input w-full rounded-lg px-3 py-2 text-xs"
+            class="field-input"
             bind:value={formActionKind}
             disabled={editingJob !== null}
           >
@@ -641,7 +641,7 @@
         <label class="block space-y-1">
           <span class="text-[11px] font-medium" style="color: var(--muted);">Target Project</span>
           <select
-            class="ro-input w-full rounded-lg px-3 py-2 text-xs"
+            class="field-input"
             bind:value={formProjectId}
             required
           >
@@ -658,7 +658,7 @@
           <span class="text-[11px] font-medium" style="color: var(--muted);">Schedule (UTC)</span>
           <input
             type="text"
-            class="ro-input w-full rounded-lg px-3 py-2 text-xs mono-tabular"
+            class="field-input mono-tabular"
             bind:value={formSchedule}
             oninput={() => refreshPreview(formSchedule)}
             placeholder="0 3 * * *"
@@ -700,7 +700,7 @@
             <span class="text-[11px] font-medium" style="color: var(--muted);">Command</span>
             <input
               type="text"
-              class="ro-input w-full rounded-lg px-3 py-2 text-xs mono-tabular"
+              class="field-input mono-tabular"
               bind:value={formCommand}
               placeholder="python manage.py clearsessions"
               required
@@ -712,7 +712,7 @@
             </span>
             <input
               type="text"
-              class="ro-input w-full rounded-lg px-3 py-2 text-xs mono-tabular"
+              class="field-input mono-tabular"
               bind:value={formService}
               placeholder="app"
             />
@@ -727,7 +727,7 @@
               </span>
               <input
                 type="text"
-                class="ro-input w-full rounded-lg px-3 py-2 text-xs mono-tabular"
+                class="field-input mono-tabular"
                 bind:value={formDbPath}
                 placeholder="/data/app.db"
               />
@@ -741,7 +741,7 @@
               type="number"
               min="0"
               max="365"
-              class="ro-input w-full rounded-lg px-3 py-2 text-xs mono-tabular"
+              class="field-input mono-tabular"
               bind:value={formRetention}
             />
           </label>

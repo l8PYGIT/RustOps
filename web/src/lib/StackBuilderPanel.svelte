@@ -910,7 +910,7 @@
                 <span class="text-[11px]" style="color: var(--muted);">Container SQLite Path</span>
                 <input
                   type="text"
-                  class="ro-input w-full rounded-lg px-3 py-1.5 text-xs mono-tabular"
+                  class="field-input mono-tabular !py-1.5 text-xs"
                   bind:value={uploadSqlitePath}
                   placeholder="/data/app.db"
                 />
@@ -918,7 +918,7 @@
               <label class="block space-y-1">
                 <span class="text-[11px]" style="color: var(--muted);">URL Format</span>
                 <select
-                  class="ro-input w-full rounded-lg px-3 py-1.5 text-xs"
+                  class="field-input !py-1.5 text-xs"
                   bind:value={uploadSqliteFormat}
                 >
                   <option value="file">Prisma / Drizzle (file:/data/app.db)</option>
@@ -932,7 +932,7 @@
             <label class="block space-y-1 max-w-xs">
               <span class="text-[11px]" style="color: var(--muted);">Target PostgreSQL Server</span>
               <select
-                class="ro-input w-full rounded-lg px-3 py-1.5 text-xs"
+                class="field-input !py-1.5 text-xs"
                 bind:value={uploadPgTargetMode}
               >
                 <option value="shared_postgres">Shared PostgreSQL (rustops-postgres)</option>
@@ -979,7 +979,7 @@
       if (migrateDialogEl) migrateDialogEl.returnValue = '';
     }}
   >
-    <form method="POST" onsubmit={submitMigrateDatabase} class="p-5 space-y-4">
+    <form method="POST" autocomplete="off" onsubmit={submitMigrateDatabase} class="p-5 space-y-4 overflow-y-auto">
       <div class="space-y-1">
         <h1 id="migrate-db-title" class="text-base font-semibold">
           Migrate PostgreSQL Data ({project.slug})
@@ -1000,7 +1000,7 @@
         <label class="block space-y-1">
           <span class="text-[11px] font-medium" style="color: var(--muted);">Target Server</span>
           <select
-            class="ro-input w-full rounded-lg px-3 py-2 text-xs"
+            class="field-input"
             bind:value={migrateTargetMode}
           >
             {#if project.db_mode !== 'shared_postgres'}
@@ -1022,7 +1022,13 @@
             </span>
             <input
               type="password"
-              class="ro-input w-full rounded-lg px-3 py-2 text-xs mono-tabular"
+              autocomplete="new-password"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              data-1p-ignore
+              data-lpignore="true"
+              class="field-input mono-tabular"
               bind:value={migrateExternalUrl}
               placeholder="postgres://user:pass@host:5432/dbname"
               required

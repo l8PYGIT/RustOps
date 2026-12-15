@@ -472,6 +472,12 @@
           <input
             id="cred-secret"
             type="password"
+            autocomplete="new-password"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            data-1p-ignore
+            data-lpignore="true"
             required
             placeholder="github_pat_... or ghp_..."
             bind:value={secret}
@@ -613,6 +619,12 @@
                     <div class="flex flex-wrap items-center gap-2">
                       <input
                         type="password"
+                        autocomplete="new-password"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        data-1p-ignore
+                        data-lpignore="true"
                         aria-label="New token for {cred.name}"
                         placeholder="Paste new Personal Access Token…"
                         bind:value={rotateSecret}
@@ -739,6 +751,12 @@
             <input
               id="reg-token"
               type="password"
+              autocomplete="new-password"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              data-1p-ignore
+              data-lpignore="true"
               required
               placeholder={registryTokenPlaceholder(regPreset)}
               bind:value={regToken}
@@ -894,6 +912,12 @@
                       <div class="flex flex-wrap items-center gap-2">
                         <input
                           type="password"
+                          autocomplete="new-password"
+                          autocorrect="off"
+                          autocapitalize="none"
+                          spellcheck="false"
+                          data-1p-ignore
+                          data-lpignore="true"
                           aria-label="New registry token for {reg.name}"
                           placeholder="Paste new registry password or token…"
                           bind:value={rotateRegSecret}

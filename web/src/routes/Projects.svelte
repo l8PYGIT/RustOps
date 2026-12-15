@@ -1477,6 +1477,12 @@
                   <input
                     id="env-value"
                     type="password"
+                    autocomplete="new-password"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    data-1p-ignore
+                    data-lpignore="true"
                     required
                     placeholder="••••••••••••"
                     bind:value={envValue}
@@ -1601,6 +1607,12 @@
                   <input
                     id="edit-hc"
                     type="text"
+                    autocomplete="off"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    data-1p-ignore
+                    data-lpignore="true"
                     placeholder="/health"
                     bind:value={editHealthPath}
                     class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
@@ -1643,6 +1655,12 @@
                 <input
                   id="edit-token"
                   type="password"
+                  autocomplete="new-password"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  data-1p-ignore
+                  data-lpignore="true"
                   placeholder={detail.has_git_token ? 'Per-project token set (enter new to rotate)' : 'ghp_... (only if not using a saved credential)'}
                   bind:value={editGitToken}
                   class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"
@@ -2218,6 +2236,12 @@
               <input
                 id="new-token"
                 type="password"
+                autocomplete="new-password"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                data-1p-ignore
+                data-lpignore="true"
                 placeholder="ghp_... (or select a Saved Credential above)"
                 bind:value={formGitToken}
                 class="w-full rounded-md border px-3 py-2 text-base sm:text-xs mono-tabular"

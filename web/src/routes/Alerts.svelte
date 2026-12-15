@@ -201,7 +201,18 @@
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label class="space-y-1">
             <span style="color: var(--muted);">Bot Token (encrypted)</span>
-            <input type="password" class="field-input mono-tabular" bind:value={botToken} required />
+            <input
+              type="password"
+              autocomplete="new-password"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              data-1p-ignore
+              data-lpignore="true"
+              class="field-input mono-tabular"
+              bind:value={botToken}
+              required
+            />
           </label>
           <label class="space-y-1">
             <span style="color: var(--muted);">Chat ID</span>
@@ -211,7 +222,20 @@
       {:else if kind === 'discord' || kind === 'webhook'}
         <label class="block space-y-1">
           <span style="color: var(--muted);">HTTPS Webhook URL (encrypted)</span>
-          <input type="password" maxlength="512" class="field-input mono-tabular" bind:value={webhookUrl} placeholder="https://..." required />
+          <input
+            type="password"
+            autocomplete="new-password"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            data-1p-ignore
+            data-lpignore="true"
+            maxlength="512"
+            class="field-input mono-tabular"
+            bind:value={webhookUrl}
+            placeholder="https://..."
+            required
+          />
         </label>
       {:else}
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">

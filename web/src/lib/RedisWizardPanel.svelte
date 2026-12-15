@@ -345,6 +345,12 @@
           <span style="color: var(--muted);">External Redis URL (stored encrypted)</span>
           <input
             type="password"
+            autocomplete="new-password"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            data-1p-ignore
+            data-lpignore="true"
             maxlength="512"
             class="field-input mono-tabular"
             bind:value={externalUrl}
