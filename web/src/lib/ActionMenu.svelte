@@ -163,6 +163,15 @@
     open = false;
   });
 
+  function portalToBody(node: HTMLElement) {
+    document.body.appendChild(node);
+    return {
+      destroy() {
+        node.remove();
+      },
+    };
+  }
+
   function itemColor(tone?: 'default' | 'warn' | 'danger'): string {
     if (tone === 'danger') return 'color: var(--err);';
     if (tone === 'warn') return 'color: var(--warn);';
@@ -180,6 +189,7 @@
   aria-haspopup="menu"
   aria-expanded={open}
   {disabled}
+  onpointerdown={(e) => e.stopPropagation()}
   onclick={toggleMenu}
   onkeydown={handleTriggerKeyDown}
 >
@@ -192,6 +202,7 @@
 
 {#if open}
   <div
+    use:portalToBody
     bind:this={menuEl}
     role="menu"
     tabindex="-1"
