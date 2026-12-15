@@ -4,6 +4,7 @@
     createNotificationChannel,
     deleteNotificationChannel,
     dispatchTestAlert,
+    formatCount,
     formatTimestamp,
     isAbortError,
     listAlertsAndChannels,
@@ -34,6 +35,12 @@
   let testing = $state(false);
 
   let controller: AbortController | null = null;
+  const PAGE_SIZE = 50;
+  let alertsPage = $state(1);
+  let totalAlertsPages = $derived(Math.max(1, Math.ceil(alerts.length / PAGE_SIZE)));
+  let visibleAlerts = $derived(
+    alerts.slice((alertsPage - 1) * PAGE_SIZE, alertsPage * PAGE_SIZE),
+  );
 
   async function loadAll() {
     controller?.abort();
@@ -46,6 +53,7 @@
       if (ctrl.signal.aborted) return;
       channels = res.channels;
       alerts = res.alerts;
+      alertsPage = 1;
       supportedEvents = res.supported_events;
     } catch (err) {
       if (isAbortError(err)) return;
@@ -164,7 +172,7 @@
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <label class="space-y-1">
           <span style="color: var(--muted);">Channel Name</span>
-          <input type="text" class="field-input" bind:value={name} placeholder="Ops Telegram" required />
+          <input type="text" maxlength="120" class="field-input" bind:value={name} placeholder="Ops Telegram" required />
         </label>
         <label class="space-y-1">
           <span style="color: var(--muted);">Provider</span>
@@ -203,21 +211,21 @@
       {:else if kind === 'discord' || kind === 'webhook'}
         <label class="block space-y-1">
           <span style="color: var(--muted);">HTTPS Webhook URL (encrypted)</span>
-          <input type="password" class="field-input mono-tabular" bind:value={webhookUrl} placeholder="https://..." required />
+          <input type="password" maxlength="512" class="field-input mono-tabular" bind:value={webhookUrl} placeholder="https://..." required />
         </label>
       {:else}
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           <label class="space-y-1">
             <span style="color: var(--muted);">SMTP URL</span>
-            <input type="text" class="field-input mono-tabular" bind:value={smtpUrl} placeholder="smtps://mail.example.com" required />
+            <input type="text" maxlength="255" class="field-input mono-tabular" bind:value={smtpUrl} placeholder="smtps://mail.example.com" required />
           </label>
           <label class="space-y-1">
             <span style="color: var(--muted);">From</span>
-            <input type="email" class="field-input" bind:value={emailFrom} required />
+            <input type="email" maxlength="254" class="field-input" bind:value={emailFrom} required />
           </label>
           <label class="space-y-1">
             <span style="color: var(--muted);">To</span>
-            <input type="email" class="field-input" bind:value={emailTo} required />
+            <input type="email" maxlength="254" class="field-input" bind:value={emailTo} required />
           </label>
         </div>
       {/if}
@@ -232,7 +240,7 @@
     </form>
 
     <div class="panel-card p-5 space-y-3 text-xs">
-      <h2 class="text-sm font-semibold">Configured Channels ({channels.length})</h2>
+      <h2 class="text-sm font-semibold">Configured Channels ({formatCount(channels.length)})</h2>
       {#if loading}
         <p style="color: var(--muted);">Loading channels…</p>
       {:else if errorMessage}
@@ -240,18 +248,19 @@
       {:else if channels.length === 0}
         <p style="color: var(--muted);">No alert channels configured yet.</p>
       {:else}
-        <div class="space-y-2">
+        <div class="space-y-2 max-h-96 overflow-y-auto">
           {#each channels as ch (ch.id)}
-            <div class="flex items-center justify-between gap-2 rounded border px-3 py-2">
-              <div>
-                <div class="font-medium">{ch.name}</div>
-                <div class="mono-tabular text-[11px]" style="color: var(--muted);">
-                  {ch.kind} · min={ch.min_severity} · cooldown={ch.cooldown_secs}s · {ch.events.length} events
+            <div class="flex items-start justify-between gap-2 rounded border px-3 py-2 min-w-0">
+              <div class="min-w-0 flex-1">
+                <div class="font-medium wrap-anywhere">{ch.name}</div>
+                <div class="mono-tabular text-[11px] wrap-anywhere" style="color: var(--muted);">
+                  {ch.kind} · min={ch.min_severity} · cooldown={formatCount(ch.cooldown_secs)}s ·
+                  {ch.events.length === 1 ? '1 event' : `${formatCount(ch.events.length)} events`}
                 </div>
               </div>
               <button
                 type="button"
-                class="btn-secondary rounded px-2 py-1 text-xs"
+                class="btn-secondary rounded px-2 py-1 text-xs shrink-0 whitespace-nowrap"
                 style="border-color: var(--err-border); color: var(--err);"
                 onclick={() => handleDelete(ch.id)}
               >
@@ -265,36 +274,64 @@
   </div>
 
   <div class="panel-card p-5 space-y-3 text-xs">
-    <h2 class="text-sm font-semibold">Alert &amp; Recovery History ({alerts.length})</h2>
+    <h2 class="text-sm font-semibold">Alert &amp; Recovery History ({formatCount(alerts.length)})</h2>
     {#if alerts.length === 0}
       <p style="color: var(--muted);">No alert events recorded yet.</p>
     {:else}
       <div class="space-y-2">
-        {#each alerts as ev (ev.id)}
-          <div class="flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2">
-            <div class="space-y-0.5">
-              <div class="flex items-center gap-2">
+        {#each visibleAlerts as ev (ev.id)}
+          <div class="flex flex-wrap items-start justify-between gap-2 rounded border px-3 py-2 min-w-0">
+            <div class="space-y-0.5 min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-1.5 min-w-0">
                 <span
-                  class="rounded-full border px-2 py-0.5 text-[10px] uppercase font-medium"
+                  class="rounded-full border px-2 py-0.5 text-[10px] uppercase font-medium shrink-0 whitespace-nowrap"
                   style={ev.state === 'resolved'
                     ? 'background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);'
                     : 'background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);'}
                 >
                   {ev.state}
                 </span>
-                <span class="font-medium">{ev.title}</span>
-                <span class="mono-tabular text-[11px]" style="color: var(--muted);">
+                <span class="font-medium wrap-anywhere">{ev.title}</span>
+                <span class="mono-tabular text-[11px] wrap-anywhere" style="color: var(--muted);">
                   ({ev.event_type} · {ev.severity})
                 </span>
               </div>
-              <div style="color: var(--muted);">{ev.message} — {ev.delivery_status}</div>
+              <div class="wrap-anywhere" style="color: var(--muted);">
+                {ev.message.trim() ? `${ev.message} — ${ev.delivery_status}` : ev.delivery_status}
+              </div>
             </div>
-            <span class="mono-tabular" style="color: var(--muted);">
+            <span class="mono-tabular shrink-0 whitespace-nowrap" style="color: var(--muted);">
               {formatTimestamp(ev.created_at)}
             </span>
           </div>
         {/each}
       </div>
+      {#if totalAlertsPages > 1}
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t text-xs" style="color: var(--muted);">
+          <span class="mono-tabular">
+            Showing {formatCount((alertsPage - 1) * PAGE_SIZE + 1)}–{formatCount(Math.min(alertsPage * PAGE_SIZE, alerts.length))} of {formatCount(alerts.length)} alerts
+          </span>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="btn-secondary rounded px-2.5 py-1 text-xs disabled:opacity-50"
+              disabled={alertsPage <= 1}
+              onclick={() => (alertsPage = Math.max(1, alertsPage - 1))}
+            >
+              Previous
+            </button>
+            <span class="mono-tabular">Page {alertsPage} / {totalAlertsPages}</span>
+            <button
+              type="button"
+              class="btn-secondary rounded px-2.5 py-1 text-xs disabled:opacity-50"
+              disabled={alertsPage >= totalAlertsPages}
+              onclick={() => (alertsPage = Math.min(totalAlertsPages, alertsPage + 1))}
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      {/if}
     {/if}
   </div>
 </div>

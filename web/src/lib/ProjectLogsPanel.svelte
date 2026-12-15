@@ -267,10 +267,10 @@
       <div class="text-xs font-semibold" style="color: var(--err);">Crash Timeline</div>
       <div class="space-y-1 text-xs">
         {#each crashTimeline as ev (ev.service + ev.timestamp)}
-          <div class="flex flex-wrap items-center gap-2 mono-tabular">
-            <span style="color: var(--muted);">{formatTimestamp(ev.timestamp)}</span>
-            <span class="font-semibold">{ev.service}</span>
-            <span>{ev.reason}</span>
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 mono-tabular min-w-0 wrap-anywhere">
+            <span class="shrink-0" style="color: var(--muted);">{formatTimestamp(ev.timestamp)}</span>
+            <span class="font-semibold wrap-anywhere">{ev.service}</span>
+            <span class="min-w-0 wrap-anywhere">{ev.reason}</span>
           </div>
         {/each}
       </div>
@@ -293,24 +293,27 @@
     </div>
   {:else}
     <div
-      class="panel-card p-3 max-h-[32rem] overflow-y-auto mono-tabular text-[11px] leading-relaxed space-y-1"
+      class="panel-card p-3 max-h-[32rem] overflow-y-auto mono-tabular text-[11px] leading-relaxed space-y-1.5"
       style="background-color: var(--bg);"
     >
       {#each entries as entry, idx (idx)}
-        <div class="flex items-start gap-2 wrap-anywhere">
-          <span class="shrink-0" style="color: var(--muted);">
+        <div class="flex flex-wrap sm:flex-nowrap items-start gap-x-2 gap-y-0.5 min-w-0">
+          <span class="shrink-0 whitespace-nowrap" style="color: var(--muted);">
             {entry.timestamp ? formatTimestamp(entry.timestamp) : '—'}
           </span>
           <span
-            class="shrink-0 rounded px-1.5 py-0.2 border text-[10px]"
+            class="shrink-0 max-w-44 truncate rounded px-1.5 py-0.2 border text-[10px]"
+            title={entry.service}
             style="background-color: var(--surface-elevated); color: var(--accent);"
           >
             {entry.service}
           </span>
-          <span class="shrink-0 uppercase text-[10px]" style={levelColor(entry.level)}>
+          <span class="shrink-0 whitespace-nowrap uppercase text-[10px]" style={levelColor(entry.level)}>
             {entry.level}
           </span>
-          <span style={levelColor(entry.level)}>{entry.line}</span>
+          <span class="min-w-0 flex-1 basis-full sm:basis-0 wrap-anywhere" style={levelColor(entry.level)}>
+            {entry.line}
+          </span>
         </div>
       {/each}
     </div>

@@ -2312,8 +2312,30 @@ export function formatUptime(secs: number | null | undefined): string {
 export function formatTimestamp(iso: string | null | undefined): string {
   if (!iso) return '—';
   const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
+  if (Number.isNaN(parsed.getTime()) || parsed.getTime() <= 0) return '—';
   return parsed.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, 'Z');
+}
+
+const countFormatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+const compactCountFormatter = new Intl.NumberFormat(undefined, {
+  notation: 'compact',
+  maximumFractionDigits: 1,
+});
+
+export function formatCount(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return countFormatter.format(Math.round(value));
+}
+
+export function formatCompactCount(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return compactCountFormatter.format(value);
+}
+
+export function middleTruncate(text: string, maxLen = 42): string {
+  if (text.length <= maxLen) return text;
+  const keep = Math.max(6, Math.floor((maxLen - 1) / 2));
+  return `${text.slice(0, keep)}…${text.slice(text.length - keep)}`;
 }
 
 export function formatPercent(used: number, total: number): number {

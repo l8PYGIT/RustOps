@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import {
     connectTopologyLink,
+    formatCount,
     getTopologyGraph,
     isAbortError,
     type TopologyGraph,
@@ -21,6 +22,15 @@
   let connecting = $state(false);
 
   let controller: AbortController | null = null;
+  const PAGE_SIZE = 50;
+  let nodesPage = $state(1);
+
+  let totalNodePages = $derived(
+    graph ? Math.max(1, Math.ceil(graph.nodes.length / PAGE_SIZE)) : 1,
+  );
+  let visibleNodes = $derived(
+    graph ? graph.nodes.slice((nodesPage - 1) * PAGE_SIZE, nodesPage * PAGE_SIZE) : [],
+  );
 
   function healthColor(h: string): string {
     switch (h) {
@@ -43,6 +53,7 @@
     errorMessage = null;
     try {
       graph = await getTopologyGraph(ctrl.signal);
+      nodesPage = 1;
     } catch (err) {
       if (isAbortError(err)) return;
       errorMessage = err instanceof Error ? err.message : 'Failed loading dependency graph';
@@ -130,7 +141,7 @@
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
       <div class="lg:col-span-2 panel-card p-5 space-y-4">
         <h2 class="text-sm font-semibold">
-          Live Nodes ({graph.nodes.length}) &amp; Directional Edges ({graph.edges.length})
+          Live Nodes ({formatCount(graph.nodes.length)}) &amp; Directional Edges ({formatCount(graph.edges.length)})
         </h2>
 
         {#if graph.nodes.length === 0}
@@ -139,27 +150,27 @@
           </p>
         {:else}
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            {#each graph.nodes as node (node.id)}
+            {#each visibleNodes as node (node.id)}
               <button
                 type="button"
-                class="choice-card p-3 text-left space-y-1"
+                class="choice-card p-3 text-left space-y-1 min-w-0"
                 data-selected={selectedNode?.id === node.id}
                 onclick={() => (selectedNode = node)}
               >
-                <div class="flex items-center justify-between gap-2">
-                  <span class="inline-flex items-center gap-2 text-xs font-semibold truncate">
+                <div class="flex items-center justify-between gap-2 min-w-0">
+                  <span class="inline-flex items-center gap-2 text-xs font-semibold min-w-0 flex-1">
                     <span
                       class="h-2 w-2 rounded-full shrink-0"
                       style={`background-color: ${healthColor(node.health)};`}
                     ></span>
-                    <span class="truncate">{node.label}</span>
+                    <span class="truncate" title={node.label}>{node.label}</span>
                   </span>
-                  <span class="rounded border px-1.5 py-0.5 text-[10px] uppercase" style="color: var(--muted);">
+                  <span class="rounded border px-1.5 py-0.5 text-[10px] uppercase whitespace-nowrap shrink-0" style="color: var(--muted);">
                     {node.kind}
                   </span>
                 </div>
                 {#if node.detail}
-                  <div class="text-[11px] mono-tabular truncate" style="color: var(--muted);">
+                  <div class="text-[11px] mono-tabular truncate" title={node.detail} style="color: var(--muted);">
                     {node.detail}
                   </div>
                 {/if}
@@ -167,17 +178,49 @@
             {/each}
           </div>
 
+          {#if totalNodePages > 1}
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs" style="color: var(--muted);">
+              <span class="mono-tabular">
+                Showing {formatCount((nodesPage - 1) * PAGE_SIZE + 1)}–{formatCount(Math.min(nodesPage * PAGE_SIZE, graph.nodes.length))} of {formatCount(graph.nodes.length)} nodes
+              </span>
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  class="btn-secondary rounded px-2.5 py-1 text-xs disabled:opacity-50"
+                  disabled={nodesPage <= 1}
+                  onclick={() => (nodesPage = Math.max(1, nodesPage - 1))}
+                >
+                  Previous
+                </button>
+                <span class="mono-tabular">Page {nodesPage} / {totalNodePages}</span>
+                <button
+                  type="button"
+                  class="btn-secondary rounded px-2.5 py-1 text-xs disabled:opacity-50"
+                  disabled={nodesPage >= totalNodePages}
+                  onclick={() => (nodesPage = Math.min(totalNodePages, nodesPage + 1))}
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          {/if}
+
           {#if graph.edges.length > 0}
             <div class="pt-3 border-t space-y-1.5 text-xs">
-              <div class="font-medium" style="color: var(--muted);">Dependency Direction</div>
+              <div class="font-medium" style="color: var(--muted);">
+                Dependency Direction
+                {#if graph.edges.length > 200}
+                  <span> (showing first 200 of {formatCount(graph.edges.length)})</span>
+                {/if}
+              </div>
               <div class="space-y-1 max-h-56 overflow-y-auto mono-tabular text-[11px]">
-                {#each graph.edges as edge, idx (idx)}
-                  <div class="flex items-center gap-2">
-                    <span>{edge.from}</span>
-                    <span style="color: var(--accent);">—[{edge.relation}]→</span>
-                    <span>{edge.to}</span>
+                {#each graph.edges.slice(0, 200) as edge, idx (idx)}
+                  <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0 wrap-anywhere">
+                    <span class="wrap-anywhere">{edge.from}</span>
+                    <span class="wrap-anywhere" style="color: var(--accent);">—[{edge.relation}]→</span>
+                    <span class="wrap-anywhere">{edge.to}</span>
                     {#if !edge.required}
-                      <span style="color: var(--muted);">(optional)</span>
+                      <span class="whitespace-nowrap" style="color: var(--muted);">(optional)</span>
                     {/if}
                   </div>
                 {/each}
@@ -195,7 +238,7 @@
         </p>
         <label class="block space-y-1">
           <span style="color: var(--muted);">Source Project Slug</span>
-          <input type="text" class="field-input mono-tabular" bind:value={srcProject} placeholder="loopy-drive" required />
+          <input type="text" maxlength="120" class="field-input mono-tabular" bind:value={srcProject} placeholder="loopy-drive" required />
         </label>
         <label class="block space-y-1">
           <span style="color: var(--muted);">Target Kind</span>
@@ -208,7 +251,7 @@
         </label>
         <label class="block space-y-1">
           <span style="color: var(--muted);">Target Identifier</span>
-          <input type="text" class="field-input mono-tabular" bind:value={targetRef} placeholder="selfl8-server" required />
+          <input type="text" maxlength="120" class="field-input mono-tabular" bind:value={targetRef} placeholder="selfl8-server" required />
         </label>
         <button
           type="submit"

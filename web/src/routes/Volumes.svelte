@@ -3,9 +3,11 @@
   import {
     backupVolume,
     formatBytes,
+    formatCount,
     formatTimestamp,
     isAbortError,
     listVolumes,
+    middleTruncate,
     migrateVolume,
     previewVolumeCleanup,
     pruneOrphanedVolumes,
@@ -37,6 +39,13 @@
   let migrating = $state(false);
 
   let controller: AbortController | null = null;
+  const PAGE_SIZE = 50;
+  let currentPage = $state(1);
+
+  let totalPages = $derived(Math.max(1, Math.ceil(volumes.length / PAGE_SIZE)));
+  let visibleVolumes = $derived(
+    volumes.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
+  );
 
   async function loadAll(silent = false) {
     controller?.abort();
@@ -51,6 +60,7 @@
       if (ctrl.signal.aborted) return;
       volumes = res.volumes;
       backups = res.backups;
+      currentPage = 1;
       viewState = volumes.length === 0 ? 'empty' : 'synced';
     } catch (err) {
       if (isAbortError(err)) return;
@@ -222,24 +232,30 @@
             </tr>
           </thead>
           <tbody>
-            {#each volumes as vol (vol.name)}
+            {#each visibleVolumes as vol (vol.name)}
               <tr class="table-row border-b last:border-b-0">
-                <td class="px-4 py-3 align-top">
-                  <div class="font-medium mono-tabular">{vol.name}</div>
-                  {#if vol.created_at}
+                <td class="px-4 py-3 align-top max-w-[16rem]">
+                  <div class="font-medium mono-tabular wrap-anywhere" title={vol.name}>
+                    {middleTruncate(vol.name, 38)}
+                  </div>
+                  {#if vol.created_at && formatTimestamp(vol.created_at) !== '—'}
                     <div class="text-[11px] mono-tabular" style="color: var(--muted);">
                       Created {formatTimestamp(vol.created_at)}
                     </div>
                   {/if}
                 </td>
-                <td class="px-4 py-3 align-top mono-tabular">
-                  {vol.project_slug ?? '—'}
+                <td class="px-4 py-3 align-top mono-tabular max-w-[11rem] wrap-anywhere" title={vol.project_slug ?? undefined}>
+                  {vol.project_slug ? middleTruncate(vol.project_slug, 28) : '—'}
                 </td>
-                <td class="px-4 py-3 align-top">
+                <td class="px-4 py-3 align-top max-w-[16rem]">
                   {#if vol.attached_containers.length > 0}
-                    <div class="mono-tabular">{vol.attached_containers.join(', ')}</div>
+                    <div class="mono-tabular wrap-anywhere" title={vol.attached_containers.join(', ')}>
+                      {vol.attached_containers.length > 2
+                        ? `${vol.attached_containers.slice(0, 2).map((c) => middleTruncate(c, 28)).join(', ')} +${vol.attached_containers.length - 2}`
+                        : vol.attached_containers.map((c) => middleTruncate(c, 34)).join(', ')}
+                    </div>
                     {#if vol.mount_paths.length > 0}
-                      <div class="text-[11px] mono-tabular" style="color: var(--muted);">
+                      <div class="text-[11px] mono-tabular wrap-anywhere" style="color: var(--muted);">
                         {vol.mount_paths.join(', ')}
                       </div>
                     {/if}
@@ -250,11 +266,11 @@
                 <td class="px-4 py-3 align-top mono-tabular whitespace-nowrap">
                   {vol.size_bytes !== null ? formatBytes(vol.size_bytes) : '—'}
                 </td>
-                <td class="px-4 py-3 align-top space-y-1">
+                <td class="px-4 py-3 align-top space-y-1 whitespace-nowrap">
                   <div class="flex flex-wrap gap-1">
                     {#if vol.persistent_protected}
                       <span
-                        class="rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                        class="rounded-full border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap"
                         style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
                       >
                         Protected
@@ -262,7 +278,7 @@
                     {/if}
                     {#if vol.orphaned}
                       <span
-                        class="rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                        class="rounded-full border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap"
                         style="background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);"
                       >
                         Orphaned
@@ -270,7 +286,7 @@
                     {/if}
                   </div>
                   <div class="text-[11px] mono-tabular" style="color: var(--muted);">
-                    {vol.backup_count} backup{vol.backup_count === 1 ? '' : 's'}
+                    {formatCount(vol.backup_count)} backup{vol.backup_count === 1 ? '' : 's'}
                   </div>
                 </td>
                 <td class="px-4 py-3 align-top text-right whitespace-nowrap space-x-1.5">
@@ -299,6 +315,32 @@
           </tbody>
         </table>
       </div>
+      {#if totalPages > 1}
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2.5 text-xs" style="color: var(--muted);">
+          <span class="mono-tabular">
+            Showing {formatCount((currentPage - 1) * PAGE_SIZE + 1)}–{formatCount(Math.min(currentPage * PAGE_SIZE, volumes.length))} of {formatCount(volumes.length)} volumes
+          </span>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="btn-secondary rounded px-2.5 py-1 text-xs disabled:opacity-50"
+              disabled={currentPage <= 1}
+              onclick={() => (currentPage = Math.max(1, currentPage - 1))}
+            >
+              Previous
+            </button>
+            <span class="mono-tabular">Page {currentPage} / {totalPages}</span>
+            <button
+              type="button"
+              class="btn-secondary rounded px-2.5 py-1 text-xs disabled:opacity-50"
+              disabled={currentPage >= totalPages}
+              onclick={() => (currentPage = Math.min(totalPages, currentPage + 1))}
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      {/if}
     </div>
 
     {#if backups.length > 0}
@@ -306,18 +348,19 @@
         <h2 class="text-sm font-semibold">Volume Backups</h2>
         <div class="space-y-2 text-xs">
           {#each backups as b (b.filename)}
-            <div class="flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2">
-              <div class="mono-tabular">
-                <span class="font-medium">{b.filename}</span>
+            <div class="flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2 min-w-0">
+              <div class="mono-tabular min-w-0 flex-1 wrap-anywhere" title={b.filename}>
+                <span class="font-medium">{middleTruncate(b.filename, 48)}</span>
                 <span style="color: var(--muted);"> ({formatBytes(b.size_bytes)})</span>
               </div>
               <button
                 type="button"
-                class="btn-secondary rounded px-2.5 py-1 text-xs disabled:opacity-60"
+                class="btn-secondary rounded px-2.5 py-1 text-xs shrink-0 disabled:opacity-60"
                 disabled={busyVol !== null}
+                title={`Restore to ${b.volume_name}`}
                 onclick={() => handleRestore(b)}
               >
-                Restore to {b.volume_name}
+                Restore to {middleTruncate(b.volume_name, 24)}
               </button>
             </div>
           {/each}

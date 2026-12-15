@@ -4,6 +4,8 @@
     applyProjectRedis,
     backupProjectRedis,
     formatBytes,
+    formatCompactCount,
+    formatCount,
     formatUptime,
     getProjectRedis,
     getProjectRedisMetrics,
@@ -307,12 +309,12 @@
 
       <label class="space-y-1">
         <span style="color: var(--muted);">Image</span>
-        <input type="text" class="field-input mono-tabular" bind:value={image} />
+        <input type="text" maxlength="200" class="field-input mono-tabular" bind:value={image} />
       </label>
 
       <label class="space-y-1">
         <span style="color: var(--muted);">Max Memory</span>
-        <input type="text" class="field-input mono-tabular" bind:value={maxmemory} placeholder="64mb" />
+        <input type="text" maxlength="32" class="field-input mono-tabular" bind:value={maxmemory} placeholder="64mb" />
       </label>
 
       <label class="space-y-1">
@@ -328,13 +330,13 @@
 
       <label class="space-y-1">
         <span style="color: var(--muted);">Env Variable Key</span>
-        <input type="text" class="field-input mono-tabular" bind:value={envKey} placeholder="REDIS_URL" />
+        <input type="text" maxlength="64" class="field-input mono-tabular" bind:value={envKey} placeholder="REDIS_URL" />
       </label>
 
       {#if mode === 'unix'}
         <label class="space-y-1 sm:col-span-2">
           <span style="color: var(--muted);">Unix Socket Path</span>
-          <input type="text" class="field-input mono-tabular" bind:value={unixSocketPath} />
+          <input type="text" maxlength="255" class="field-input mono-tabular" bind:value={unixSocketPath} />
         </label>
       {/if}
 
@@ -343,6 +345,7 @@
           <span style="color: var(--muted);">External Redis URL (stored encrypted)</span>
           <input
             type="password"
+            maxlength="512"
             class="field-input mono-tabular"
             bind:value={externalUrl}
             placeholder="rediss://user:pass@host:6379/0"
@@ -392,26 +395,38 @@
               {metrics.maxmemory_bytes > 0 ? formatBytes(metrics.maxmemory_bytes) : '∞'}
             </div>
           </div>
-          <div class="rounded border p-2.5">
+          <div class="rounded border p-2.5 min-w-0">
             <div class="text-[10px]" style="color: var(--muted);">Hit Ratio</div>
-            <div class="mono-tabular font-medium">{metrics.hit_ratio.toFixed(1)}%</div>
-            <div class="text-[10px] mono-tabular" style="color: var(--muted);">
-              {metrics.keyspace_hits}h / {metrics.keyspace_misses}m
+            <div class="mono-tabular font-medium">
+              {Math.max(0, Math.min(100, metrics.hit_ratio)).toFixed(1)}%
+            </div>
+            <div
+              class="text-[10px] mono-tabular truncate"
+              title={`Hits: ${formatCount(metrics.keyspace_hits)} / Misses: ${formatCount(metrics.keyspace_misses)}`}
+              style="color: var(--muted);"
+            >
+              {formatCompactCount(metrics.keyspace_hits)} hits / {formatCompactCount(metrics.keyspace_misses)} miss
             </div>
           </div>
-          <div class="rounded border p-2.5">
+          <div class="rounded border p-2.5 min-w-0">
             <div class="text-[10px]" style="color: var(--muted);">Clients / Ops/s</div>
-            <div class="mono-tabular font-medium">
-              {metrics.connected_clients} / {metrics.ops_per_sec}
+            <div
+              class="mono-tabular font-medium truncate"
+              title={`${formatCount(metrics.connected_clients)} clients / ${formatCount(metrics.ops_per_sec)} ops/s`}
+            >
+              {formatCount(metrics.connected_clients)} / {formatCompactCount(metrics.ops_per_sec)}
             </div>
           </div>
-          <div class="rounded border p-2.5">
+          <div class="rounded border p-2.5 min-w-0">
             <div class="text-[10px]" style="color: var(--muted);">Evicted / Expired</div>
-            <div class="mono-tabular font-medium">
-              {metrics.evicted_keys} / {metrics.expired_keys}
+            <div
+              class="mono-tabular font-medium truncate"
+              title={`Evicted: ${formatCount(metrics.evicted_keys)} / Expired: ${formatCount(metrics.expired_keys)}`}
+            >
+              {formatCompactCount(metrics.evicted_keys)} / {formatCompactCount(metrics.expired_keys)}
             </div>
           </div>
-          <div class="rounded border p-2.5">
+          <div class="rounded border p-2.5 min-w-0">
             <div class="text-[10px]" style="color: var(--muted);">Frag / Latency</div>
             <div class="mono-tabular font-medium">
               {metrics.fragmentation_ratio.toFixed(2)}x / {metrics.ping_latency_ms.toFixed(2)}ms

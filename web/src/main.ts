@@ -7,6 +7,15 @@ if (!target) {
   throw new Error('Root element #app not found');
 }
 
-const app = mount(App, { target });
+const isDevBreakUi =
+  import.meta.env.DEV &&
+  typeof window !== 'undefined' &&
+  new URLSearchParams(window.location.search).has('break_ui');
 
-export default app;
+if (isDevBreakUi) {
+  void import('./dev/DevBreakHarness.svelte').then(({ default: DevBreakHarness }) => {
+    mount(DevBreakHarness, { target });
+  });
+} else {
+  mount(App, { target });
+}

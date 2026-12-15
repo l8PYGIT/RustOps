@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import {
     formatBytes,
+    formatCount,
     formatUptime,
     getProjectRuntimeServices,
     inspectProjectService,
@@ -33,6 +34,17 @@
   let busyKey = $state<string | null>(null);
   let refreshing = $state(false);
   let loadController: AbortController | null = null;
+  const PAGE_SIZE = 50;
+  let currentPage = $state(1);
+
+  let totalPages = $derived(
+    snapshot ? Math.max(1, Math.ceil(snapshot.services.length / PAGE_SIZE)) : 1,
+  );
+  let visibleServices = $derived(
+    snapshot
+      ? snapshot.services.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE)
+      : [],
+  );
 
   // Inspect modal state (native <dialog>)
   let inspectDialog = $state<HTMLDialogElement | null>(null);
@@ -102,6 +114,7 @@
       const snap = await getProjectRuntimeServices(project.slug, true, ctrl.signal);
       if (ctrl.signal.aborted) return;
       snapshot = snap;
+      currentPage = 1;
       viewState = snap.services.length === 0 ? 'empty' : 'synced';
     } catch (err) {
       if (isAbortError(err)) return;
@@ -246,27 +259,27 @@
     </div>
   {:else}
     <div class="space-y-3">
-      {#each snapshot.services as svc (svc.service_name + ':' + (svc.container_id ?? 'missing'))}
+      {#each visibleServices as svc (svc.service_name + ':' + (svc.container_id ?? 'missing'))}
         <article class="panel-card p-4 space-y-3">
           <div class="flex flex-wrap items-start justify-between gap-3">
-            <div class="space-y-1 min-w-0">
+            <div class="space-y-1 min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="text-sm font-semibold mono-tabular">{svc.service_name}</span>
+                <span class="text-sm font-semibold mono-tabular wrap-anywhere">{svc.service_name}</span>
                 <span
-                  class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize"
+                  class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize whitespace-nowrap shrink-0"
                   style={stateBadgeStyle(svc.state)}
                 >
                   {svc.state}
                 </span>
                 <span
-                  class="rounded border px-1.5 py-0.5 text-[10px] font-medium"
+                  class="rounded border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0"
                   style="background-color: var(--surface-elevated); color: var(--muted);"
                 >
                   {originLabel(svc.origin)}
                 </span>
                 {#if svc.is_primary}
                   <span
-                    class="rounded border px-1.5 py-0.5 text-[10px] font-medium"
+                    class="rounded border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0"
                     style="background-color: var(--accent-soft); border-color: var(--accent-border); color: var(--accent);"
                   >
                     Primary
@@ -274,7 +287,7 @@
                 {/if}
                 {#if svc.is_redis}
                   <span
-                    class="rounded border px-1.5 py-0.5 text-[10px] font-medium"
+                    class="rounded border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0"
                     style="background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);"
                   >
                     Redis / Cache
@@ -282,7 +295,7 @@
                 {/if}
                 {#if !svc.required}
                   <span
-                    class="rounded border px-1.5 py-0.5 text-[10px]"
+                    class="rounded border px-1.5 py-0.5 text-[10px] whitespace-nowrap shrink-0"
                     style="color: var(--muted);"
                   >
                     Optional
@@ -290,7 +303,7 @@
                 {/if}
                 {#if svc.health_status}
                   <span
-                    class="rounded border px-1.5 py-0.5 text-[10px] mono-tabular"
+                    class="rounded border px-1.5 py-0.5 text-[10px] mono-tabular wrap-anywhere"
                     style="color: var(--muted);"
                   >
                     health: {svc.health_status}
@@ -298,27 +311,27 @@
                 {/if}
               </div>
 
-              <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs" style="color: var(--muted);">
-                <span>
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs min-w-0" style="color: var(--muted);">
+                <span class="min-w-0 wrap-anywhere">
                   Container:
-                  <span class="mono-tabular" style="color: var(--text);">
+                  <span class="mono-tabular wrap-anywhere" style="color: var(--text);">
                     {svc.container_name ?? 'missing'}
                   </span>
                   {#if svc.container_id}
-                    <span class="mono-tabular">({svc.container_id})</span>
+                    <span class="mono-tabular wrap-anywhere">({svc.container_id})</span>
                   {/if}
                 </span>
-                <span>
+                <span class="min-w-0 wrap-anywhere">
                   Image:
-                  <span class="mono-tabular" style="color: var(--text);">
+                  <span class="mono-tabular wrap-anywhere" style="color: var(--text);">
                     {svc.image ?? '—'}
                   </span>
                 </span>
-                <span title={svc.image_digest ?? undefined}>
+                <span class="min-w-0 wrap-anywhere" title={svc.image_digest ?? undefined}>
                   Digest: <span class="mono-tabular">{shortDigest(svc.image_digest)}</span>
                 </span>
                 {#if svc.active_release}
-                  <span>Release: <span class="mono-tabular">{svc.active_release}</span></span>
+                  <span class="min-w-0 wrap-anywhere">Release: <span class="mono-tabular wrap-anywhere">{svc.active_release}</span></span>
                 {/if}
               </div>
             </div>
@@ -445,7 +458,7 @@
                 Restarts / Exit
               </div>
               <div class="mono-tabular font-medium">
-                {svc.restart_count} / {svc.last_exit_code ?? '—'}
+                {formatCount(svc.restart_count)} / {svc.last_exit_code ?? '—'}
                 {#if svc.oom_killed}
                   <span style="color: var(--err);"> OOM</span>
                 {/if}
@@ -454,16 +467,16 @@
           </div>
 
           <!-- Networks, Ports, Volumes, Dependencies -->
-          <div class="flex flex-wrap gap-x-5 gap-y-1.5 text-[11px]" style="color: var(--muted);">
+          <div class="flex flex-wrap gap-x-5 gap-y-1.5 text-[11px] min-w-0" style="color: var(--muted);">
             {#if svc.networks.length > 0}
-              <span>
-                Networks: <span class="mono-tabular" style="color: var(--text);">{svc.networks.join(', ')}</span>
+              <span class="min-w-0 wrap-anywhere">
+                Networks: <span class="mono-tabular wrap-anywhere" style="color: var(--text);">{svc.networks.join(', ')}</span>
               </span>
             {/if}
             {#if svc.ports.length > 0}
-              <span>
+              <span class="min-w-0 wrap-anywhere">
                 Ports:
-                <span class="mono-tabular" style="color: var(--text);">
+                <span class="mono-tabular wrap-anywhere" style="color: var(--text);">
                   {svc.ports
                     .map((p) =>
                       p.host_port
@@ -475,9 +488,9 @@
               </span>
             {/if}
             {#if svc.volumes.length > 0}
-              <span>
+              <span class="min-w-0 wrap-anywhere">
                 Volumes:
-                <span class="mono-tabular" style="color: var(--text);">
+                <span class="mono-tabular wrap-anywhere" style="color: var(--text);">
                   {svc.volumes
                     .map((v) => `${v.source}:${v.destination}${v.read_only ? ':ro' : ''}`)
                     .join(', ')}
@@ -485,28 +498,55 @@
               </span>
             {/if}
             {#if svc.depends_on.length > 0}
-              <span>
+              <span class="min-w-0 wrap-anywhere">
                 Depends on:
-                <span class="mono-tabular" style="color: var(--text);">{svc.depends_on.join(', ')}</span>
+                <span class="mono-tabular wrap-anywhere" style="color: var(--text);">{svc.depends_on.join(', ')}</span>
               </span>
             {/if}
           </div>
 
           {#if svc.last_failure_reason || svc.drift_reasons.length > 0}
             <div
-              class="rounded-md border px-3 py-2 text-xs space-y-1"
+              class="rounded-md border px-3 py-2 text-xs space-y-1 wrap-anywhere"
               style="border-color: var(--warn-border); background-color: var(--warn-bg);"
             >
               {#if svc.last_failure_reason}
-                <div style="color: var(--warn);">Last failure: {svc.last_failure_reason}</div>
+                <div class="wrap-anywhere" style="color: var(--warn);">Last failure: {svc.last_failure_reason}</div>
               {/if}
               {#each svc.drift_reasons as reason (reason)}
-                <div style="color: var(--warn);">Drift: {reason}</div>
+                <div class="wrap-anywhere" style="color: var(--warn);">Drift: {reason}</div>
               {/each}
             </div>
           {/if}
         </article>
       {/each}
+
+      {#if totalPages > 1}
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs pt-1" style="color: var(--muted);">
+          <span class="mono-tabular">
+            Showing {formatCount((currentPage - 1) * PAGE_SIZE + 1)}–{formatCount(Math.min(currentPage * PAGE_SIZE, snapshot.services.length))} of {formatCount(snapshot.services.length)} services
+          </span>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="btn-secondary rounded px-2.5 py-1 text-xs disabled:opacity-50"
+              disabled={currentPage <= 1}
+              onclick={() => (currentPage = Math.max(1, currentPage - 1))}
+            >
+              Previous
+            </button>
+            <span class="mono-tabular">Page {currentPage} / {totalPages}</span>
+            <button
+              type="button"
+              class="btn-secondary rounded px-2.5 py-1 text-xs disabled:opacity-50"
+              disabled={currentPage >= totalPages}
+              onclick={() => (currentPage = Math.min(totalPages, currentPage + 1))}
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      {/if}
     </div>
   {/if}
 </section>
@@ -626,13 +666,13 @@
       <div class="panel-card p-3">
         <div style="color: var(--muted);">PIDs</div>
         <div class="text-sm font-semibold mono-tabular mt-1">
-          {metricsTarget.stats.pids ?? '—'}
+          {formatCount(metricsTarget.stats.pids)}
         </div>
       </div>
       <div class="panel-card p-3">
         <div style="color: var(--muted);">Restarts / Uptime</div>
         <div class="text-sm font-semibold mono-tabular mt-1">
-          {metricsTarget.restart_count} / {formatUptime(metricsTarget.uptime_secs)}
+          {formatCount(metricsTarget.restart_count)} / {formatUptime(metricsTarget.uptime_secs)}
         </div>
       </div>
     </div>
@@ -670,7 +710,28 @@
         </div>
       {/if}
 
-      <div class="table-scroll-region rounded-md border">
+      <div class="sm:hidden space-y-2">
+        {#each configPreview.fields as field (field.key)}
+          <div class="rounded-md border p-2.5 space-y-1">
+            <div class="flex flex-wrap items-center justify-between gap-1.5">
+              <span class="mono-tabular font-medium wrap-anywhere">{field.key}</span>
+              <span class="rounded border px-1.5 py-0.5 text-[10px] uppercase tracking-wide whitespace-nowrap shrink-0" style="background-color: var(--surface-elevated); color: var(--muted);">
+                {field.source.replace('_', ' ')}
+              </span>
+            </div>
+            <div class="mono-tabular wrap-anywhere">
+              {typeof field.value === 'object' && field.value !== null
+                ? JSON.stringify(field.value)
+                : String(field.value ?? '—')}
+            </div>
+            {#if field.note}
+              <div class="text-[11px] font-sans wrap-anywhere" style="color: var(--muted);">{field.note}</div>
+            {/if}
+          </div>
+        {/each}
+      </div>
+
+      <div class="hidden sm:block table-scroll-region rounded-md border">
         <table class="w-full text-left border-collapse text-xs">
           <thead>
             <tr class="border-b" style="background-color: var(--surface-elevated);">
@@ -682,17 +743,17 @@
           <tbody>
             {#each configPreview.fields as field (field.key)}
               <tr class="table-row border-b last:border-b-0">
-                <td class="px-3 py-2 mono-tabular font-medium">{field.key}</td>
+                <td class="px-3 py-2 mono-tabular font-medium wrap-anywhere">{field.key}</td>
                 <td class="px-3 py-2 mono-tabular wrap-anywhere">
                   {typeof field.value === 'object' && field.value !== null
                     ? JSON.stringify(field.value)
                     : String(field.value ?? '—')}
                   {#if field.note}
-                    <div class="text-[11px] font-sans" style="color: var(--muted);">{field.note}</div>
+                    <div class="text-[11px] font-sans wrap-anywhere" style="color: var(--muted);">{field.note}</div>
                   {/if}
                 </td>
-                <td class="px-3 py-2">
-                  <span class="rounded border px-1.5 py-0.5 text-[10px] uppercase tracking-wide" style="background-color: var(--surface-elevated); color: var(--muted);">
+                <td class="px-3 py-2 whitespace-nowrap">
+                  <span class="rounded border px-1.5 py-0.5 text-[10px] uppercase tracking-wide whitespace-nowrap" style="background-color: var(--surface-elevated); color: var(--muted);">
                     {field.source.replace('_', ' ')}
                   </span>
                 </td>

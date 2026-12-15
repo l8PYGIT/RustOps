@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import {
     dryRunProjectDeploy,
+    formatCount,
     formatTimestamp,
     getProjectDeployPolicy,
     isAbortError,
@@ -167,6 +168,7 @@
         <span style="color: var(--muted);">GitHub Workflow Name</span>
         <input
           type="text"
+          maxlength="160"
           class="field-input mono-tabular"
           bind:value={ciWorkflowName}
           placeholder="Build and Publish"
@@ -176,7 +178,7 @@
 
       <label class="space-y-1">
         <span style="color: var(--muted);">CI Branch Filter</span>
-        <input type="text" class="field-input mono-tabular" bind:value={ciBranch} placeholder="main" />
+        <input type="text" maxlength="120" class="field-input mono-tabular" bind:value={ciBranch} placeholder="main" />
       </label>
 
       <label class="space-y-1">
@@ -224,18 +226,18 @@
         <div class="text-xs font-semibold">Recent Webhook &amp; CI Runs</div>
         <div class="space-y-1.5 text-xs">
           {#each ciRuns.slice(0, 8) as r (r.id)}
-            <div class="flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-1.5 mono-tabular">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="font-medium">{r.event_type}</span>
+            <div class="flex flex-wrap items-start justify-between gap-2 rounded border px-3 py-1.5 mono-tabular min-w-0">
+              <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0 flex-1 wrap-anywhere">
+                <span class="font-medium whitespace-nowrap">{r.event_type}</span>
                 {#if r.workflow_name}
-                  <span>{r.workflow_name}</span>
+                  <span class="wrap-anywhere">{r.workflow_name}</span>
                 {/if}
                 {#if r.run_number !== null}
-                  <span>#{r.run_number}</span>
+                  <span class="whitespace-nowrap">#{formatCount(r.run_number)}</span>
                 {/if}
-                <span style="color: var(--muted);">{r.status}{r.conclusion ? ` / ${r.conclusion}` : ''}</span>
+                <span class="wrap-anywhere" style="color: var(--muted);">{r.status}{r.conclusion ? ` / ${r.conclusion}` : ''}</span>
               </div>
-              <span style="color: var(--muted);">{formatTimestamp(r.received_at)}</span>
+              <span class="shrink-0 whitespace-nowrap" style="color: var(--muted);">{formatTimestamp(r.received_at)}</span>
             </div>
           {/each}
         </div>
@@ -259,14 +261,14 @@
       <p style="color: var(--err);">{dryRunError}</p>
     {:else if dryRunReport}
       <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-        <div class="rounded border p-2.5">
+        <div class="rounded border p-2.5 min-w-0">
           <div class="text-[10px]" style="color: var(--muted);">Trigger</div>
-          <div class="mono-tabular font-medium">{dryRunReport.trigger_mode}</div>
+          <div class="mono-tabular font-medium wrap-anywhere">{dryRunReport.trigger_mode}</div>
         </div>
-        <div class="rounded border p-2.5">
+        <div class="rounded border p-2.5 min-w-0">
           <div class="text-[10px]" style="color: var(--muted);">Est. CPU / RAM</div>
           <div class="mono-tabular font-medium">
-            {dryRunReport.estimated_cpu_cores} vCPU / {dryRunReport.estimated_memory_mb} MiB
+            {dryRunReport.estimated_cpu_cores} vCPU / {formatCount(dryRunReport.estimated_memory_mb)} MiB
           </div>
         </div>
         <div class="rounded border p-2.5">
@@ -291,18 +293,18 @@
 
       {#if dryRunReport.image_changes.length > 0}
         <div class="space-y-1.5">
-          <div class="font-semibold">
-            Image Digest Changes
+          <div class="flex flex-wrap items-center gap-1.5 font-semibold">
+            <span>Image Digest Changes</span>
             {#if dryRunReport.image_changed_despite_same_git}
-              <span class="ml-1.5 rounded px-1.5 py-0.5 text-[10px]" style="background-color: var(--ok-bg); color: var(--ok);">
+              <span class="rounded px-1.5 py-0.5 text-[10px] whitespace-nowrap shrink-0" style="background-color: var(--ok-bg); color: var(--ok);">
                 New image detected
               </span>
             {/if}
           </div>
           {#each dryRunReport.image_changes as img (img.service_name)}
-            <div class="rounded border p-2.5 mono-tabular space-y-0.5">
-              <div class="font-medium">{img.service_name} — {img.image_ref}</div>
-              <div style="color: var(--muted);">
+            <div class="rounded border p-2.5 mono-tabular space-y-0.5 min-w-0 wrap-anywhere">
+              <div class="font-medium wrap-anywhere">{img.service_name} — {img.image_ref}</div>
+              <div class="wrap-anywhere" style="color: var(--muted);">
                 {img.previous_digest ? img.previous_digest.slice(0, 20) : '(none)'} →
                 {img.next_digest ? img.next_digest.slice(0, 20) : '(unresolved)'}
                 {#if img.changed}<span style="color: var(--ok);"> (changed)</span>{/if}
@@ -314,10 +316,10 @@
 
       <div class="space-y-1.5">
         <div class="font-semibold">Masked Environment Preview</div>
-        <div class="flex flex-wrap gap-1.5">
+        <div class="flex flex-wrap gap-1.5 min-w-0">
           {#each dryRunReport.masked_env_diff as item (item.key)}
             <span
-              class="rounded border px-2 py-0.5 mono-tabular text-[11px]"
+              class="rounded border px-2 py-0.5 mono-tabular text-[11px] max-w-full wrap-anywhere"
               style={item.status === 'missing_required'
                 ? 'border-color: var(--err-border); background-color: var(--err-bg); color: var(--err);'
                 : 'background-color: var(--surface-elevated); color: var(--text);'}
