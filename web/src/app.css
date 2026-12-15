@@ -390,13 +390,13 @@ dialog.ro-modal[open] {
 
 .ro-menu {
   position: fixed;
-  z-index: 60;
-  width: 11.75rem;
+  z-index: 90;
+  width: 12.5rem;
   border-radius: 0.625rem;
   border: 1px solid var(--border);
   background-color: var(--surface);
   padding: 0.25rem;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.36);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.42);
   opacity: 1;
   transform: scale(1);
   transition:
@@ -428,6 +428,91 @@ dialog.ro-modal[open] {
   cursor: not-allowed;
 }
 
+/* Railway-inspired canvas, tiles & slide-over inspector drawer */
+.rw-canvas {
+  container-type: inline-size;
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+  background-color: var(--bg);
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--muted) 22%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 20px 20px;
+}
+
+.rw-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+
+@container (min-width: 560px) {
+  .rw-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 860px) {
+  .rw-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.rw-tile {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease,
+    transform 160ms var(--ease-out);
+}
+
+.rw-tile[data-selected="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-soft), 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+
+.rw-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  background-color: color-mix(in srgb, var(--backdrop) 55%, transparent);
+  opacity: 1;
+  transition: opacity 200ms var(--ease-out);
+}
+
+@starting-style {
+  .rw-drawer-backdrop {
+    opacity: 0;
+  }
+}
+
+.rw-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 50;
+  width: min(30rem, 100vw);
+  background-color: var(--surface);
+  border-left: 1px solid var(--border);
+  box-shadow: -16px 0 48px rgba(0, 0, 0, 0.36);
+  overscroll-behavior: contain;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  transform: translateX(0);
+  transition: transform 280ms var(--ease-drawer);
+}
+
+@starting-style {
+  .rw-drawer {
+    transform: translateX(100%);
+  }
+}
+
 @media (hover: hover) and (pointer: fine) {
   .ro-menu-item:hover:not(:disabled) {
     background-color: var(--surface-elevated);
@@ -436,6 +521,10 @@ dialog.ro-modal[open] {
   .choice-card:not([data-selected="true"]):hover {
     border-color: var(--muted);
     background-color: var(--surface-elevated);
+  }
+
+  .rw-tile:not([data-selected="true"]):hover {
+    border-color: var(--muted);
   }
 }
 
@@ -452,11 +541,21 @@ dialog.ro-modal[open] {
   .drawer-backdrop,
   .choice-card,
   .ro-menu,
+  .rw-tile,
+  .rw-drawer,
+  .rw-drawer-backdrop,
   dialog.ro-modal[open],
   dialog::backdrop {
     transition-property: background-color, border-color, color, opacity;
     transition-duration: 120ms;
     transition-timing-function: ease;
+  }
+
+  @starting-style {
+    .rw-drawer {
+      transform: none;
+      opacity: 0;
+    }
   }
 
   .btn-primary:active:not(:disabled),
