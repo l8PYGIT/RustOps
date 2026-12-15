@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -7,13 +8,21 @@ pub const SHARED_DOCKER_NETWORK: &str = "rustops-shared";
 pub const STACK_NETWORK_PREFIX: &str = "rustops-stack-";
 pub const SHARED_POSTGRES_HOST: &str = "rustops-postgres";
 pub const SHARED_POSTGRES_PORT: u16 = 5432;
+pub const SHARED_REDIS_HOST: &str = "rustops-redis-shared";
+pub const SHARED_REDIS_PORT: u16 = 6379;
+pub const DEFAULT_REDIS_IMAGE: &str = "redis:7.4-alpine";
+pub const DEFAULT_VALKEY_IMAGE: &str = "valkey/valkey:8-alpine";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HealthcheckKind {
     Http,
     Tcp,
     Process,
+    DockerNative,
+    RedisPing,
+    PostgresReady,
+    UnixSocket,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,12 +127,271 @@ impl PostgresMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedisMode {
+    #[default]
+    Dedicated,
+    Shared,
+    Existing,
+    External,
+    Unix,
+}
+
+impl RedisMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dedicated => "dedicated",
+            Self::Shared => "shared",
+            Self::Existing => "existing",
+            Self::External => "external",
+            Self::Unix => "unix",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dedicated" => Ok(Self::Dedicated),
+            "shared" => Ok(Self::Shared),
+            "existing" => Ok(Self::Existing),
+            "external" => Ok(Self::External),
+            "unix" | "unix_socket" => Ok(Self::Unix),
+            other => Err(format!(
+                "redis mode '{other}' must be one of: dedicated, shared, existing, external, unix"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedisEngine {
+    #[default]
+    Redis,
+    Valkey,
+}
+
+impl RedisEngine {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Redis => "redis",
+            Self::Valkey => "valkey",
+        }
+    }
+
+    pub const fn default_image(self) -> &'static str {
+        match self {
+            Self::Redis => DEFAULT_REDIS_IMAGE,
+            Self::Valkey => DEFAULT_VALKEY_IMAGE,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "redis" => Ok(Self::Redis),
+            "valkey" => Ok(Self::Valkey),
+            other => Err(format!(
+                "redis engine '{other}' must be one of: redis, valkey"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedisConnectionKind {
+    #[default]
+    Tcp,
+    Unix,
+}
+
+impl RedisConnectionKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Unix => "unix",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tcp" => Ok(Self::Tcp),
+            "unix" | "unix_socket" => Ok(Self::Unix),
+            other => Err(format!(
+                "redis connection '{other}' must be one of: tcp, unix"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RedisServiceSpec {
+    Enabled(bool),
+    Config {
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default)]
+        mode: RedisMode,
+        #[serde(default)]
+        engine: Option<RedisEngine>,
+        #[serde(default)]
+        image: Option<String>,
+        #[serde(default)]
+        connection: Option<RedisConnectionKind>,
+        #[serde(default)]
+        maxmemory: Option<String>,
+        #[serde(default)]
+        eviction_policy: Option<String>,
+        #[serde(default)]
+        persistence: bool,
+        #[serde(default)]
+        appendonly: Option<bool>,
+        #[serde(default)]
+        rdb_save: Option<String>,
+        #[serde(default, alias = "env")]
+        env_key: Option<String>,
+        #[serde(default)]
+        required: bool,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        unix_socket_path: Option<String>,
+        #[serde(default)]
+        database_index: Option<u8>,
+        #[serde(default)]
+        public_expose: bool,
+    },
+}
+
+impl RedisServiceSpec {
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Self::Enabled(v) => *v,
+            Self::Config { enabled, .. } => *enabled,
+        }
+    }
+
+    pub fn mode(&self) -> RedisMode {
+        match self {
+            Self::Enabled(_) => RedisMode::Dedicated,
+            Self::Config {
+                mode, connection, ..
+            } => {
+                if *mode == RedisMode::Dedicated && *connection == Some(RedisConnectionKind::Unix) {
+                    RedisMode::Unix
+                } else {
+                    *mode
+                }
+            }
+        }
+    }
+
+    pub fn engine(&self) -> RedisEngine {
+        match self {
+            Self::Enabled(_) => RedisEngine::Redis,
+            Self::Config { engine, image, .. } => {
+                if let Some(eng) = engine {
+                    *eng
+                } else if image
+                    .as_deref()
+                    .is_some_and(|i| i.to_ascii_lowercase().contains("valkey"))
+                {
+                    RedisEngine::Valkey
+                } else {
+                    RedisEngine::Redis
+                }
+            }
+        }
+    }
+
+    pub fn image(&self) -> String {
+        match self {
+            Self::Enabled(_) => DEFAULT_REDIS_IMAGE.to_owned(),
+            Self::Config { image, .. } => image
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.engine().default_image().to_owned()),
+        }
+    }
+
+    pub fn connection(&self) -> RedisConnectionKind {
+        match self {
+            Self::Enabled(_) => RedisConnectionKind::Tcp,
+            Self::Config {
+                mode, connection, ..
+            } => connection.unwrap_or(if *mode == RedisMode::Unix {
+                RedisConnectionKind::Unix
+            } else {
+                RedisConnectionKind::Tcp
+            }),
+        }
+    }
+
+    pub fn env_key(&self) -> &str {
+        match self {
+            Self::Enabled(_) => "REDIS_URL",
+            Self::Config { env_key, .. } => env_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("REDIS_URL"),
+        }
+    }
+
+    pub fn maxmemory(&self) -> &str {
+        match self {
+            Self::Enabled(_) => "64mb",
+            Self::Config { maxmemory, .. } => maxmemory
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("64mb"),
+        }
+    }
+
+    pub fn eviction_policy(&self) -> &str {
+        match self {
+            Self::Enabled(_) => "allkeys-lru",
+            Self::Config {
+                eviction_policy, ..
+            } => eviction_policy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("allkeys-lru"),
+        }
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        match self {
+            Self::Enabled(_) => false,
+            Self::Config {
+                persistence,
+                appendonly,
+                ..
+            } => *persistence || appendonly.unwrap_or(false),
+        }
+    }
+
+    pub fn is_required(&self) -> bool {
+        match self {
+            Self::Enabled(_) => false,
+            Self::Config { required, .. } => *required,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestServices {
     #[serde(default)]
     pub postgres: Option<PostgresServiceSpec>,
     #[serde(default)]
     pub sqlite: Option<SqliteServiceSpec>,
+    #[serde(default)]
+    pub redis: Option<RedisServiceSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -296,8 +564,59 @@ impl PostgresServiceSpec {
     }
 }
 
-/// Multi-part / multi-service component definition (Compose-like stack inside a single project).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyCondition {
+    #[default]
+    ServiceStarted,
+    ServiceHealthy,
+    ServiceCompletedSuccessfully,
+}
+
+impl DependencyCondition {
+    pub const fn as_compose_str(self) -> &'static str {
+        match self {
+            Self::ServiceStarted => "service_started",
+            Self::ServiceHealthy => "service_healthy",
+            Self::ServiceCompletedSuccessfully => "service_completed_successfully",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImagePullPolicy {
+    Always,
+    IfNotPresent,
+    Missing,
+    Never,
+}
+
+impl ImagePullPolicy {
+    pub const fn as_compose_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::IfNotPresent | Self::Missing => "missing",
+            Self::Never => "never",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentHealthcheck {
+    pub test: Vec<String>,
+    #[serde(default)]
+    pub interval_secs: Option<u32>,
+    #[serde(default)]
+    pub timeout_secs: Option<u32>,
+    #[serde(default)]
+    pub retries: Option<u32>,
+    #[serde(default)]
+    pub start_period_secs: Option<u32>,
+}
+
+/// Multi-part / multi-service component definition (Compose-like stack inside a single project).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestComponent {
     pub name: String,
     #[serde(default)]
@@ -317,7 +636,98 @@ pub struct ManifestComponent {
     #[serde(default)]
     pub depends_on: Vec<String>,
     #[serde(default)]
+    pub depends_on_conditions: BTreeMap<String, DependencyCondition>,
+    #[serde(default)]
     pub primary: bool,
+    #[serde(default)]
+    pub cpu_limit: Option<String>,
+    #[serde(default)]
+    pub memory_limit: Option<String>,
+    #[serde(default)]
+    pub cpu_reservation: Option<String>,
+    #[serde(default)]
+    pub memory_reservation: Option<String>,
+    #[serde(default)]
+    pub restart_policy: Option<String>,
+    #[serde(default)]
+    pub healthcheck: Option<ComponentHealthcheck>,
+    #[serde(default)]
+    pub env_allowlist: Vec<String>,
+    #[serde(default)]
+    pub networks: Vec<String>,
+    #[serde(default = "default_true")]
+    pub required: bool,
+    #[serde(default)]
+    pub stop_grace_period_secs: Option<u32>,
+    #[serde(default)]
+    pub pull_policy: Option<ImagePullPolicy>,
+    #[serde(default)]
+    pub replicas: Option<u32>,
+}
+
+impl Default for ManifestComponent {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            context: None,
+            dockerfile: None,
+            image: None,
+            port: None,
+            container_port: None,
+            command: Vec::new(),
+            volumes: Vec::new(),
+            depends_on: Vec::new(),
+            depends_on_conditions: BTreeMap::new(),
+            primary: false,
+            cpu_limit: None,
+            memory_limit: None,
+            cpu_reservation: None,
+            memory_reservation: None,
+            restart_policy: None,
+            healthcheck: None,
+            env_allowlist: Vec::new(),
+            networks: Vec::new(),
+            required: true,
+            stop_grace_period_secs: None,
+            pull_policy: None,
+            replicas: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigSource {
+    Repository,
+    UiOverride,
+    Stack,
+    Project,
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveConfigField {
+    pub key: String,
+    pub value: serde_json::Value,
+    pub source: ConfigSource,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestValidationResult {
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveConfigPreview {
+    pub validation: ManifestValidationResult,
+    pub fields: Vec<EffectiveConfigField>,
+    pub detected_compose_services: Vec<String>,
+    pub detected_redis_services: Vec<String>,
+    pub duplicate_redis_prevented: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,6 +793,16 @@ pub struct ManifestDeployment {
     pub run_on_host_build: bool,
     #[serde(default)]
     pub migrate_command: Option<String>,
+    #[serde(default)]
+    pub graceful_shutdown_secs: Option<u32>,
+    #[serde(default)]
+    pub zero_downtime: bool,
+    #[serde(default)]
+    pub polling_bot_guard: Option<bool>,
+    #[serde(default)]
+    pub trigger: Option<String>,
+    #[serde(default)]
+    pub ci_workflow: Option<String>,
 }
 
 impl Default for ManifestDeployment {
@@ -392,6 +812,11 @@ impl Default for ManifestDeployment {
             rollback_on_failure: true,
             run_on_host_build: false,
             migrate_command: None,
+            graceful_shutdown_secs: None,
+            zero_downtime: false,
+            polling_bot_guard: None,
+            trigger: None,
+            ci_workflow: None,
         }
     }
 }
@@ -420,7 +845,7 @@ impl ProjectManifest {
     }
 
     /// Returns true if this project should attach to the shared internal Docker network.
-    /// Enabling managed PostgreSQL automatically opts into `rustops-shared`.
+    /// Enabling managed PostgreSQL or Shared Redis automatically opts into `rustops-shared`.
     pub fn uses_shared_network(&self) -> bool {
         self.network.shared_network
             || self
@@ -428,6 +853,16 @@ impl ProjectManifest {
                 .postgres
                 .as_ref()
                 .is_some_and(PostgresServiceSpec::is_enabled)
+            || self
+                .services
+                .redis
+                .as_ref()
+                .is_some_and(|r| r.is_enabled() && r.mode() == RedisMode::Shared)
+    }
+
+    /// Returns the enabled Redis service specification, if any.
+    pub fn redis_spec(&self) -> Option<&RedisServiceSpec> {
+        self.services.redis.as_ref().filter(|r| r.is_enabled())
     }
 
     /// Returns the target environment variable name when managed PostgreSQL is enabled.
@@ -624,6 +1059,31 @@ impl ProjectManifest {
                     SqliteUrlFormat::parse(trimmed).map_err(ManifestError::Validation)?;
                 }
             }
+        }
+        if let Some(redis_spec) = &self.services.redis {
+            validate_redis_spec(redis_spec).map_err(ManifestError::Validation)?;
+        }
+        if let Some(grace) = self.deployment.graceful_shutdown_secs
+            && !(1..=600).contains(&grace)
+        {
+            return Err(ManifestError::Validation(
+                "deployment.graceful_shutdown_secs must be between 1 and 600".to_owned(),
+            ));
+        }
+        if let Some(trig) = self
+            .deployment
+            .trigger
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !matches!(
+                trig.to_ascii_lowercase().as_str(),
+                "git_push" | "github_actions" | "registry_push" | "manual" | "scheduled"
+            )
+        {
+            return Err(ManifestError::Validation(format!(
+                "deployment.trigger '{trig}' must be one of: git_push, github_actions, registry_push, manual, scheduled"
+            )));
         }
         for key in &self.env.required {
             let k = key.trim();
@@ -833,7 +1293,8 @@ pub fn validate_manifest_components(components: &[ManifestComponent]) -> Result<
                     "component '{name}' volume '{vol}' must use a named Docker volume (no host bind paths)"
                 ));
             }
-            let mount_path = target.split(':').next().unwrap_or("");
+            let mut target_parts = target.split(':');
+            let mount_path = target_parts.next().unwrap_or("");
             if !mount_path.starts_with('/')
                 || mount_path.contains("..")
                 || mount_path.contains('\0')
@@ -843,11 +1304,118 @@ pub fn validate_manifest_components(components: &[ManifestComponent]) -> Result<
                     "component '{name}' volume target '{target}' must be a safe absolute container path"
                 ));
             }
+            if let Some(mode) = target_parts.next()
+                && !matches!(mode, "ro" | "rw" | "z" | "Z")
+            {
+                return Err(format!(
+                    "component '{name}' volume mount option '{mode}' must be one of: ro, rw"
+                ));
+            }
+        }
+
+        if let Some(cpu) = comp
+            .cpu_limit
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_cpu_quantity(cpu, name, "cpu_limit")?;
+        }
+        if let Some(cpu) = comp
+            .cpu_reservation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_cpu_quantity(cpu, name, "cpu_reservation")?;
+        }
+        if let Some(mem) = comp
+            .memory_limit
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_memory_quantity(mem, name, "memory_limit")?;
+        }
+        if let Some(mem) = comp
+            .memory_reservation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_memory_quantity(mem, name, "memory_reservation")?;
+        }
+        if let Some(rp) = comp
+            .restart_policy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !matches!(rp, "no" | "always" | "on-failure" | "unless-stopped")
+        {
+            return Err(format!(
+                "component '{name}' restart_policy '{rp}' must be one of: no, always, on-failure, unless-stopped"
+            ));
+        }
+        for key in &comp.env_allowlist {
+            let k = key.trim();
+            if k.is_empty()
+                || !k
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            {
+                return Err(format!(
+                    "component '{name}' env_allowlist key '{key}' must be UPPER_SNAKE_CASE"
+                ));
+            }
+        }
+        for net_name in &comp.networks {
+            let n = net_name.trim();
+            if n.is_empty()
+                || n.len() > 64
+                || !n
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+            {
+                return Err(format!(
+                    "component '{name}' network '{net_name}' contains invalid characters"
+                ));
+            }
+        }
+        if let Some(grace) = comp.stop_grace_period_secs
+            && !(1..=600).contains(&grace)
+        {
+            return Err(format!(
+                "component '{name}' stop_grace_period_secs must be 1..=600"
+            ));
+        }
+        if let Some(reps) = comp.replicas
+            && !(1..=16).contains(&reps)
+        {
+            return Err(format!("component '{name}' replicas must be 1..=16"));
+        }
+        if let Some(hc) = &comp.healthcheck {
+            if hc.test.is_empty() {
+                return Err(format!(
+                    "component '{name}' healthcheck.test must not be empty"
+                ));
+            }
+            for arg in &hc.test {
+                if arg.contains('\0') || arg.chars().any(|c| matches!(c, '\n' | '\r')) {
+                    return Err(format!(
+                        "component '{name}' healthcheck.test contains control characters"
+                    ));
+                }
+            }
         }
     }
 
     for comp in components {
-        for dep in &comp.depends_on {
+        for dep in comp
+            .depends_on
+            .iter()
+            .map(String::as_str)
+            .chain(comp.depends_on_conditions.keys().map(String::as_str))
+        {
             let d = dep.trim();
             if d == comp.name.trim() {
                 return Err(format!("component '{}' cannot depend on itself", comp.name));
@@ -859,6 +1427,132 @@ pub fn validate_manifest_components(components: &[ManifestComponent]) -> Result<
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+pub fn validate_redis_spec(spec: &RedisServiceSpec) -> Result<(), String> {
+    let RedisServiceSpec::Config {
+        image,
+        maxmemory,
+        eviction_policy,
+        env_key,
+        port,
+        unix_socket_path,
+        database_index,
+        rdb_save,
+        ..
+    } = spec
+    else {
+        return Ok(());
+    };
+
+    if let Some(raw_env) = env_key {
+        let k = raw_env.trim();
+        if k.is_empty()
+            || !k
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(format!(
+                "services.redis.env_key '{raw_env}' must be UPPER_SNAKE_CASE"
+            ));
+        }
+        if k == "GIT_TOKEN" || k == "WEBHOOK_SECRET" {
+            return Err(format!(
+                "services.redis.env_key '{k}' cannot use reserved internal credential key"
+            ));
+        }
+    }
+    if let Some(img) = image.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && (img.len() > 256
+            || !img.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':' | '@')
+            }))
+    {
+        return Err(format!(
+            "services.redis.image '{img}' contains invalid characters"
+        ));
+    }
+    if let Some(mem) = maxmemory
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_memory_quantity(mem, "services.redis", "maxmemory")?;
+    }
+    if let Some(pol) = eviction_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !matches!(
+            pol,
+            "noeviction"
+                | "allkeys-lru"
+                | "volatile-lru"
+                | "allkeys-lfu"
+                | "volatile-lfu"
+                | "allkeys-random"
+                | "volatile-random"
+                | "volatile-ttl"
+        )
+    {
+        return Err(format!(
+            "services.redis.eviction_policy '{pol}' is not a valid Redis maxmemory-policy"
+        ));
+    }
+    if let Some(0) = port {
+        return Err("services.redis.port must be between 1 and 65535".to_owned());
+    }
+    if let Some(sock) = unix_socket_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_sqlite_container_path(sock)
+            .map_err(|_| format!("services.redis.unix_socket_path '{sock}' must be a safe absolute container path (e.g. /run/rustops-redis/redis.sock)"))?;
+    }
+    if let Some(idx) = database_index
+        && *idx > 15
+    {
+        return Err("services.redis.database_index must be 0..=15".to_owned());
+    }
+    if let Some(save) = rdb_save
+        && (save.len() > 64 || save.contains('\0') || save.chars().any(|c| c.is_control()))
+    {
+        return Err("services.redis.rdb_save contains invalid characters".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_cpu_quantity(raw: &str, scope: &str, field: &str) -> Result<(), String> {
+    let parsed: f64 = raw
+        .parse()
+        .map_err(|_| format!("{scope}.{field} '{raw}' must be a positive number (e.g. 0.5, 2)"))?;
+    if !parsed.is_finite() || parsed <= 0.0 || parsed > 64.0 {
+        return Err(format!(
+            "{scope}.{field} '{raw}' must be > 0 and <= 64 cores"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_memory_quantity(raw: &str, scope: &str, field: &str) -> Result<(), String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let digits = lower
+        .strip_suffix("gb")
+        .or_else(|| lower.strip_suffix("mb"))
+        .or_else(|| lower.strip_suffix("kb"))
+        .or_else(|| lower.strip_suffix('g'))
+        .or_else(|| lower.strip_suffix('m'))
+        .or_else(|| lower.strip_suffix('k'))
+        .or_else(|| lower.strip_suffix('b'))
+        .unwrap_or(&lower);
+    let val: u64 = digits.parse().map_err(|_| {
+        format!("{scope}.{field} '{raw}' must be a valid memory size (e.g. 64mb, 512m, 1g)")
+    })?;
+    if val == 0 {
+        return Err(format!("{scope}.{field} '{raw}' must be greater than 0"));
     }
     Ok(())
 }
@@ -951,11 +1645,29 @@ pub fn validate_ssrf_safe_healthcheck(kind: HealthcheckKind, target: &str) -> Re
         return Err("healthcheck target is empty or contains control characters".to_owned());
     }
     match kind {
-        HealthcheckKind::Process => {
+        HealthcheckKind::Process | HealthcheckKind::DockerNative => {
             if trimmed.contains('/') || trimmed.contains("..") {
                 return Err(
-                    "process healthcheck target must be a unit/service identifier".to_owned(),
+                    "process/docker healthcheck target must be a unit/service/container identifier"
+                        .to_owned(),
                 );
+            }
+            Ok(())
+        }
+        HealthcheckKind::UnixSocket => {
+            if !trimmed.starts_with('/')
+                || trimmed.contains("..")
+                || trimmed.contains("docker.sock")
+            {
+                return Err(
+                    "unix socket healthcheck target must be a safe absolute path".to_owned(),
+                );
+            }
+            Ok(())
+        }
+        HealthcheckKind::RedisPing | HealthcheckKind::PostgresReady => {
+            if trimmed.len() > 256 || trimmed.contains("..") {
+                return Err("service readiness target is invalid".to_owned());
             }
             Ok(())
         }

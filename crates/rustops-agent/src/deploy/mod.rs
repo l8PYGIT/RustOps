@@ -754,6 +754,134 @@ pub async fn run_healthcheck(
                 )),
             }
         }
+        HealthcheckKind::DockerNative => {
+            let fut = async {
+                let output = Command::new("docker")
+                    .args([
+                        "inspect",
+                        "-f",
+                        "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}",
+                        target,
+                    ])
+                    .output()
+                    .await?;
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                if !output.status.success() {
+                    let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    return Ok::<(bool, String), std::io::Error>((
+                        false,
+                        format!("docker inspect failed: {err}"),
+                    ));
+                }
+                let healthy = matches!(text.as_str(), "healthy" | "running");
+                Ok((healthy, format!("docker native status: {text}")))
+            };
+            match tokio::time::timeout(timeout, fut).await {
+                Ok(Ok(res)) => Ok(res),
+                Ok(Err(err)) => Ok((false, format!("docker healthcheck error: {err}"))),
+                Err(_) => Ok((
+                    false,
+                    format!("docker healthcheck timed out after {}s", timeout.as_secs()),
+                )),
+            }
+        }
+        HealthcheckKind::UnixSocket => {
+            let fut = tokio::net::UnixStream::connect(target);
+            match tokio::time::timeout(timeout, fut).await {
+                Ok(Ok(_)) => Ok((true, format!("Unix socket connect to {target} succeeded"))),
+                Ok(Err(err)) => Ok((false, format!("Unix socket connect failed: {err}"))),
+                Err(_) => Ok((
+                    false,
+                    format!(
+                        "Unix socket healthcheck timed out after {}s",
+                        timeout.as_secs()
+                    ),
+                )),
+            }
+        }
+        HealthcheckKind::RedisPing => {
+            // Target formats supported:
+            // - "container:<name>" or "container:<name>:<socket_path>"
+            // - "unix:<socket_path>"
+            // - "<host>:<port>" (loopback/private TCP RESP PING)
+            let fut = async {
+                if let Some(rest) = target.strip_prefix("container:") {
+                    let mut parts = rest.splitn(2, ':');
+                    let container = parts.next().unwrap_or("").trim();
+                    let sock = parts.next().map(str::trim).filter(|s| !s.is_empty());
+                    let mut cmd = Command::new("docker");
+                    cmd.args(["exec", container, "redis-cli"]);
+                    if let Some(s) = sock {
+                        cmd.args(["-s", s]);
+                    }
+                    cmd.arg("ping");
+                    let output = cmd.output().await?;
+                    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    let ok = output.status.success() && stdout.eq_ignore_ascii_case("PONG");
+                    let detail = if ok {
+                        format!("redis-cli ping on {container}: PONG")
+                    } else {
+                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                        format!("redis-cli ping on {container} failed: {stdout} {stderr}")
+                    };
+                    return Ok::<(bool, String), std::io::Error>((ok, detail));
+                }
+                if let Some(sock) = target.strip_prefix("unix:") {
+                    let mut stream = tokio::net::UnixStream::connect(sock).await?;
+                    stream.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
+                    let mut buf = [0u8; 64];
+                    let n = stream.read(&mut buf).await?;
+                    let resp = String::from_utf8_lossy(&buf[..n]).trim().to_owned();
+                    let ok = resp.starts_with("+PONG");
+                    return Ok((ok, format!("Redis Unix PING ({sock}): {resp}")));
+                }
+                let mut stream = TcpStream::connect(target).await?;
+                stream.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
+                let mut buf = [0u8; 64];
+                let n = stream.read(&mut buf).await?;
+                let resp = String::from_utf8_lossy(&buf[..n]).trim().to_owned();
+                let ok = resp.starts_with("+PONG");
+                Ok((ok, format!("Redis TCP PING ({target}): {resp}")))
+            };
+            match tokio::time::timeout(timeout, fut).await {
+                Ok(Ok(res)) => Ok(res),
+                Ok(Err(err)) => Ok((false, format!("Redis ping error: {err}"))),
+                Err(_) => Ok((
+                    false,
+                    format!("Redis ping timed out after {}s", timeout.as_secs()),
+                )),
+            }
+        }
+        HealthcheckKind::PostgresReady => {
+            // Target formats: "container:<name>" (default "rustops-postgres") or "<host>:<port>"
+            let fut = async {
+                if let Some(container) = target.strip_prefix("container:") {
+                    let output = Command::new("docker")
+                        .args(["exec", container.trim(), "pg_isready", "-U", "postgres"])
+                        .output()
+                        .await?;
+                    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    let ok = output.status.success();
+                    return Ok::<(bool, String), std::io::Error>((
+                        ok,
+                        format!("pg_isready ({container}): {stdout}"),
+                    ));
+                }
+                let _ = TcpStream::connect(target).await?;
+                Ok((true, format!("PostgreSQL TCP ready on {target}")))
+            };
+            match tokio::time::timeout(timeout, fut).await {
+                Ok(Ok(res)) => Ok(res),
+                Ok(Err(err)) => Ok((false, format!("PostgreSQL readiness error: {err}"))),
+                Err(_) => Ok((
+                    false,
+                    format!(
+                        "PostgreSQL readiness timed out after {}s",
+                        timeout.as_secs()
+                    ),
+                )),
+            }
+        }
     }
 }
 
@@ -941,15 +1069,37 @@ pub fn generate_compose_for_components_with_networks(
                 "    build:\n      context: {ctx}\n      dockerfile: {df}\n"
             ));
         }
-        out.push_str("    restart: unless-stopped\n");
+        let restart = comp
+            .restart_policy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unless-stopped");
+        out.push_str(&format!("    restart: {restart}\n"));
+        if let Some(pp) = comp.pull_policy {
+            out.push_str(&format!("    pull_policy: {}\n", pp.as_compose_str()));
+        }
+        if let Some(grace) = comp.stop_grace_period_secs {
+            out.push_str(&format!("    stop_grace_period: {grace}s\n"));
+        }
         if let Some(host_port) = comp.port {
             let cport = comp.container_port.unwrap_or(host_port);
             out.push_str(&format!(
                 "    ports:\n      - \"127.0.0.1:{host_port}:{cport}\"\n"
             ));
-            out.push_str(&format!("    environment:\n      - PORT={cport}\n"));
+        }
+        if comp.port.is_some() || !comp.env_allowlist.is_empty() {
+            out.push_str("    environment:\n");
+            if let Some(host_port) = comp.port {
+                let cport = comp.container_port.unwrap_or(host_port);
+                out.push_str(&format!("      - PORT={cport}\n"));
+            }
+            for key in &comp.env_allowlist {
+                out.push_str(&format!("      - {key}=${{{key}:-}}\n"));
+            }
         }
         if has_env_file
+            && comp.env_allowlist.is_empty()
             && comp
                 .image
                 .as_deref()
@@ -962,6 +1112,51 @@ pub fn generate_compose_for_components_with_networks(
         if !comp.command.is_empty() {
             let json_cmd = serde_json::to_string(&comp.command).unwrap_or_else(|_| "[]".to_owned());
             out.push_str(&format!("    command: {json_cmd}\n"));
+        }
+        if let Some(hc) = &comp.healthcheck {
+            let test_json = serde_json::to_string(&hc.test).unwrap_or_else(|_| "[]".to_owned());
+            out.push_str(&format!("    healthcheck:\n      test: {test_json}\n"));
+            if let Some(iv) = hc.interval_secs {
+                out.push_str(&format!("      interval: {iv}s\n"));
+            }
+            if let Some(to) = hc.timeout_secs {
+                out.push_str(&format!("      timeout: {to}s\n"));
+            }
+            if let Some(r) = hc.retries {
+                out.push_str(&format!("      retries: {r}\n"));
+            }
+            if let Some(sp) = hc.start_period_secs {
+                out.push_str(&format!("      start_period: {sp}s\n"));
+            }
+        }
+        let has_limits = comp.cpu_limit.is_some() || comp.memory_limit.is_some();
+        let has_reservations = comp.cpu_reservation.is_some() || comp.memory_reservation.is_some();
+        if has_limits || has_reservations || comp.replicas.is_some() {
+            out.push_str("    deploy:\n");
+            if let Some(reps) = comp.replicas {
+                out.push_str(&format!("      replicas: {reps}\n"));
+            }
+            if has_limits || has_reservations {
+                out.push_str("      resources:\n");
+                if has_limits {
+                    out.push_str("        limits:\n");
+                    if let Some(cpus) = &comp.cpu_limit {
+                        out.push_str(&format!("          cpus: \"{}\"\n", cpus.trim()));
+                    }
+                    if let Some(mem) = &comp.memory_limit {
+                        out.push_str(&format!("          memory: {}\n", mem.trim()));
+                    }
+                }
+                if has_reservations {
+                    out.push_str("        reservations:\n");
+                    if let Some(cpus) = &comp.cpu_reservation {
+                        out.push_str(&format!("          cpus: \"{}\"\n", cpus.trim()));
+                    }
+                    if let Some(mem) = &comp.memory_reservation {
+                        out.push_str(&format!("          memory: {}\n", mem.trim()));
+                    }
+                }
+            }
         }
         let attach_sqlite = name == primary_name && sqlite_volume.is_some();
         if !comp.volumes.is_empty() || attach_sqlite {
@@ -986,14 +1181,43 @@ pub fn generate_compose_for_components_with_networks(
                 out.push_str(&format!("      - \"{sq_vol}:{sq_dir}\"\n"));
             }
         }
-        if !comp.depends_on.is_empty() {
+        if !comp.depends_on_conditions.is_empty() {
+            out.push_str("    depends_on:\n");
+            for (dep, cond) in &comp.depends_on_conditions {
+                out.push_str(&format!(
+                    "      {}:\n        condition: {}\n",
+                    dep.trim(),
+                    cond.as_compose_str()
+                ));
+            }
+            for dep in &comp.depends_on {
+                let d = dep.trim();
+                if !comp.depends_on_conditions.contains_key(d) {
+                    out.push_str(&format!("      {d}:\n        condition: service_started\n"));
+                }
+            }
+        } else if !comp.depends_on.is_empty() {
             out.push_str("    depends_on:\n");
             for dep in &comp.depends_on {
                 out.push_str(&format!("      - {}\n", dep.trim()));
             }
         }
-        if net.any() {
-            out.push_str(&render_service_networks_block(net, name == primary_name));
+        // Only attach the primary component (or components explicitly opting into external
+        // networks) to rustops-shared / rustops-stack-*; sidecars stay private on default.
+        let is_primary = name == primary_name;
+        let explicit_external = comp
+            .networks
+            .iter()
+            .any(|n| n == SHARED_DOCKER_NETWORK || n.starts_with(STACK_NETWORK_PREFIX));
+        if net.any() && (is_primary || explicit_external) {
+            out.push_str(&render_service_networks_block(net, is_primary));
+        } else if !comp.networks.is_empty() {
+            out.push_str("    networks:\n      default: {}\n");
+            for n in &comp.networks {
+                if n != "default" {
+                    out.push_str(&format!("      {n}: {{}}\n"));
+                }
+            }
         }
     }
 
@@ -1499,21 +1723,37 @@ pub fn generate_compose_runtime_override_with_networks(
     net: NetworkAttachment<'_>,
     sqlite_volume: Option<(&str, &str)>,
 ) -> String {
+    generate_compose_runtime_override_selective(services, primary, &[], net, sqlite_volume)
+}
+
+/// Generates a non-invasive Compose override file that attaches ONLY the primary service
+/// (plus any explicitly opted-in `extra_network_services`) to `rustops-shared` / `rustops-stack-*`.
+/// Sidecar services (such as private Redis `cache` containers) remain isolated on Compose's `default`
+/// bridge network and are never automatically attached to shared networks.
+pub fn generate_compose_runtime_override_selective(
+    services: &[String],
+    primary: &str,
+    extra_network_services: &[String],
+    net: NetworkAttachment<'_>,
+    sqlite_volume: Option<(&str, &str)>,
+) -> String {
     let mut out = String::from("services:\n");
     for svc in services {
-        let needs_net = net.any();
-        let needs_vol = svc == primary && sqlite_volume.is_some();
+        let is_primary = svc == primary;
+        let explicitly_attached = extra_network_services.iter().any(|s| s == svc);
+        let needs_net = net.any() && (is_primary || explicitly_attached);
+        let needs_vol = is_primary && sqlite_volume.is_some();
         if !needs_net && !needs_vol {
             continue;
         }
         out.push_str(&format!("  {svc}:\n"));
         if let Some((vol, dir)) = sqlite_volume
-            && svc == primary
+            && is_primary
         {
             out.push_str(&format!("    volumes:\n      - \"{vol}:{dir}\"\n"));
         }
         if needs_net {
-            out.push_str(&render_service_networks_block(net, svc == primary));
+            out.push_str(&render_service_networks_block(net, is_primary));
         }
     }
     if let Some((vol, _)) = sqlite_volume {
@@ -1898,12 +2138,31 @@ networks:
         let override_yaml = generate_compose_network_override(&services, &primary, "drive");
         assert!(validate_compose_security(&override_yaml).is_ok());
         assert!(override_yaml.contains("  api:\n    networks:\n      default: {}\n      rustops-shared:\n        aliases:\n          - drive\n"));
+        // Sidecars / non-primary services must NOT be automatically attached to rustops-shared
         assert!(
-            override_yaml.contains(
+            !override_yaml.contains("  worker:"),
+            "sidecar worker must stay isolated on default network unless explicitly selected"
+        );
+        assert!(override_yaml.contains("networks:\n  rustops-shared:\n    external: true\n"));
+
+        // Explicit selective attachment still attaches requested consumer services
+        let selective_yaml = generate_compose_runtime_override_selective(
+            &services,
+            &primary,
+            &["worker".to_owned()],
+            NetworkAttachment {
+                shared_network: true,
+                shared_alias: Some("drive"),
+                stack_network: None,
+                stack_alias: None,
+            },
+            None,
+        );
+        assert!(
+            selective_yaml.contains(
                 "  worker:\n    networks:\n      default: {}\n      rustops-shared: {}\n"
             )
         );
-        assert!(override_yaml.contains("networks:\n  rustops-shared:\n    external: true\n"));
 
         // 4-space indentation check
         let four_space = "services:\n    web:\n        image: nginx:alpine\n";

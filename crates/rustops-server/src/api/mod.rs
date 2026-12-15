@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod events;
 pub mod infra;
 pub mod jobs;
+pub mod manifest;
 pub mod paas;
 pub mod services;
 pub mod stacks;
@@ -212,6 +213,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/projects/{id}/env-references",
             get(stacks::get_project_env_references),
+        )
+        .route(
+            "/api/v1/projects/{id}/manifest/validate",
+            post(manifest::validate_project_manifest),
+        )
+        .route(
+            "/api/v1/projects/{id}/manifest/preview",
+            post(manifest::preview_project_effective_config),
         )
         .route(
             "/api/v1/stacks",
