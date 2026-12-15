@@ -16,6 +16,7 @@
     type UpdateCheckResponse,
     type User,
   } from './lib/api';
+  import Alerts from './routes/Alerts.svelte';
   import Audit from './routes/Audit.svelte';
   import Backups from './routes/Backups.svelte';
   import Credentials from './routes/Credentials.svelte';
@@ -26,10 +27,12 @@
   import Domains from './routes/Domains.svelte';
   import Jobs from './routes/Jobs.svelte';
   import Login from './routes/Login.svelte';
+  import Monitoring from './routes/Monitoring.svelte';
   import Overview from './routes/Overview.svelte';
   import Projects from './routes/Projects.svelte';
   import Services from './routes/Services.svelte';
   import Supervisor from './routes/Supervisor.svelte';
+  import Topology from './routes/Topology.svelte';
   import Volumes from './routes/Volumes.svelte';
 
   type Route =
@@ -40,6 +43,9 @@
     | 'services'
     | 'databases'
     | 'volumes'
+    | 'topology'
+    | 'monitoring'
+    | 'alerts'
     | 'supervisor'
     | 'deployments'
     | 'backups'
@@ -69,6 +75,9 @@
     services: '/services',
     databases: '/databases',
     volumes: '/volumes',
+    topology: '/topology',
+    monitoring: '/monitoring',
+    alerts: '/alerts',
     supervisor: '/supervisor',
     deployments: '/deployments',
     backups: '/backups',
@@ -86,6 +95,9 @@
     services: 'Services',
     databases: 'Databases & Network',
     volumes: 'Volumes & Storage',
+    topology: 'Dependency Topology',
+    monitoring: 'Monitoring',
+    alerts: 'Alerts & Notifications',
     supervisor: 'Supervisor',
     deployments: 'Deployments',
     backups: 'Backups',
@@ -153,6 +165,12 @@
           icon: 'M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4',
         },
         {
+          route: 'topology',
+          label: 'Topology',
+          href: '/topology',
+          icon: 'M7 12a3 3 0 100-6 3 3 0 000 6zm10 6a3 3 0 100-6 3 3 0 000 6zm0-12a3 3 0 100-6 3 3 0 000 6zM9.6 7.5l4.8-1.5M9.6 10.5l4.8 3.5',
+        },
+        {
           route: 'supervisor',
           label: 'Supervisor',
           href: '/supervisor',
@@ -175,6 +193,18 @@
     {
       title: 'Operations',
       items: [
+        {
+          route: 'monitoring',
+          label: 'Monitoring',
+          href: '/monitoring',
+          icon: 'M3 13h4l3-8 4 14 3-6h4',
+        },
+        {
+          route: 'alerts',
+          label: 'Alerts',
+          href: '/alerts',
+          icon: 'M15 17h5l-1.4-1.4A2 2 0 0118 14.2V11a6 6 0 10-12 0v3.2c0 .5-.2 1-.6 1.4L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9',
+        },
         {
           route: 'cron',
           label: 'Cron Jobs',
@@ -204,6 +234,9 @@
     if (pathname.startsWith('/services')) return 'services';
     if (pathname.startsWith('/databases')) return 'databases';
     if (pathname.startsWith('/volumes')) return 'volumes';
+    if (pathname.startsWith('/topology')) return 'topology';
+    if (pathname.startsWith('/monitoring')) return 'monitoring';
+    if (pathname.startsWith('/alerts')) return 'alerts';
     if (pathname.startsWith('/supervisor')) return 'supervisor';
     if (pathname.startsWith('/deployments')) return 'deployments';
     if (pathname.startsWith('/backups')) return 'backups';
@@ -691,6 +724,12 @@
         <Databases />
       {:else if activeRoute === 'volumes'}
         <Volumes />
+      {:else if activeRoute === 'topology'}
+        <Topology />
+      {:else if activeRoute === 'monitoring'}
+        <Monitoring />
+      {:else if activeRoute === 'alerts'}
+        <Alerts />
       {:else if activeRoute === 'supervisor'}
         <Supervisor {subscribeSse} />
       {:else if activeRoute === 'deployments'}

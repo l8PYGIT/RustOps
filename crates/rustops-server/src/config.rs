@@ -39,6 +39,7 @@ pub struct ServerConfig {
     pub cli_socket: PathBuf,
     pub session_idle_hours: u64,
     pub session_max_days: u64,
+    pub disable_external_notifications: bool,
 }
 
 impl Default for ServerConfig {
@@ -54,6 +55,7 @@ impl Default for ServerConfig {
             cli_socket: PathBuf::from("/run/rustops/cli.sock"),
             session_idle_hours: 24,
             session_max_days: 7,
+            disable_external_notifications: false,
         }
     }
 }

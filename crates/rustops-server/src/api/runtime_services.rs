@@ -354,6 +354,29 @@ pub async fn run_project_service_action(
             message,
             output,
         } => {
+            // Track operator-initiated stops so self-healing NEVER restarts intentionally stopped services
+            if action == ProjectServiceActionKind::Stop {
+                let _ = crate::db::HealthPolicyRepo::set_intentionally_stopped(
+                    &state.db.writer,
+                    &project.id,
+                    &service_name,
+                    true,
+                )
+                .await;
+            } else if matches!(
+                action,
+                ProjectServiceActionKind::Start
+                    | ProjectServiceActionKind::Restart
+                    | ProjectServiceActionKind::Recreate
+            ) {
+                let _ = crate::db::HealthPolicyRepo::set_intentionally_stopped(
+                    &state.db.writer,
+                    &project.id,
+                    &service_name,
+                    false,
+                )
+                .await;
+            }
             if let Ok(audit) = AuditRepo::record(
                 &state.db.writer,
                 NewAuditEntry {

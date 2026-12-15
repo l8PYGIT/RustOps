@@ -2957,3 +2957,174 @@ export async function rollbackDeploymentWithDigests(
     method: 'POST',
   });
 }
+
+// ============================================================
+// v2.4 Monitoring, Health/Self-Healing, Topology & Alerts
+// ============================================================
+
+export type MetricsRange = '5m' | '1h' | '6h' | '24h' | '7d' | '30d';
+
+export interface MetricSamplePoint {
+  scope: string;
+  entity_id: string;
+  bucket_secs: number;
+  ts_epoch: number;
+  cpu_pct: number;
+  mem_bytes: number;
+  swap_bytes: number;
+  disk_pct: number;
+  net_rx_bytes: number;
+  net_tx_bytes: number;
+  restarts: number;
+  deploy_duration_ms: number;
+  availability_pct: number;
+  db_connections: number;
+  redis_hit_rate: number;
+}
+
+export interface RecoveryHistoryEntry {
+  id: string;
+  project_id: string;
+  service_name: string;
+  trigger_reason: string;
+  action_taken: string;
+  attempt_number: number;
+  oom_detected: boolean;
+  crash_loop_detected: boolean;
+  succeeded: boolean;
+  detail: string;
+  created_at: string;
+}
+
+export interface TopologyNode {
+  id: string;
+  label: string;
+  kind: string;
+  health: string;
+  project_slug: string | null;
+  stack_slug: string | null;
+  detail: string | null;
+}
+
+export interface TopologyEdge {
+  from: string;
+  to: string;
+  relation: string;
+  required: boolean;
+}
+
+export interface TopologyDiagnostic {
+  severity: string;
+  code: string;
+  message: string;
+  node_id: string | null;
+}
+
+export interface TopologyGraph {
+  nodes: TopologyNode[];
+  edges: TopologyEdge[];
+  diagnostics: TopologyDiagnostic[];
+}
+
+export interface NotificationChannelView {
+  id: string;
+  name: string;
+  kind: 'telegram' | 'discord' | 'webhook' | 'email';
+  project_id: string | null;
+  enabled: boolean;
+  min_severity: 'info' | 'warning' | 'critical';
+  cooldown_secs: number;
+  events: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AlertEventView {
+  id: string;
+  dedup_key: string;
+  event_type: string;
+  severity: string;
+  project_id: string | null;
+  service_name: string | null;
+  state: 'firing' | 'resolved';
+  title: string;
+  message: string;
+  last_sent_at: string;
+  resolved_at: string | null;
+  delivery_status: string;
+  created_at: string;
+}
+
+export async function getHistoricalMetrics(
+  params: { scope?: string; entity_id?: string; range?: MetricsRange } = {},
+  signal?: AbortSignal,
+): Promise<{
+  scope: string;
+  entity_id: string;
+  range: string;
+  bucket_secs: number;
+  points: MetricSamplePoint[];
+  recent_recoveries: RecoveryHistoryEntry[];
+}> {
+  const sp = new URLSearchParams();
+  if (params.scope) sp.set('scope', params.scope);
+  if (params.entity_id) sp.set('entity_id', params.entity_id);
+  if (params.range) sp.set('range', params.range);
+  return apiFetch(`/api/v1/metrics/history?${sp.toString()}`, { signal });
+}
+
+export async function getTopologyGraph(signal?: AbortSignal): Promise<TopologyGraph> {
+  return apiFetch<TopologyGraph>('/api/v1/topology', { signal });
+}
+
+export async function connectTopologyLink(payload: {
+  source_project: string;
+  target_kind: 'project' | 'postgres' | 'redis' | 'external';
+  target_ref: string;
+  network_name?: string;
+}): Promise<{ link: unknown }> {
+  return apiFetch('/api/v1/topology/connect', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listAlertsAndChannels(signal?: AbortSignal): Promise<{
+  channels: NotificationChannelView[];
+  alerts: AlertEventView[];
+  supported_events: string[];
+}> {
+  return apiFetch('/api/v1/alerts/channels', { signal });
+}
+
+export async function createNotificationChannel(payload: {
+  name: string;
+  kind: 'telegram' | 'discord' | 'webhook' | 'email';
+  project_id?: string | null;
+  enabled: boolean;
+  min_severity: 'info' | 'warning' | 'critical';
+  cooldown_secs: number;
+  events: string[];
+  config: Record<string, string>;
+}): Promise<{ channel: NotificationChannelView }> {
+  return apiFetch('/api/v1/alerts/channels', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteNotificationChannel(id: string): Promise<{ deleted: boolean }> {
+  return apiFetch(`/api/v1/alerts/channels/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function dispatchTestAlert(payload: {
+  event_type: string;
+  severity: string;
+  title?: string;
+  message?: string;
+}): Promise<{ alert: AlertEventView }> {
+  return apiFetch('/api/v1/alerts/dispatch', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}

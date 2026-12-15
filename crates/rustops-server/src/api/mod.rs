@@ -10,6 +10,7 @@ pub mod events;
 pub mod infra;
 pub mod jobs;
 pub mod manifest;
+pub mod observability;
 pub mod paas;
 pub mod redis_volumes;
 pub mod runtime_services;
@@ -561,6 +562,44 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/jobs/{id}", get(jobs::get_job))
         .route("/api/v1/jobs/{id}/cancel", post(jobs::cancel_job))
         .route("/api/v1/audit", get(audit::list_audit))
+        .route(
+            "/api/v1/projects/{id}/health-policies",
+            get(observability::list_project_health_policies),
+        )
+        .route(
+            "/api/v1/projects/{id}/health-policies/{service}",
+            axum::routing::put(observability::upsert_service_health_policy),
+        )
+        .route(
+            "/api/v1/projects/{id}/health-policies/{service}/evaluate",
+            get(observability::evaluate_project_health_dry_run),
+        )
+        .route(
+            "/api/v1/projects/{id}/runtime-services/{service}/recover",
+            post(observability::trigger_manual_recovery),
+        )
+        .route(
+            "/api/v1/metrics/history",
+            get(observability::query_historical_metrics),
+        )
+        .route("/api/v1/topology", get(observability::get_topology_graph))
+        .route(
+            "/api/v1/topology/connect",
+            post(observability::connect_topology_private_link),
+        )
+        .route(
+            "/api/v1/alerts/channels",
+            get(observability::list_notification_channels)
+                .post(observability::create_notification_channel),
+        )
+        .route(
+            "/api/v1/alerts/channels/{id}",
+            delete(observability::delete_notification_channel),
+        )
+        .route(
+            "/api/v1/alerts/dispatch",
+            post(observability::dispatch_alert_endpoint),
+        )
         .route("/api/v1/events", get(events::events_stream))
         .route("/api", any(api_not_found))
         .route("/api/", any(api_not_found))

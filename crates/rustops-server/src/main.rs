@@ -170,6 +170,14 @@ async fn run_serve(config_path: Option<&Path>) -> Result<(), String> {
         sig_shutdown.cancel();
     });
 
+    let obs_handle = rustops_server::observability::spawn_observability_supervisor(
+        db.clone(),
+        Arc::clone(&agent),
+        cipher.clone(),
+        config.disable_external_notifications,
+        shutdown.clone(),
+    );
+
     let state = Arc::new(AppState {
         db: db.clone(),
         agent,
@@ -183,6 +191,7 @@ async fn run_serve(config_path: Option<&Path>) -> Result<(), String> {
     let serve_res =
         serve_with_listeners(state, tcp_listener, unix_listener, shutdown.clone()).await;
     shutdown.cancel();
+    let _ = obs_handle.await;
     let _ = cron_handle.await;
     let _ = runner_handle.await;
     db.close().await;

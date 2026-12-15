@@ -10,6 +10,7 @@ pub mod deploy;
 pub mod discovery;
 pub mod events;
 pub mod jobs;
+pub mod observability;
 pub mod redact;
 pub mod supervisor_rpc;
 pub mod ui;

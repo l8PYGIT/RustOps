@@ -7,6 +7,7 @@ pub mod deploy_ci;
 pub mod discovery;
 pub mod hosts;
 pub mod jobs;
+pub mod observability;
 pub mod paas;
 pub mod redis;
 pub mod services;
@@ -44,6 +45,11 @@ pub use discovery::{
 };
 pub use hosts::{HostRecord, HostRepo};
 pub use jobs::{JobRecord, JobRepo, NewJob, ReconcileOutcome};
+pub use observability::{
+    AlertEventRecord, HealthPolicyRepo, MetricSampleRecord, MetricsRepo,
+    NotificationChannelMetadata, NotificationRepo, RecoveryHistoryRecord,
+    ServiceHealthPolicyRecord, TopologyLinkRecord, TopologyLinkRepo,
+};
 pub use paas::{
     DomainRecord, DomainRepo, NginxSettingsRecord, NginxSettingsRepo, UpsertDomain,
     WebhookDeliveryRepo,
