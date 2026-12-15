@@ -64,14 +64,16 @@ flowchart TD
 
 ---
 
-## Features (v1.0.0)
+## Features (v2.4)
 
 - **Foundation & Security:** Zero default credentials (`init-admin` Argon2id), `HttpOnly`/`SameSite=Lax` sessions, constant-time `X-RustOps-CSRF` + `Origin` protection, `trusted_proxies`-aware login rate limiter, immutable protected unit deny-list (`ssh*`, `ufw`, `nftables`, `iptables*`, `systemd-*`, `docker*`, `rustops*`), symlink/TOCTOU traversal defenses, and full append-only audit logs.
-- **Read-Only Discovery:** Docker/Compose (`bollard`), Systemd (`zbus`), Supervisor XML-RPC, `/proc/net/tcp{,6}` listening ports, Nginx sites, and bounded non-symlink project inspection with deterministic `external_id` correlation and zero duplicates on re-scan.
-- **Policy-Bounded Management:** Explicit `Discovered → Adopted` gate verified by `rustops-agent`, per-service lifecycle mutex (`start`/`stop`/`restart`), live metrics, and bounded log viewer with automatic Bearer/env/PEM secret redaction.
-- **Git & Deployments:** `XChaCha20-Poly1305` encrypted project secrets, pre-deploy staging secret scanner, schema-v1 `rustops.toml` & Docker Compose security policy (blocks `privileged`, `network_mode: host`, `docker.sock`), SSRF-safe health checks (blocks cloud metadata & public hosts), atomic `current` symlink swap, and automatic rollback on failed health check.
-- **Backups & Safe Cleanup:** Online WAL-safe SQLite snapshots (`VACUUM INTO`) with SHA-256 digests, one-click isolated restore verification drills (`PRAGMA integrity_check` + schema check), and dry-run cleanup plans that reject stale/expired plans (`409`) and protect volumes/databases (`403`).
-- **PaaS Primitives:** Scoped Nginx include generation validated via `nginx -t` with atomic rollback, Certbot renewal audit, and constant-time HMAC-SHA256 signed Git webhooks with persistent delivery replay protection (`409`).
+- **Unified Runtime Services & Centralized Logs (`v2.4`):** Dedicated **Project → Runtime Services** tab reconciling repository Compose files, `rustops.toml` `[[components]]`, UI-managed components, managed PostgreSQL/Redis infrastructure, and live Docker containers (`running`, `stopped`, `missing`, `orphaned`, `drift`, `degraded`, `failed`). Independent per-service lifecycle actions (`--no-deps` so sibling services are never disrupted), sanitized inspect, live CPU/RAM/I/O stats, combined & per-service live SSE log streaming with search/level/timestamp/previous filters, secret redaction, and crash timelines.
+- **Native Managed Redis / Valkey (`v2.4`):** First-class private Redis/Valkey support (`existing`, `dedicated`, `shared`, `external`, `unix`, `valkey`) with automatic repository detection (recognizing `cache`, `redis`, `queue`, `session-store`, Unix sockets, `--port 0`, memory/eviction/persistence flags) that prevents duplicate provisioning, a dedicated **Redis Wizard**, 13 live Redis metrics, password rotation, backup/restore, and safe mode migration.
+- **Advanced `rustops.toml` Manifest (`v2.4`):** Backwards-compatible `[services.redis]` and extended `[[components]]` (CPU/RAM limits & reservations, restart policies, healthchecks, `depends_on_conditions`, `env_allowlist`, `:ro` named volumes, pull policies, graceful shutdown, replicas), sidecar network isolation (only primary + explicitly opted-in services attach to shared/stack bridges), and live manifest validation + effective configuration provenance preview.
+- **CI/CD Triggers, Image Digests & Deployment Reliability (`v2.4`):** Git push, GitHub Actions (`workflow_run`), container registry (`package`/`registry_package`), manual, and scheduled triggers with `waiting_for_ci` gating, out-of-order/cancelled build handling, immutable image digest persistence & digest-pinned rollback, non-destructive deployment **Dry-Run** (image/env/config diff + resource estimates), deployment comparison, and a **Single-Instance Polling Guard** for Telegram polling bots.
+- **Self-Healing Health Policies, Historical Metrics, Topology & Alerts (`v2.4`):** Per-service health probes (`http`, `tcp`, `docker_native`, `process`, `redis_ping`, `postgres_ready`, `unix_socket`), required vs optional (`Degraded`) dependencies, bounded exponential-backoff recovery with crash-loop/OOM detection and `intentionally_stopped` protection, bounded SQLite historical metrics (`5m`–`30d` rollups) with lightweight SVG dashboards (`/monitoring`), interactive dependency graph with selective private linking (`/topology`), dedicated Docker Volumes manager with safe backup/restore/migrate and protected-volume cleanup preview (`/volumes`), and multi-channel notifications (`/alerts`: Telegram, Discord, Webhook, Email) with dedup, cooldown, and recovery alerts.
+- **App Stacks, Private Registries, Database Ops & Cron (`v2.1`–`v2.3`):** Multi-repo isolated App Stacks (`rustops-stack-<slug>`), `${{alias.*}}` secret references, ephemeral scoped GHCR/Docker Hub/custom registry auth, BuildKit-cached deploys with real cancellation, durable PostgreSQL migration, direct SQLite/Postgres upload, and built-in UTC Cron Jobs (`/cron`).
+- **Read-Only Discovery, Backups & PaaS Primitives:** Non-disruptive Docker/Compose/Systemd/Supervisor/Nginx discovery, WAL-safe online SQLite backups (`VACUUM INTO`) with isolated restore drills, scoped Nginx include generation (`nginx -t` + atomic rollback), Certbot SSL audit, and HMAC-SHA256 webhooks.
 
 ---
 
@@ -177,6 +179,9 @@ bash -n install.sh packaging/install.sh
 
 ## Documentation
 
+- [`rustops.toml` Manifest Reference (v2.4)](docs/rustops-toml.md)
+- [REST API Reference (v2.4)](docs/api.md)
+- [Upgrading to v2.4](docs/upgrading-v2.4.md)
 - [Architecture Contract & Supplementary Spec (v2.0)](docs/superpowers/specs/2026-12-13-rustops-architecture-design.md)
 - [Architecture Decision Records (ADRs)](docs/adr/)
 - [RustOps-Ready Agent Skill (`rustops-ready`)](skills/rustops-ready/SKILL.md)
