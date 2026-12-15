@@ -2,6 +2,17 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [2.5.0] - 2026-12-15 — Railway & n8n Spatial Board + Panel-Wide UI/UX Overhaul
+
+### Added
+- **Freeform Magnetic Spatial Service Board (`SpatialServiceBoard.svelte`, `ProjectRuntimeServicesTab.svelte`):** Replaces cluttered inline service cards with a Railway/n8n-inspired 2D dot-grid canvas featuring pan & zoom, pointer-driven node dragging with `20px` magnetic snapping, live SVG Bezier dependency connectors, freeform color-coded sticky notes (`+ Note`), instant search with match highlighting & jump-to-focus, viewport-aware `Arrange` (up to 6 columns with collision-free note placement below service rows), `Fit` view, and a `Canvas | Grid` toggle for large stacks.
+- **Public Domains & Internal Addresses on Runtime Services (`ProjectRuntimeServicesTab.svelte`, `SpatialServiceBoard.svelte`):** Matches public domains from `/api/v1/domains` directly onto each service node and inspector drawer (clickable `https://`/`http://` links + copy) alongside one-click copyable internal Docker/network addresses (`service:port`, stack `network_alias:port`, Unix socket, and `127.0.0.1:host_port`).
+- **Shared Railway UI Primitives (`SlideDrawer.svelte`, `ActionMenu.svelte`, `app.css`):** Introduced a reusable right-hand slide-over inspector drawer (`SlideDrawer` with layered `Escape` handling over native `<dialog>` modals and `prefers-reduced-motion` support), upgraded `ActionMenu` with full keyboard navigation (`ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape`), `<hr>` section dividers, and `document.body` portaling so menus anchor accurately inside transformed or zoomed canvas nodes.
+- **Project UI Design Rules (`DESIGN.md`, `AGENTS.md`):** Recorded durable panel UI/UX guidelines for future development.
+
+### Changed
+- **Panel-Wide Action Budget & Progressive Disclosure:** Eliminated multi-button walls and wrapped metadata paragraphs across **Projects & App Stacks** (`StackCard.svelte`, `Projects.svelte`, `StackBuilderPanel.svelte`), **Volumes & Storage** (`Volumes.svelte` upgraded to Railway canvas + `SlideDrawer`), **Services** (`Services.svelte` with `SlideDrawer` log/metrics inspector), **Deployments** (`Deployments.svelte` with `SlideDrawer` build logs), **Domains** (`Domains.svelte`), **Supervisor** (`Supervisor.svelte`), **Cron Jobs** (`CronJobs.svelte`), **Databases** (`Databases.svelte`), **Credentials** (`Credentials.svelte`), and **Overview** (`Overview.svelte`).
+
 ## [2.4.1] - 2026-12-15 — Compose Runtime Services Primary Promotion & Phantom App Fix
 
 ### Fixed
