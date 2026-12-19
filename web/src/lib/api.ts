@@ -56,6 +56,8 @@ export interface SystemOptimizePayload {
   vacuum_journal?: boolean;
   target_swap_mb?: number | null;
   swappiness?: number | null;
+  prune_docker_cache?: boolean;
+  prune_unused_images?: boolean;
 }
 
 export interface SystemOptimizeReport {
@@ -70,6 +72,7 @@ export interface SystemOptimizeResponse {
   report: SystemOptimizeReport;
   ram_reclaimed_bytes: number;
   swap_freed_bytes: number;
+  disk_reclaimed_bytes?: number;
 }
 
 export interface UpdateCheckResponse {

@@ -167,6 +167,8 @@ pub async fn optimize_system(
             vacuum_journal: true,
             target_swap_mb: None,
             swappiness: None,
+            prune_docker_cache: false,
+            prune_unused_images: false,
         }
     } else {
         serde_json::from_slice(&body).map_err(|err| {
@@ -224,6 +226,10 @@ pub async fn optimize_system(
                 .before
                 .swap_used_bytes
                 .saturating_sub(report.after.swap_used_bytes);
+            let disk_reclaimed_bytes = report
+                .before
+                .disk_root_used_bytes
+                .saturating_sub(report.after.disk_root_used_bytes);
 
             if let Ok(audit) = AuditRepo::record(
                 &state.db.writer,
@@ -240,6 +246,7 @@ pub async fn optimize_system(
                         "warnings": report.warnings,
                         "ram_reclaimed_bytes": ram_reclaimed_bytes,
                         "swap_freed_bytes": swap_freed_bytes,
+                        "disk_reclaimed_bytes": disk_reclaimed_bytes,
                         "swap_total_bytes": report.after.swap_total_bytes,
                         "swappiness": report.swappiness,
                     }),
@@ -254,6 +261,7 @@ pub async fn optimize_system(
                 "report": report,
                 "ram_reclaimed_bytes": ram_reclaimed_bytes,
                 "swap_freed_bytes": swap_freed_bytes,
+                "disk_reclaimed_bytes": disk_reclaimed_bytes,
             })))
         }
         other => Err(ApiError::internal(

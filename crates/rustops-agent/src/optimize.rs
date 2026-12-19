@@ -39,6 +39,8 @@ pub fn validate_optimize_request(req: &SystemOptimizeRequest) -> Result<(), RpcE
     if !req.drop_caches
         && !req.clear_swap
         && !req.vacuum_journal
+        && !req.prune_docker_cache
+        && !req.prune_unused_images
         && req.target_swap_mb.is_none()
         && req.swappiness.is_none()
     {
@@ -241,6 +243,39 @@ pub async fn optimize_system(
         }
     }
 
+    // 6. Optional Docker build cache & dangling image cleanup (never touches containers or volumes).
+    if req.prune_docker_cache {
+        match crate::deploy::run_docker_cmd_output(&["builder", "prune", "-af"], 120).await {
+            Ok(out) => {
+                let summary = crate::deploy::extract_reclaimed_line(&out)
+                    .unwrap_or_else(|| "done".to_owned());
+                actions.push(format!("Docker build cache pruned: {summary}"));
+            }
+            Err(err) => warnings.push(format!("Docker build cache prune skipped: {err}")),
+        }
+        match crate::deploy::run_docker_cmd_output(&["image", "prune", "-f"], 60).await {
+            Ok(out) => {
+                let summary = crate::deploy::extract_reclaimed_line(&out)
+                    .unwrap_or_else(|| "done".to_owned());
+                actions.push(format!("Docker dangling images pruned: {summary}"));
+            }
+            Err(err) => warnings.push(format!("Docker dangling image prune skipped: {err}")),
+        }
+    }
+
+    // 7. Optional unused Docker image cleanup (explicit opt-in; preserves images used by any
+    // container, all running services, all volumes, and all databases).
+    if req.prune_unused_images {
+        match crate::deploy::run_docker_cmd_output(&["image", "prune", "-af"], 120).await {
+            Ok(out) => {
+                let summary = crate::deploy::extract_reclaimed_line(&out)
+                    .unwrap_or_else(|| "done".to_owned());
+                actions.push(format!("Docker unused images pruned: {summary}"));
+            }
+            Err(err) => warnings.push(format!("Docker unused image prune skipped: {err}")),
+        }
+    }
+
     let after = tokio::task::spawn_blocking(collect_host_info)
         .await
         .unwrap_or_else(|_| before.clone());
@@ -267,6 +302,8 @@ mod tests {
             vacuum_journal: false,
             target_swap_mb: Some(2048),
             swappiness: Some(10),
+            prune_docker_cache: false,
+            prune_unused_images: false,
         };
         assert!(validate_optimize_request(&ok).is_ok());
 
@@ -294,8 +331,22 @@ mod tests {
             vacuum_journal: false,
             target_swap_mb: None,
             swappiness: None,
+            prune_docker_cache: false,
+            prune_unused_images: false,
         };
         assert!(validate_optimize_request(&empty).is_err());
+
+        let docker_only = SystemOptimizeRequest {
+            prune_docker_cache: true,
+            ..empty.clone()
+        };
+        assert!(validate_optimize_request(&docker_only).is_ok());
+
+        let images_only = SystemOptimizeRequest {
+            prune_unused_images: true,
+            ..empty
+        };
+        assert!(validate_optimize_request(&images_only).is_ok());
     }
 
     #[test]

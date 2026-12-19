@@ -183,6 +183,15 @@ impl JobRunner {
             self.wake();
         }
 
+        let cleaned_staging = cleanup_orphaned_staging_dirs(&self.staging_root);
+        if cleaned_staging > 0 {
+            tracing::info!(
+                removed = cleaned_staging,
+                staging_root = %self.staging_root.display(),
+                "cleaned up orphaned deploy staging directories on startup"
+            );
+        }
+
         Ok(report)
     }
 
@@ -525,5 +534,91 @@ impl JobRunner {
         if let Ok(payload) = serde_json::to_value(audit) {
             self.events.publish(EVENT_AUDIT_CREATED, payload);
         }
+    }
+}
+
+/// Removes leftover `<staging_root>/<project_slug>/<release_id>` directories left behind by
+/// crashed/interrupted deploys. Strictly skips `<staging_root>/uploads` (used for backup imports),
+/// symlinks, and recently modified directories (< 10 minutes old).
+pub fn cleanup_orphaned_staging_dirs(staging_root: &std::path::Path) -> usize {
+    if !staging_root.is_dir() {
+        return 0;
+    }
+    let min_age = Duration::from_secs(10 * 60);
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+
+    let Ok(project_entries) = std::fs::read_dir(staging_root) else {
+        return 0;
+    };
+    for proj_entry in project_entries.flatten() {
+        let name = proj_entry.file_name();
+        if name == "uploads" {
+            continue;
+        }
+        let proj_path = proj_entry.path();
+        let Ok(proj_meta) = std::fs::symlink_metadata(&proj_path) else {
+            continue;
+        };
+        if proj_meta.file_type().is_symlink() || !proj_meta.is_dir() {
+            continue;
+        }
+        let Ok(rel_entries) = std::fs::read_dir(&proj_path) else {
+            continue;
+        };
+        for rel_entry in rel_entries.flatten() {
+            let rel_path = rel_entry.path();
+            let Ok(rel_meta) = std::fs::symlink_metadata(&rel_path) else {
+                continue;
+            };
+            if rel_meta.file_type().is_symlink() || !rel_meta.is_dir() {
+                continue;
+            }
+            let is_stale = rel_meta
+                .modified()
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age >= min_age);
+            if is_stale && std::fs::remove_dir_all(&rel_path).is_ok() {
+                removed += 1;
+            }
+        }
+        // Remove empty project staging directory if all stale releases are gone.
+        if std::fs::read_dir(&proj_path).is_ok_and(|mut it| it.next().is_none()) {
+            let _ = std::fs::remove_dir(&proj_path);
+        }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod staging_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_orphaned_staging_skips_uploads_and_recent_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let uploads = root.join("uploads").join("import-1");
+        let stale_rel = root.join("demo").join("rel-old");
+        let fresh_rel = root.join("demo").join("rel-fresh");
+        std::fs::create_dir_all(&uploads).unwrap();
+        std::fs::create_dir_all(&stale_rel).unwrap();
+        std::fs::create_dir_all(&fresh_rel).unwrap();
+
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(3600);
+        if let Ok(f) = std::fs::File::open(&stale_rel) {
+            let _ = f.set_modified(old_time);
+        }
+        if let Ok(f) = std::fs::File::open(&uploads) {
+            let _ = f.set_modified(old_time);
+        }
+
+        let removed = cleanup_orphaned_staging_dirs(root);
+        assert_eq!(removed, 1);
+        assert!(!stale_rel.exists(), "stale orphaned release staging dir must be removed");
+        assert!(fresh_rel.is_dir(), "fresh staging dir must be preserved");
+        assert!(uploads.is_dir(), "uploads directory must never be touched");
     }
 }

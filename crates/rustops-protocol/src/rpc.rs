@@ -572,6 +572,10 @@ pub struct SystemOptimizeRequest {
     pub target_swap_mb: Option<u32>,
     #[serde(default)]
     pub swappiness: Option<u8>,
+    #[serde(default)]
+    pub prune_docker_cache: bool,
+    #[serde(default)]
+    pub prune_unused_images: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

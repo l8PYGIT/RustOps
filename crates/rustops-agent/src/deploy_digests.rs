@@ -133,7 +133,10 @@ pub fn pin_release_digests(
         .first()
         .cloned()
         .unwrap_or_else(|| PathBuf::from("/srv/rustops/releases"));
-    let release_dir = base_root.join(project_slug).join(release_id);
+    let release_dir = base_root
+        .join(project_slug)
+        .join("releases")
+        .join(release_id);
     fs::create_dir_all(&release_dir).map_err(|err| RpcError {
         code: RpcErrorCode::RuntimeError,
         message: format!("failed preparing release dir for digest pin: {err}"),
@@ -164,5 +167,29 @@ mod tests {
         assert!(validate_compose_security(&yaml).is_ok());
         assert!(yaml.contains("image: ghcr.io/l8pygit/selfl8py-userbot@sha256:abcdef0123456789"));
         assert!(yaml.contains("pull_policy: missing"));
+    }
+
+    #[test]
+    fn pin_release_digests_writes_under_releases_subdir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = rustops_protocol::PolicyConfig::strict_deny_default();
+        cfg.adopt_boundaries
+            .allow_compose_roots
+            .push(tmp.path().to_path_buf());
+        let policy = PolicyEngine::new(cfg, false);
+        let digests = vec![ResolvedImageDigest {
+            service_name: "api".to_owned(),
+            image_ref: "ghcr.io/org/api:latest".to_owned(),
+            digest: "sha256:1234567890abcdef".to_owned(),
+        }];
+        let written = pin_release_digests(&policy, "demo", "rel-abc123", &digests).unwrap();
+        let expected = tmp
+            .path()
+            .join("demo")
+            .join("releases")
+            .join("rel-abc123")
+            .join(GENERATED_DIGEST_OVERRIDE_FILE);
+        assert_eq!(written, expected.display().to_string());
+        assert!(expected.is_file());
     }
 }

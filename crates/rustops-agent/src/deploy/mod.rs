@@ -28,6 +28,9 @@ const GENERATED_COMPOSE_FILE: &str = "docker-compose.rustops.yml";
 const GENERATED_NETWORK_OVERRIDE_FILE: &str = "docker-compose.rustops-network.yml";
 const GENERATED_DOCKERFILE: &str = "Dockerfile.rustops";
 const MAX_LOG_BYTES: usize = 32 * 1024;
+const DEFAULT_KEEP_RELEASES: usize = 3;
+const DEFAULT_POST_DEPLOY_PRUNE_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_COMPOSE_LOGGING_BLOCK: &str = "    logging:\n      driver: json-file\n      options:\n        max-size: \"10m\"\n        max-file: \"3\"\n";
 
 #[derive(Debug, Clone)]
 pub struct StageReleaseRequest<'a> {
@@ -676,6 +679,37 @@ pub async fn activate_release(
             });
         }
         service_target = Some(format!("compose:{compose_project}"));
+
+        // Best-effort post-deploy Docker hygiene: prune only dangling (<none>) images and cap
+        // BuildKit cache at 2GB so routine rebuilds stay fast without filling the VPS disk.
+        // Never touches tagged rollback images, running containers, or data volumes.
+        match run_docker_cmd_output(&["image", "prune", "-f"], DEFAULT_POST_DEPLOY_PRUNE_TIMEOUT_SECS)
+            .await
+        {
+            Ok(out) => {
+                if let Some(summary) = extract_reclaimed_line(&out) {
+                    runtime_logs.push(format!("[cleanup] dangling images: {summary}"));
+                }
+            }
+            Err(err) => {
+                runtime_logs.push(format!("[cleanup] warning: dangling image prune skipped: {err}"));
+            }
+        }
+        match run_docker_cmd_output(
+            &["builder", "prune", "-f", "--keep-storage=2GB"],
+            DEFAULT_POST_DEPLOY_PRUNE_TIMEOUT_SECS,
+        )
+        .await
+        {
+            Ok(out) => {
+                if let Some(summary) = extract_reclaimed_line(&out) {
+                    runtime_logs.push(format!("[cleanup] build cache (2GB cap): {summary}"));
+                }
+            }
+            Err(err) => {
+                runtime_logs.push(format!("[cleanup] warning: build cache prune skipped: {err}"));
+            }
+        }
     }
 
     if let Some(unit) = req.systemd_unit {
@@ -683,6 +717,17 @@ pub async fn activate_release(
             .await?;
         runtime_logs.push(format!("[activate] restarted systemd unit {unit}"));
         service_target = Some(format!("systemd:{unit}"));
+    }
+
+    // Safe release retention: always keep `current` (plus the active release_id) and keep the
+    // most recent releases for instant rollback, removing older succeeded/failed/cancelled dirs.
+    let (pruned_releases, reclaimed_release_bytes) =
+        prune_old_releases(&project_dir, req.release_id, DEFAULT_KEEP_RELEASES);
+    if pruned_releases > 0 {
+        runtime_logs.push(format!(
+            "[cleanup] removed {pruned_releases} old release dir(s) (reclaimed ~{} MiB, kept {DEFAULT_KEEP_RELEASES})",
+            reclaimed_release_bytes / (1024 * 1024)
+        ));
     }
 
     Ok(ActivateReleaseOutput {
@@ -1229,6 +1274,7 @@ pub fn generate_compose_for_components_with_networks(
                 }
             }
         }
+        out.push_str(DEFAULT_COMPOSE_LOGGING_BLOCK);
     }
 
     if !named_volumes.is_empty() {
@@ -1310,7 +1356,7 @@ pub fn generate_compose_for_dockerfile_with_networks(
     };
     let top_net_block = render_top_level_networks_block(net);
     format!(
-        "services:\n  app:\n    container_name: rustops-app-{slug}\n    build:\n      context: .\n      dockerfile: {dockerfile}\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:{host_port}:{container_port}\"\n{env_file_block}{port_env_block}{service_vol_block}{service_net_block}{top_vol_block}{top_net_block}"
+        "services:\n  app:\n    container_name: rustops-app-{slug}\n    build:\n      context: .\n      dockerfile: {dockerfile}\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:{host_port}:{container_port}\"\n{env_file_block}{port_env_block}{service_vol_block}{service_net_block}{DEFAULT_COMPOSE_LOGGING_BLOCK}{top_vol_block}{top_net_block}"
     )
 }
 
@@ -1795,6 +1841,135 @@ fn resolve_persistent_docker_cache(base_root: &Path, runtime_home: &Path) -> Pat
         return persistent;
     }
     runtime_home.join(".cache")
+}
+
+/// Runs a local Docker CLI command using the agent's writable runtime HOME/config
+/// (compatible with systemd `ProtectHome=read-only`) and a bounded timeout.
+pub(crate) async fn run_docker_cmd_output(args: &[&str], timeout_secs: u64) -> Result<String, String> {
+    let runtime_home = resolve_writable_docker_home();
+    let docker_config = runtime_home.join(".docker");
+    let xdg_config = runtime_home.join(".config");
+    let xdg_cache = runtime_home.join(".cache");
+    for dir in [&runtime_home, &docker_config, &xdg_config, &xdg_cache] {
+        let _ = fs::create_dir_all(dir);
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let mut cmd = Command::new("docker");
+    cmd.env("HOME", &runtime_home)
+        .env("DOCKER_CONFIG", &docker_config)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| format!("docker {} timed out after {timeout_secs}s", args.join(" ")))?
+        .map_err(|err| format!("failed executing docker {}: {err}", args.join(" ")))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    if out.status.success() {
+        Ok(if stdout.is_empty() { stderr } else { stdout })
+    } else {
+        Err(if stderr.is_empty() { stdout } else { stderr })
+    }
+}
+
+pub(crate) fn extract_reclaimed_line(output: &str) -> Option<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|line| line.to_ascii_lowercase().contains("reclaimed"))
+        .map(ToOwned::to_owned)
+}
+
+/// Removes stale release directories under `<project_dir>/releases/` while strictly preserving:
+/// - the directory currently targeted by `<project_dir>/current` symlink,
+/// - `active_release_id`, and
+/// - the newest other releases up to `keep_latest` total (minimum 1).
+/// Never follows symlinks and never touches anything outside `<project_dir>/releases/`.
+pub fn prune_old_releases(
+    project_dir: &Path,
+    active_release_id: &str,
+    keep_latest: usize,
+) -> (usize, u64) {
+    let releases_dir = project_dir.join("releases");
+    if !releases_dir.is_dir() {
+        return (0, 0);
+    }
+
+    let current_target_name: Option<String> = fs::read_link(project_dir.join("current"))
+        .ok()
+        .and_then(|target| target.file_name().map(|n| n.to_string_lossy().into_owned()));
+
+    let mut protected_count = 0usize;
+    let mut candidates: Vec<(String, PathBuf, std::time::SystemTime)> = Vec::new();
+    let Ok(entries) = fs::read_dir(&releases_dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let is_protected = name == active_release_id
+            || current_target_name.as_deref() == Some(name.as_str());
+        if is_protected {
+            protected_count += 1;
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        candidates.push((name, path, mtime));
+    }
+
+    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
+    let keep_others = keep_latest.max(1).saturating_sub(protected_count);
+
+    let mut removed = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    for (_name, path, _mtime) in candidates.into_iter().skip(keep_others) {
+        if path.parent() != Some(releases_dir.as_path()) {
+            continue;
+        }
+        let bytes = dir_size_bytes_no_symlinks(&path);
+        if fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+            reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+        }
+    }
+    (removed, reclaimed_bytes)
+}
+
+fn dir_size_bytes_no_symlinks(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            total = total.saturating_add(dir_size_bytes_no_symlinks(&path));
+        } else if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
 }
 
 enum CancellableCmdError {
@@ -2424,5 +2599,68 @@ networks:
 
         let df = generate_node_dockerfile(dst.path(), 3000);
         assert!(df.contains("--prefer-offline --no-audit --no-fund"));
+    }
+
+    #[test]
+    fn generated_compose_includes_json_file_log_rotation() {
+        let yaml = generate_compose_for_dockerfile(
+            "demo",
+            "Dockerfile",
+            3000,
+            3000,
+            false,
+            true,
+            None,
+            None,
+        );
+        assert!(yaml.contains("driver: json-file"));
+        assert!(yaml.contains("max-size: \"10m\""));
+        assert!(yaml.contains("max-file: \"3\""));
+
+        let comp_yaml = generate_compose_for_components(
+            "demo",
+            &[ManifestComponent {
+                name: "app".to_owned(),
+                image: Some("nginx:alpine".to_owned()),
+                primary: true,
+                ..Default::default()
+            }],
+            false,
+            None,
+            None,
+        );
+        assert!(comp_yaml.contains("driver: json-file"));
+        assert!(comp_yaml.contains("max-size: \"10m\""));
+        assert!(comp_yaml.contains("max-file: \"3\""));
+    }
+
+    #[test]
+    fn prune_old_releases_preserves_current_symlink_and_newest_candidates() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project_dir = tmp.path().join("demo");
+        let releases_dir = project_dir.join("releases");
+        fs::create_dir_all(&releases_dir).unwrap();
+
+        let base_ts = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for (idx, name) in ["rel-1", "rel-2", "rel-3", "rel-4"].iter().enumerate() {
+            let d = releases_dir.join(name);
+            fs::create_dir_all(&d).unwrap();
+            let f = d.join("app.bin");
+            fs::write(&f, vec![0u8; 1024]).unwrap();
+            let t = base_ts + Duration::from_secs((idx as u64) * 60);
+            if let Ok(file) = fs::File::open(&d) {
+                let _ = file.set_modified(t);
+            }
+        }
+
+        // Point `current` to oldest release (rel-1) to verify symlink protection even if active_release_id differs.
+        symlink(releases_dir.join("rel-1"), project_dir.join("current")).unwrap();
+        let (removed, bytes) = prune_old_releases(&project_dir, "rel-4", 3);
+        assert_eq!(removed, 1);
+        assert_eq!(bytes, 1024);
+        assert!(releases_dir.join("rel-1").is_dir(), "current symlink target must stay");
+        assert!(releases_dir.join("rel-4").is_dir(), "active_release_id must stay");
+        assert!(releases_dir.join("rel-3").is_dir(), "newest rollback candidate must stay");
+        assert!(!releases_dir.join("rel-2").exists(), "oldest non-protected release should be removed");
     }
 }

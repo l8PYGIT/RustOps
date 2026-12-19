@@ -56,6 +56,9 @@
   let optDropCaches = $state(true);
   let optClearSwap = $state(true);
   let optVacuumJournal = $state(true);
+  let optPruneDockerCache = $state(false);
+  let optPruneUnusedImages = $state(false);
+  let confirmUnusedImages = $state(false);
   let optSwapMb = $state<string>('');
   let optSwappiness = $state<string>('');
   let confirmSwapChange = $state(false);
@@ -176,14 +179,21 @@
 
   async function handleQuickOptimize() {
     if (optimizing) return;
+    if (optPruneUnusedImages && !confirmUnusedImages) {
+      confirmUnusedImages = true;
+      return;
+    }
     optimizing = true;
     optimizeError = null;
     confirmSwapChange = false;
+    confirmUnusedImages = false;
     try {
       const res = await optimizeSystem({
         drop_caches: optDropCaches,
         clear_swap: optClearSwap,
         vacuum_journal: optVacuumJournal,
+        prune_docker_cache: optPruneDockerCache,
+        prune_unused_images: optPruneUnusedImages,
       });
       optimizeResult = res;
       if (info) {
@@ -657,22 +667,43 @@
       <div class="panel-card p-5 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 class="text-sm font-semibold">System Optimizer (RAM, Swap & Journal)</h2>
+            <h2 class="text-sm font-semibold">System Optimizer (RAM, Swap, Journal &amp; Docker)</h2>
             <p class="text-xs mt-0.5" style="color: var(--muted);">
-              Reclaim Linux page caches, safely drain swap into RAM (OOM-guarded), or create/resize <code class="mono-tabular">/swapfile</code>.
+              Reclaim Linux page caches, safely drain swap into RAM (OOM-guarded), prune unneeded Docker cache/images (volumes &amp; databases untouched), or tune <code class="mono-tabular">/swapfile</code>.
             </p>
           </div>
-          <button
-            type="button"
-            class="btn-primary rounded-md px-3.5 py-1.5 text-xs font-medium disabled:opacity-60"
-            onclick={handleQuickOptimize}
-            disabled={optimizing || !info.agent.connected || (!optDropCaches && !optClearSwap && !optVacuumJournal)}
-          >
-            {optimizing ? 'Optimizing…' : 'Optimize Now'}
-          </button>
+          <div class="flex items-center gap-2">
+            {#if confirmUnusedImages}
+              <button
+                type="button"
+                class="btn-primary rounded-md px-3.5 py-1.5 text-xs font-medium disabled:opacity-60"
+                onclick={handleQuickOptimize}
+                disabled={optimizing}
+              >
+                {optimizing ? 'Cleaning…' : 'Confirm Prune'}
+              </button>
+              <button
+                type="button"
+                class="btn-secondary rounded-md px-2.5 py-1.5 text-xs font-medium"
+                onclick={() => (confirmUnusedImages = false)}
+                disabled={optimizing}
+              >
+                Cancel
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="btn-primary rounded-md px-3.5 py-1.5 text-xs font-medium disabled:opacity-60"
+                onclick={handleQuickOptimize}
+                disabled={optimizing || !info.agent.connected || (!optDropCaches && !optClearSwap && !optVacuumJournal && !optPruneDockerCache && !optPruneUnusedImages)}
+              >
+                {optimizing ? 'Optimizing…' : 'Optimize Now'}
+              </button>
+            {/if}
+          </div>
         </div>
 
-        <div class="flex flex-wrap items-center gap-5 text-xs">
+        <div class="flex flex-wrap items-center gap-x-5 gap-y-2.5 text-xs">
           <label class="inline-flex items-center gap-2 cursor-pointer">
             <input type="checkbox" bind:checked={optDropCaches} />
             <span>Reclaim RAM page cache</span>
@@ -685,7 +716,29 @@
             <input type="checkbox" bind:checked={optVacuumJournal} />
             <span>Trim Journal logs (100 MiB cap)</span>
           </label>
+          <label class="inline-flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" bind:checked={optPruneDockerCache} />
+            <span>Prune Docker build cache &amp; dangling layers</span>
+          </label>
+          <label class="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              bind:checked={optPruneUnusedImages}
+              onchange={() => (confirmUnusedImages = false)}
+            />
+            <span>Remove unused Docker images (keeps active containers &amp; volumes)</span>
+          </label>
         </div>
+
+        {#if confirmUnusedImages}
+          <p
+            role="alert"
+            class="rounded-md border px-3.5 py-2 text-xs"
+            style="background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);"
+          >
+            Unused images not attached to any container will be deleted. Running services, volumes, and databases stay intact, though stopped apps or rollbacks will re-pull/rebuild their images.
+          </p>
+        {/if}
 
         <div class="border-t pt-4 grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
           <div>
@@ -784,6 +837,9 @@
             <div class="flex flex-wrap items-center gap-x-4 gap-y-1 font-medium mono-tabular">
               <span>RAM Reclaimed: +{formatBytes(optimizeResult.ram_reclaimed_bytes)}</span>
               <span>Swap Freed: {formatBytes(optimizeResult.swap_freed_bytes)}</span>
+              {#if (optimizeResult.disk_reclaimed_bytes ?? 0) > 0}
+                <span>Disk Freed: {formatBytes(optimizeResult.disk_reclaimed_bytes ?? 0)}</span>
+              {/if}
               <span>Swap Total: {formatBytes(optimizeResult.report.after.swap_total_bytes)}</span>
               {#if optimizeResult.report.swappiness !== null}
                 <span>Swappiness: {optimizeResult.report.swappiness}</span>
