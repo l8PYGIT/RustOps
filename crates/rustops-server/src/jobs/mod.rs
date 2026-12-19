@@ -537,9 +537,22 @@ impl JobRunner {
     }
 }
 
+/// Returns true only for RustOps-generated release staging directories (`rel-<8..20 lower-hex>`),
+/// preventing accidental deletion of manual project `working_dir` folders under `staging_root`.
+fn is_rustops_staging_release_dir(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix("rel-") else {
+        return false;
+    };
+    (8..=20).contains(&suffix.len())
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Removes leftover `<staging_root>/<project_slug>/<release_id>` directories left behind by
 /// crashed/interrupted deploys. Strictly skips `<staging_root>/uploads` (used for backup imports),
-/// symlinks, and recently modified directories (< 10 minutes old).
+/// non-`rel-*` directories (e.g. manual `working_dir` trees), symlinks, and recently modified
+/// directories (< 10 minutes old).
 pub fn cleanup_orphaned_staging_dirs(staging_root: &std::path::Path) -> usize {
     if !staging_root.is_dir() {
         return 0;
@@ -567,6 +580,10 @@ pub fn cleanup_orphaned_staging_dirs(staging_root: &std::path::Path) -> usize {
             continue;
         };
         for rel_entry in rel_entries.flatten() {
+            let rel_name = rel_entry.file_name();
+            if !is_rustops_staging_release_dir(&rel_name.to_string_lossy()) {
+                continue;
+            }
             let rel_path = rel_entry.path();
             let Ok(rel_meta) = std::fs::symlink_metadata(&rel_path) else {
                 continue;
@@ -601,18 +618,19 @@ mod staging_cleanup_tests {
         let root = tmp.path();
 
         let uploads = root.join("uploads").join("import-1");
-        let stale_rel = root.join("demo").join("rel-old");
-        let fresh_rel = root.join("demo").join("rel-fresh");
+        let stale_rel = root.join("demo").join("rel-0123456789ab");
+        let manual_src = root.join("demo").join("src");
+        let fresh_rel = root.join("demo").join("rel-fedcba987654");
         std::fs::create_dir_all(&uploads).unwrap();
         std::fs::create_dir_all(&stale_rel).unwrap();
+        std::fs::create_dir_all(&manual_src).unwrap();
         std::fs::create_dir_all(&fresh_rel).unwrap();
 
         let old_time = std::time::SystemTime::now() - Duration::from_secs(3600);
-        if let Ok(f) = std::fs::File::open(&stale_rel) {
-            let _ = f.set_modified(old_time);
-        }
-        if let Ok(f) = std::fs::File::open(&uploads) {
-            let _ = f.set_modified(old_time);
+        for d in [&stale_rel, &manual_src, &uploads] {
+            if let Ok(f) = std::fs::File::open(d) {
+                let _ = f.set_modified(old_time);
+            }
         }
 
         let removed = cleanup_orphaned_staging_dirs(root);
@@ -620,6 +638,10 @@ mod staging_cleanup_tests {
         assert!(
             !stale_rel.exists(),
             "stale orphaned release staging dir must be removed"
+        );
+        assert!(
+            manual_src.is_dir(),
+            "non-release manual directory under staging_root must never be deleted"
         );
         assert!(fresh_rel.is_dir(), "fresh staging dir must be preserved");
         assert!(uploads.is_dir(), "uploads directory must never be touched");

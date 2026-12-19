@@ -494,6 +494,7 @@ pub async fn activate_release(
 
     let tmp_link = project_dir.join(format!("current.next.{}", req.release_id));
     let current_link = project_dir.join("current");
+    let previous_current_target = resolve_release_target_name(&project_dir, &current_link);
     let _ = fs::remove_file(&tmp_link);
     symlink(&release_dir, &tmp_link).map_err(io_err)?;
     fs::rename(&tmp_link, &current_link).map_err(io_err)?;
@@ -726,10 +727,15 @@ pub async fn activate_release(
         service_target = Some(format!("systemd:{unit}"));
     }
 
-    // Safe release retention: always keep `current` (plus the active release_id) and keep the
-    // most recent releases for instant rollback, removing older succeeded/failed/cancelled dirs.
-    let (pruned_releases, reclaimed_release_bytes) =
-        prune_old_releases(&project_dir, req.release_id, DEFAULT_KEEP_RELEASES);
+    // Safe release retention: always keep `current` (plus the active release_id AND the
+    // previous live `current` target captured before swapping) and keep the most recent releases
+    // for instant rollback, removing older succeeded/failed/cancelled dirs.
+    let (pruned_releases, reclaimed_release_bytes) = prune_old_releases(
+        &project_dir,
+        req.release_id,
+        previous_current_target.as_deref(),
+        DEFAULT_KEEP_RELEASES,
+    );
     if pruned_releases > 0 {
         runtime_logs.push(format!(
             "[cleanup] removed {pruned_releases} old release dir(s) (reclaimed ~{} MiB, kept {DEFAULT_KEEP_RELEASES})",
@@ -1899,15 +1905,33 @@ pub(crate) fn extract_reclaimed_line(output: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn resolve_release_target_name(project_dir: &Path, symlink_path: &Path) -> Option<String> {
+    let releases_dir = project_dir.join("releases");
+    let target = fs::read_link(symlink_path).ok()?;
+    let abs_target = if target.is_absolute() {
+        target
+    } else {
+        project_dir.join(target)
+    };
+    if abs_target.parent() != Some(releases_dir.as_path()) {
+        return None;
+    }
+    abs_target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+}
+
 /// Removes stale release directories under `<project_dir>/releases/` while strictly preserving:
 /// - the directory currently targeted by `<project_dir>/current` symlink,
-/// - `active_release_id`, and
+/// - `active_release_id`,
+/// - `previous_release_id` (the previous live `current` target captured before symlink swap), and
 /// - the newest other releases up to `keep_latest` total (minimum 1).
 ///
 /// Never follows symlinks and never touches anything outside `<project_dir>/releases/`.
 pub fn prune_old_releases(
     project_dir: &Path,
     active_release_id: &str,
+    previous_release_id: Option<&str>,
     keep_latest: usize,
 ) -> (usize, u64) {
     let releases_dir = project_dir.join("releases");
@@ -1915,9 +1939,8 @@ pub fn prune_old_releases(
         return (0, 0);
     }
 
-    let current_target_name: Option<String> = fs::read_link(project_dir.join("current"))
-        .ok()
-        .and_then(|target| target.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let current_target_name =
+        resolve_release_target_name(project_dir, &project_dir.join("current"));
 
     let mut protected_count = 0usize;
     let mut candidates: Vec<(String, PathBuf, std::time::SystemTime)> = Vec::new();
@@ -1933,8 +1956,9 @@ pub fn prune_old_releases(
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
-        let is_protected =
-            name == active_release_id || current_target_name.as_deref() == Some(name.as_str());
+        let is_protected = name == active_release_id
+            || previous_release_id == Some(name.as_str())
+            || current_target_name.as_deref() == Some(name.as_str());
         if is_protected {
             protected_count += 1;
             continue;
@@ -2664,26 +2688,34 @@ networks:
             }
         }
 
-        // Point `current` to oldest release (rel-1) to verify symlink protection even if active_release_id differs.
-        symlink(releases_dir.join("rel-1"), project_dir.join("current")).unwrap();
-        let (removed, bytes) = prune_old_releases(&project_dir, "rel-4", 3);
-        assert_eq!(removed, 1);
-        assert_eq!(bytes, 1024);
+        // Point `current` to rel-5 while previous_release_id is oldest live release (rel-1),
+        // simulating 3 newer failed deploys (rel-2, rel-3, rel-4) in between.
+        symlink(releases_dir.join("rel-5"), project_dir.join("current")).unwrap();
+        let d5 = releases_dir.join("rel-5");
+        fs::create_dir_all(&d5).unwrap();
+        fs::write(d5.join("app.bin"), vec![0u8; 1024]).unwrap();
+        if let Ok(file) = fs::File::open(&d5) {
+            let _ = file.set_modified(base_ts + Duration::from_secs(600));
+        }
+
+        let (removed, bytes) = prune_old_releases(&project_dir, "rel-5", Some("rel-1"), 3);
+        assert_eq!(removed, 2);
+        assert_eq!(bytes, 2048);
         assert!(
             releases_dir.join("rel-1").is_dir(),
-            "current symlink target must stay"
+            "previous live rollback release must stay even after newer failed deploys"
+        );
+        assert!(
+            releases_dir.join("rel-5").is_dir(),
+            "active_release_id/current must stay"
         );
         assert!(
             releases_dir.join("rel-4").is_dir(),
-            "active_release_id must stay"
+            "newest other release should stay"
         );
         assert!(
-            releases_dir.join("rel-3").is_dir(),
-            "newest rollback candidate must stay"
-        );
-        assert!(
-            !releases_dir.join("rel-2").exists(),
-            "oldest non-protected release should be removed"
+            !releases_dir.join("rel-2").exists() && !releases_dir.join("rel-3").exists(),
+            "older non-protected failed releases should be removed"
         );
     }
 }

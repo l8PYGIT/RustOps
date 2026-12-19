@@ -715,10 +715,22 @@
           <label class="inline-flex items-center gap-2 cursor-pointer">
             <input type="checkbox" bind:checked={optVacuumJournal} />
             <span>Trim Journal logs (100 MiB cap)</span>
+            <span
+              class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap"
+              style="background-color: var(--surface-elevated); color: var(--muted);"
+            >
+              Logs
+            </span>
           </label>
           <label class="inline-flex items-center gap-2 cursor-pointer">
             <input type="checkbox" bind:checked={optPruneDockerCache} />
             <span>Prune Docker build cache &amp; dangling layers</span>
+            <span
+              class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap"
+              style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
+            >
+              Safe
+            </span>
           </label>
           <label class="inline-flex items-center gap-2 cursor-pointer">
             <input
@@ -726,17 +738,51 @@
               bind:checked={optPruneUnusedImages}
               onchange={() => (confirmUnusedImages = false)}
             />
-            <span>Remove unused Docker images (keeps active containers &amp; volumes)</span>
+            <span>Remove unused Docker images</span>
+            <span
+              class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap"
+              style="background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);"
+            >
+              Caution
+            </span>
           </label>
         </div>
 
-        {#if confirmUnusedImages}
+        {#if optVacuumJournal || optPruneUnusedImages}
+          <div
+            role={optPruneUnusedImages ? 'alert' : 'note'}
+            class="rounded-md border px-3.5 py-2.5 text-xs space-y-1.5"
+            style={optPruneUnusedImages
+              ? 'background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);'
+              : 'background-color: var(--surface-elevated); color: var(--muted);'}
+          >
+            {#if optPruneUnusedImages}
+              <p>
+                <strong>Warning (unused Docker images):</strong> Deletes every image not attached to an existing container (running or stopped) — including digest-pinned rollback images and pre-pulled base/cron images. Rollbacks or rebuilds may fail if a registry is unreachable or an old image tag was removed. Active containers, Docker volumes, and databases are <strong>not</strong> deleted.
+              </p>
+              {#if confirmUnusedImages}
+                <p class="font-medium">Click <strong>Confirm Prune</strong> above to proceed, or Cancel to keep unused images.</p>
+              {/if}
+            {/if}
+            {#if optVacuumJournal}
+              <p>
+                <strong>Note (journal logs):</strong> Older systemd/SSH/service journal entries beyond the 100 MiB cap will be permanently deleted. Application data and databases are not affected.
+              </p>
+            {/if}
+          </div>
+        {/if}
+
+        {#if optSwapMb === '0' || (optSwapMb !== '' && confirmSwapChange)}
           <p
             role="alert"
             class="rounded-md border px-3.5 py-2 text-xs"
             style="background-color: var(--warn-bg); border-color: var(--warn-border); color: var(--warn);"
           >
-            Unused images not attached to any container will be deleted. Running services, volumes, and databases stay intact, though stopped apps or rollbacks will re-pull/rebuild their images.
+            {#if optSwapMb === '0'}
+              <strong>Warning (/swapfile):</strong> Disabling swap removes OOM safety margin under heavy Docker builds or memory spikes. Active swap will only be drained if free RAM headroom is safe.
+            {:else}
+              <strong>Confirm swap resize:</strong> Existing <code class="mono-tabular">/swapfile</code> will be temporarily turned off and recreated at {optSwapMb} MiB (requires 2 GiB free disk reserve and safe RAM headroom).
+            {/if}
           </p>
         {/if}
 
