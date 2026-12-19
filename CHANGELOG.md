@@ -2,6 +2,18 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [2.5.1] - 2026-12-19 — Safe Disk Hygiene, Release Retention & UI Form Fixes
+
+### Added
+- **Opt-In Docker Cleanup in System Optimizer (`Overview.svelte`, `optimize.rs`, `api/system.rs`):** Added two unchecked-by-default options to reclaim Docker build cache & dangling layers (`docker builder prune -af` + `docker image prune -f`) and remove unused Docker images (with a two-step confirmation prompt; running containers, volumes, and databases stay untouched), plus `Disk Freed` telemetry in optimization reports.
+- **Automatic Post-Deploy Hygiene & Release Retention (`deploy/mod.rs`):** After each successful Compose activation, RustOps best-effort prunes dangling `<none>` images and caps BuildKit cache at `2GB` (leaving tagged rollback images and volumes intact). Also keeps `current` + newest release directories up to `3` total per project and deletes older/failed/cancelled release directories.
+- **Orphaned Staging Cleanup (`jobs/mod.rs`):** On server startup, cleans stale deploy staging directories older than 10 minutes while strictly skipping `uploads/` and symlinks.
+- **Default Container Log Rotation (`deploy/mod.rs`):** RustOps-generated Compose files now include `logging: json-file` (`max-size: "10m"`, `max-file: "3"`).
+
+### Fixed
+- **Digest Pinning Path Bug (`deploy_digests.rs`):** Fixed `pin_release_digests` to write `docker-compose.rustops-digests.yml` under `<project>/releases/<release_id>/` so `activate_release` actually picks it up.
+- **Web Form Styling & Autofill (`app.css`, `Alerts.svelte`, `Credentials.svelte`, `CronJobs.svelte`, `Databases.svelte`, `Projects.svelte`, `RedisWizardPanel.svelte`, `StackBuilderPanel.svelte`):** Replaced undefined `.ro-input` with `.field-input`, added modal overflow scrolling, and prevented Chrome autofill on non-login secret fields.
+
 ## [2.5.0] - 2026-12-15 — Railway & n8n Spatial Board + Panel-Wide UI/UX Overhaul
 
 ### Added

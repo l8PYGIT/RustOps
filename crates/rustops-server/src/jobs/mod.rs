@@ -617,7 +617,10 @@ mod staging_cleanup_tests {
 
         let removed = cleanup_orphaned_staging_dirs(root);
         assert_eq!(removed, 1);
-        assert!(!stale_rel.exists(), "stale orphaned release staging dir must be removed");
+        assert!(
+            !stale_rel.exists(),
+            "stale orphaned release staging dir must be removed"
+        );
         assert!(fresh_rel.is_dir(), "fresh staging dir must be preserved");
         assert!(uploads.is_dir(), "uploads directory must never be touched");
     }

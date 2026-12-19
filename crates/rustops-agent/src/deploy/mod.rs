@@ -683,8 +683,11 @@ pub async fn activate_release(
         // Best-effort post-deploy Docker hygiene: prune only dangling (<none>) images and cap
         // BuildKit cache at 2GB so routine rebuilds stay fast without filling the VPS disk.
         // Never touches tagged rollback images, running containers, or data volumes.
-        match run_docker_cmd_output(&["image", "prune", "-f"], DEFAULT_POST_DEPLOY_PRUNE_TIMEOUT_SECS)
-            .await
+        match run_docker_cmd_output(
+            &["image", "prune", "-f"],
+            DEFAULT_POST_DEPLOY_PRUNE_TIMEOUT_SECS,
+        )
+        .await
         {
             Ok(out) => {
                 if let Some(summary) = extract_reclaimed_line(&out) {
@@ -692,7 +695,9 @@ pub async fn activate_release(
                 }
             }
             Err(err) => {
-                runtime_logs.push(format!("[cleanup] warning: dangling image prune skipped: {err}"));
+                runtime_logs.push(format!(
+                    "[cleanup] warning: dangling image prune skipped: {err}"
+                ));
             }
         }
         match run_docker_cmd_output(
@@ -707,7 +712,9 @@ pub async fn activate_release(
                 }
             }
             Err(err) => {
-                runtime_logs.push(format!("[cleanup] warning: build cache prune skipped: {err}"));
+                runtime_logs.push(format!(
+                    "[cleanup] warning: build cache prune skipped: {err}"
+                ));
             }
         }
     }
@@ -1845,7 +1852,10 @@ fn resolve_persistent_docker_cache(base_root: &Path, runtime_home: &Path) -> Pat
 
 /// Runs a local Docker CLI command using the agent's writable runtime HOME/config
 /// (compatible with systemd `ProtectHome=read-only`) and a bounded timeout.
-pub(crate) async fn run_docker_cmd_output(args: &[&str], timeout_secs: u64) -> Result<String, String> {
+pub(crate) async fn run_docker_cmd_output(
+    args: &[&str],
+    timeout_secs: u64,
+) -> Result<String, String> {
     let runtime_home = resolve_writable_docker_home();
     let docker_config = runtime_home.join(".docker");
     let xdg_config = runtime_home.join(".config");
@@ -1893,6 +1903,7 @@ pub(crate) fn extract_reclaimed_line(output: &str) -> Option<String> {
 /// - the directory currently targeted by `<project_dir>/current` symlink,
 /// - `active_release_id`, and
 /// - the newest other releases up to `keep_latest` total (minimum 1).
+///
 /// Never follows symlinks and never touches anything outside `<project_dir>/releases/`.
 pub fn prune_old_releases(
     project_dir: &Path,
@@ -1922,8 +1933,8 @@ pub fn prune_old_releases(
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
-        let is_protected = name == active_release_id
-            || current_target_name.as_deref() == Some(name.as_str());
+        let is_protected =
+            name == active_release_id || current_target_name.as_deref() == Some(name.as_str());
         if is_protected {
             protected_count += 1;
             continue;
@@ -2658,9 +2669,21 @@ networks:
         let (removed, bytes) = prune_old_releases(&project_dir, "rel-4", 3);
         assert_eq!(removed, 1);
         assert_eq!(bytes, 1024);
-        assert!(releases_dir.join("rel-1").is_dir(), "current symlink target must stay");
-        assert!(releases_dir.join("rel-4").is_dir(), "active_release_id must stay");
-        assert!(releases_dir.join("rel-3").is_dir(), "newest rollback candidate must stay");
-        assert!(!releases_dir.join("rel-2").exists(), "oldest non-protected release should be removed");
+        assert!(
+            releases_dir.join("rel-1").is_dir(),
+            "current symlink target must stay"
+        );
+        assert!(
+            releases_dir.join("rel-4").is_dir(),
+            "active_release_id must stay"
+        );
+        assert!(
+            releases_dir.join("rel-3").is_dir(),
+            "newest rollback candidate must stay"
+        );
+        assert!(
+            !releases_dir.join("rel-2").exists(),
+            "oldest non-protected release should be removed"
+        );
     }
 }
