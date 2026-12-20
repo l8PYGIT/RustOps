@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Extension, Path, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
 use rustops_protocol::normalize_registry_host;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -253,6 +254,66 @@ pub async fn delete_credential(
     }
 
     Ok(Json(json!({ "deleted": true })))
+}
+
+/// Explicitly decrypts and returns a saved Git credential secret for operator inspection.
+/// Uses POST (CSRF-protected for browser sessions), disables HTTP caching, and writes a
+/// metadata-only audit record without ever logging the plaintext secret.
+pub async fn reveal_credential(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let meta = CredentialRepo::get_metadata(&state.db.reader, &id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| ApiError::not_found(&request_id, format!("credential '{id}' not found")))?;
+
+    let Some((_, _, secret)) =
+        CredentialRepo::decrypt_provider_auth(&state.db.reader, &state.cipher, &id)
+            .await
+            .map_err(|err| {
+                ApiError::internal(&request_id, format!("failed decrypting credential: {err}"))
+            })?
+    else {
+        return Err(ApiError::not_found(
+            &request_id,
+            format!("credential '{id}' not found"),
+        ));
+    };
+
+    // Audit metadata ONLY — NEVER log secret value!
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "credential.reveal".to_owned(),
+            target_type: Some("credential".to_owned()),
+            target_id: Some(meta.id.clone()),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({
+                "name": meta.name,
+                "provider": meta.provider,
+                "key_version": meta.key_version,
+            }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "id": meta.id,
+            "secret": secret,
+            "key_version": meta.key_version,
+        })),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -526,6 +587,71 @@ pub async fn delete_registry_credential(
     }
 
     Ok(Json(json!({ "deleted": true })))
+}
+
+/// Explicitly decrypts and returns a saved container registry credential token for operator
+/// inspection. Uses POST (CSRF-protected for browser sessions), disables HTTP caching, and writes
+/// a metadata-only audit record without ever logging the plaintext secret.
+pub async fn reveal_registry_credential(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let meta = RegistryCredentialRepo::get_metadata(&state.db.reader, &id)
+        .await
+        .map_err(|err| ApiError::internal(&request_id, format!("db error: {err}")))?
+        .ok_or_else(|| {
+            ApiError::not_found(&request_id, format!("registry credential '{id}' not found"))
+        })?;
+
+    let Some(auth) =
+        RegistryCredentialRepo::decrypt_by_id(&state.db.reader, &state.cipher, &id)
+            .await
+            .map_err(|err| {
+                ApiError::internal(
+                    &request_id,
+                    format!("failed decrypting registry credential: {err}"),
+                )
+            })?
+    else {
+        return Err(ApiError::not_found(
+            &request_id,
+            format!("registry credential '{id}' not found"),
+        ));
+    };
+
+    // Audit metadata ONLY — NEVER log secret value!
+    if let Ok(audit) = AuditRepo::record(
+        &state.db.writer,
+        NewAuditEntry {
+            actor: actor.audit_actor(),
+            actor_type: actor.actor_type().to_owned(),
+            action: "registry_credential.reveal".to_owned(),
+            target_type: Some("registry_credential".to_owned()),
+            target_id: Some(meta.id.clone()),
+            result: "ok".to_owned(),
+            request_id,
+            details_json: json!({
+                "name": meta.name,
+                "registry": meta.registry,
+                "key_version": meta.key_version,
+            }),
+        },
+    )
+    .await
+    {
+        publish_audit_event(&state.events, &audit);
+    }
+
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "id": meta.id,
+            "password_or_token": auth.password_or_token,
+            "key_version": meta.key_version,
+        })),
+    ))
 }
 
 /// Fetches repositories accessible to a saved GitHub or GitLab credential using `curl --config -`

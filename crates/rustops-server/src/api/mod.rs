@@ -179,6 +179,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .delete(credentials::delete_credential),
         )
         .route(
+            "/api/v1/credentials/{id}/reveal",
+            post(credentials::reveal_credential),
+        )
+        .route(
             "/api/v1/credentials/{id}/repos",
             get(credentials::list_credential_repos),
         )
@@ -191,6 +195,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/registry-credentials/{id}",
             axum::routing::patch(credentials::update_registry_credential)
                 .delete(credentials::delete_registry_credential),
+        )
+        .route(
+            "/api/v1/registry-credentials/{id}/reveal",
+            post(credentials::reveal_registry_credential),
         )
         .route(
             "/api/v1/projects",

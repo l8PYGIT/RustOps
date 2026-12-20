@@ -11,6 +11,8 @@
     isAbortError,
     listCredentials,
     listRegistryCredentials,
+    revealCredential,
+    revealRegistryCredential,
     updateCredential,
     updateRegistryCredential,
     type CredentialView,
@@ -36,6 +38,8 @@
   let rotateSaving = $state(false);
   let confirmingDeleteId = $state<string | null>(null);
   let deletingId = $state<string | null>(null);
+  let revealedSecrets = $state<Record<string, string>>({});
+  let revealingCredIds = $state<Record<string, boolean>>({});
 
   // Container Registry Credentials state
   let regViewState = $state<ViewState>('loading');
@@ -56,6 +60,11 @@
   let togglingRegDefaultId = $state<string | null>(null);
   let confirmingDeleteRegId = $state<string | null>(null);
   let deletingRegId = $state<string | null>(null);
+  let revealedRegSecrets = $state<Record<string, string>>({});
+  let revealingRegIds = $state<Record<string, boolean>>({});
+
+  let copiedKey = $state<string | null>(null);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
   let activeController: AbortController | null = null;
   let loadSeq = 0;
@@ -93,6 +102,10 @@
 
     if (gitRes.status === 'fulfilled') {
       credentials = gitRes.value.credentials;
+      const validIds = new Set(credentials.map((c) => c.id));
+      revealedSecrets = Object.fromEntries(
+        Object.entries(revealedSecrets).filter(([id]) => validIds.has(id)),
+      );
       viewState = gitRes.value.credentials.length === 0 ? 'empty' : 'synced';
     } else {
       const err = gitRes.reason;
@@ -104,6 +117,10 @@
 
     if (regRes.status === 'fulfilled') {
       registries = regRes.value.registry_credentials;
+      const validIds = new Set(registries.map((r) => r.id));
+      revealedRegSecrets = Object.fromEntries(
+        Object.entries(revealedRegSecrets).filter(([id]) => validIds.has(id)),
+      );
       regViewState = regRes.value.registry_credentials.length === 0 ? 'empty' : 'synced';
     } else {
       const err = regRes.reason;
@@ -158,6 +175,7 @@
       };
       rotatingId = null;
       rotateSecret = '';
+      clearRevealedCredential(id);
       await loadCredentials(true);
     } catch (err) {
       feedback = {
@@ -180,6 +198,7 @@
         text: `Deleted credential '${credName}'. Any linked projects were safely detached.`,
       };
       confirmingDeleteId = null;
+      clearRevealedCredential(id);
       await loadCredentials(true);
     } catch (err) {
       feedback = {
@@ -245,6 +264,7 @@
       };
       rotatingRegId = null;
       rotateRegSecret = '';
+      clearRevealedRegistry(id);
       await loadCredentials(true);
     } catch (err) {
       feedback = {
@@ -290,6 +310,7 @@
         text: `Deleted registry credential '${label}'. Linked projects were safely detached.`,
       };
       confirmingDeleteRegId = null;
+      clearRevealedRegistry(id);
       await loadCredentials(true);
     } catch (err) {
       feedback = {
@@ -301,14 +322,181 @@
     }
   }
 
+  function clearRevealedCredential(id: string) {
+    if (revealedSecrets[id] === undefined) return;
+    const next = { ...revealedSecrets };
+    delete next[id];
+    revealedSecrets = next;
+  }
+
+  function clearRevealedRegistry(id: string) {
+    if (revealedRegSecrets[id] === undefined) return;
+    const next = { ...revealedRegSecrets };
+    delete next[id];
+    revealedRegSecrets = next;
+  }
+
+  async function copySecretValue(key: string, value: string, label: string): Promise<boolean> {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      feedback = {
+        kind: 'err',
+        text: `Clipboard unavailable in this browser context. '${label}' is revealed below so you can copy it manually.`,
+      };
+      return false;
+    }
+    try {
+      await navigator.clipboard.writeText(value);
+      copiedKey = key;
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        if (copiedKey === key) copiedKey = null;
+        copyTimer = null;
+      }, 1800);
+      return true;
+    } catch {
+      feedback = {
+        kind: 'err',
+        text: `Clipboard denied. '${label}' is revealed below so you can copy it manually.`,
+      };
+      return false;
+    }
+  }
+
+  async function handleToggleRevealCredential(cred: CredentialView) {
+    if (revealedSecrets[cred.id] !== undefined) {
+      clearRevealedCredential(cred.id);
+      return;
+    }
+    if (revealingCredIds[cred.id]) return;
+    revealingCredIds = { ...revealingCredIds, [cred.id]: true };
+    feedback = null;
+    try {
+      const res = await revealCredential(cred.id);
+      revealedSecrets = { ...revealedSecrets, [cred.id]: res.secret };
+      if (rotatingId === cred.id) {
+        rotatingId = null;
+        rotateSecret = '';
+      }
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : `Failed to reveal token for '${cred.name}'.`,
+      };
+    } finally {
+      const next = { ...revealingCredIds };
+      delete next[cred.id];
+      revealingCredIds = next;
+    }
+  }
+
+  async function handleCopyCredential(cred: CredentialView) {
+    const existing = revealedSecrets[cred.id];
+    if (existing !== undefined) {
+      await copySecretValue(`cred:${cred.id}`, existing, cred.name);
+      return;
+    }
+    if (revealingCredIds[cred.id]) return;
+    revealingCredIds = { ...revealingCredIds, [cred.id]: true };
+    feedback = null;
+    try {
+      const res = await revealCredential(cred.id);
+      const copied = await copySecretValue(`cred:${cred.id}`, res.secret, cred.name);
+      if (copied) {
+        feedback = { kind: 'ok', text: `Copied token for '${cred.name}' to clipboard.` };
+      } else {
+        revealedSecrets = { ...revealedSecrets, [cred.id]: res.secret };
+      }
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : `Failed to copy token for '${cred.name}'.`,
+      };
+    } finally {
+      const next = { ...revealingCredIds };
+      delete next[cred.id];
+      revealingCredIds = next;
+    }
+  }
+
+  async function handleToggleRevealRegistry(reg: RegistryCredentialView) {
+    if (revealedRegSecrets[reg.id] !== undefined) {
+      clearRevealedRegistry(reg.id);
+      return;
+    }
+    if (revealingRegIds[reg.id]) return;
+    revealingRegIds = { ...revealingRegIds, [reg.id]: true };
+    feedback = null;
+    try {
+      const res = await revealRegistryCredential(reg.id);
+      revealedRegSecrets = { ...revealedRegSecrets, [reg.id]: res.password_or_token };
+      if (rotatingRegId === reg.id) {
+        rotatingRegId = null;
+        rotateRegSecret = '';
+      }
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : `Failed to reveal token for '${reg.name}'.`,
+      };
+    } finally {
+      const next = { ...revealingRegIds };
+      delete next[reg.id];
+      revealingRegIds = next;
+    }
+  }
+
+  async function handleCopyRegistry(reg: RegistryCredentialView) {
+    const existing = revealedRegSecrets[reg.id];
+    if (existing !== undefined) {
+      await copySecretValue(`reg:${reg.id}`, existing, reg.name);
+      return;
+    }
+    if (revealingRegIds[reg.id]) return;
+    revealingRegIds = { ...revealingRegIds, [reg.id]: true };
+    feedback = null;
+    try {
+      const res = await revealRegistryCredential(reg.id);
+      const copied = await copySecretValue(`reg:${reg.id}`, res.password_or_token, reg.name);
+      if (copied) {
+        feedback = { kind: 'ok', text: `Copied token for registry '${reg.name}' to clipboard.` };
+      } else {
+        revealedRegSecrets = { ...revealedRegSecrets, [reg.id]: res.password_or_token };
+      }
+    } catch (err) {
+      feedback = {
+        kind: 'err',
+        text: err instanceof Error ? err.message : `Failed to copy token for '${reg.name}'.`,
+      };
+    } finally {
+      const next = { ...revealingRegIds };
+      delete next[reg.id];
+      revealingRegIds = next;
+    }
+  }
+
   function buildCredMenu(cred: CredentialView): ActionMenuItem[] {
+    const isRevealed = revealedSecrets[cred.id] !== undefined;
+    const isBusy = Boolean(revealingCredIds[cred.id]);
     return [
+      {
+        id: 'reveal',
+        label: isRevealed ? 'Hide token' : 'Reveal token',
+        disabled: isBusy,
+        onSelect: () => void handleToggleRevealCredential(cred),
+      },
+      {
+        id: 'copy',
+        label: copiedKey === `cred:${cred.id}` ? 'Copied!' : 'Copy token',
+        disabled: isBusy,
+        onSelect: () => void handleCopyCredential(cred),
+      },
       {
         id: 'rotate',
         label: rotatingId === cred.id ? 'Close rotate' : 'Rotate token',
         onSelect: () => {
           rotatingId = rotatingId === cred.id ? null : cred.id;
           rotateSecret = '';
+          if (rotatingId === cred.id) clearRevealedCredential(cred.id);
         },
       },
       {
@@ -324,7 +512,21 @@
   }
 
   function buildRegistryMenu(reg: RegistryCredentialView): ActionMenuItem[] {
+    const isRevealed = revealedRegSecrets[reg.id] !== undefined;
+    const isBusy = Boolean(revealingRegIds[reg.id]);
     return [
+      {
+        id: 'reveal',
+        label: isRevealed ? 'Hide token' : 'Reveal token',
+        disabled: isBusy,
+        onSelect: () => void handleToggleRevealRegistry(reg),
+      },
+      {
+        id: 'copy',
+        label: copiedKey === `reg:${reg.id}` ? 'Copied!' : 'Copy token',
+        disabled: isBusy,
+        onSelect: () => void handleCopyRegistry(reg),
+      },
       {
         id: 'default',
         label: reg.is_default ? 'Unset global default' : 'Set as global default',
@@ -337,6 +539,7 @@
         onSelect: () => {
           rotatingRegId = rotatingRegId === reg.id ? null : reg.id;
           rotateRegSecret = '';
+          if (rotatingRegId === reg.id) clearRevealedRegistry(reg.id);
         },
       },
       {
@@ -353,7 +556,12 @@
 
   onMount(() => {
     void loadCredentials();
-    return () => activeController?.abort();
+    return () => {
+      activeController?.abort();
+      if (copyTimer) clearTimeout(copyTimer);
+      revealedSecrets = {};
+      revealedRegSecrets = {};
+    };
   });
 </script>
 
@@ -566,7 +774,16 @@
                   </span>
                 </td>
                 <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs" style="color: var(--muted);">
-                  •••••••• (v{cred.key_version})
+                  {#if revealedSecrets[cred.id] !== undefined}
+                    <span
+                      class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                      style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
+                    >
+                      Revealed (v{cred.key_version})
+                    </span>
+                  {:else}
+                    •••••••• (v{cred.key_version})
+                  {/if}
                 </td>
                 <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs">
                   {cred.projects_count}
@@ -596,13 +813,17 @@
                     {:else}
                       <button
                         type="button"
-                        class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
-                        onclick={() => {
-                          rotatingId = rotatingId === cred.id ? null : cred.id;
-                          rotateSecret = '';
-                        }}
+                        class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
+                        onclick={() => void handleToggleRevealCredential(cred)}
+                        disabled={Boolean(revealingCredIds[cred.id])}
                       >
-                        {rotatingId === cred.id ? 'Close' : 'Rotate'}
+                        {#if revealingCredIds[cred.id]}
+                          Revealing…
+                        {:else if revealedSecrets[cred.id] !== undefined}
+                          Hide
+                        {:else}
+                          Reveal
+                        {/if}
                       </button>
                       <ActionMenu
                         label={`Actions for credential ${cred.name}`}
@@ -613,6 +834,49 @@
                   </div>
                 </td>
               </tr>
+              {#if revealedSecrets[cred.id] !== undefined}
+                <tr>
+                  <td colspan="6" class="px-4 py-3" style="background-color: var(--bg);">
+                    <div class="space-y-1.5">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          readonly
+                          autocomplete="off"
+                          spellcheck="false"
+                          aria-label="Revealed token for {cred.name}"
+                          value={revealedSecrets[cred.id]}
+                          onclick={(e) => e.currentTarget.select()}
+                          class="flex-1 min-w-56 rounded-md border px-3 py-1.5 text-xs mono-tabular"
+                          style="background-color: var(--surface); color: var(--text);"
+                        />
+                        <button
+                          type="button"
+                          class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
+                          onclick={() =>
+                            void copySecretValue(
+                              `cred:${cred.id}`,
+                              revealedSecrets[cred.id],
+                              cred.name,
+                            )}
+                        >
+                          {copiedKey === `cred:${cred.id}` ? 'Copied' : 'Copy'}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
+                          onclick={() => clearRevealedCredential(cred.id)}
+                        >
+                          Hide
+                        </button>
+                      </div>
+                      <p class="text-[11px]" style="color: var(--muted);">
+                        Decrypted in memory · Recorded in audit log
+                      </p>
+                    </div>
+                  </td>
+                </tr>
+              {/if}
               {#if rotatingId === cred.id}
                 <tr>
                   <td colspan="6" class="px-4 py-3" style="background-color: var(--bg);">
@@ -859,7 +1123,16 @@
                     </span>
                   </td>
                   <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs" style="color: var(--muted);">
-                    •••••••• (v{reg.key_version})
+                    {#if revealedRegSecrets[reg.id] !== undefined}
+                      <span
+                        class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                        style="background-color: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);"
+                      >
+                        Revealed (v{reg.key_version})
+                      </span>
+                    {:else}
+                      •••••••• (v{reg.key_version})
+                    {/if}
                   </td>
                   <td class="py-3 px-4 whitespace-nowrap mono-tabular text-xs">
                     {reg.projects_count}
@@ -889,13 +1162,17 @@
                       {:else}
                         <button
                           type="button"
-                          class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium"
-                          onclick={() => {
-                            rotatingRegId = rotatingRegId === reg.id ? null : reg.id;
-                            rotateRegSecret = '';
-                          }}
+                          class="btn-secondary h-7 rounded-md px-2.5 text-xs font-medium disabled:opacity-60"
+                          onclick={() => void handleToggleRevealRegistry(reg)}
+                          disabled={Boolean(revealingRegIds[reg.id])}
                         >
-                          {rotatingRegId === reg.id ? 'Close' : 'Rotate'}
+                          {#if revealingRegIds[reg.id]}
+                            Revealing…
+                          {:else if revealedRegSecrets[reg.id] !== undefined}
+                            Hide
+                          {:else}
+                            Reveal
+                          {/if}
                         </button>
                         <ActionMenu
                           label={`Actions for registry ${reg.name}`}
@@ -906,6 +1183,49 @@
                     </div>
                   </td>
                 </tr>
+                {#if revealedRegSecrets[reg.id] !== undefined}
+                  <tr>
+                    <td colspan="6" class="px-4 py-3" style="background-color: var(--bg);">
+                      <div class="space-y-1.5">
+                        <div class="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            readonly
+                            autocomplete="off"
+                            spellcheck="false"
+                            aria-label="Revealed token for {reg.name}"
+                            value={revealedRegSecrets[reg.id]}
+                            onclick={(e) => e.currentTarget.select()}
+                            class="flex-1 min-w-56 rounded-md border px-3 py-1.5 text-xs mono-tabular"
+                            style="background-color: var(--surface); color: var(--text);"
+                          />
+                          <button
+                            type="button"
+                            class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
+                            onclick={() =>
+                              void copySecretValue(
+                                `reg:${reg.id}`,
+                                revealedRegSecrets[reg.id],
+                                reg.name,
+                              )}
+                          >
+                            {copiedKey === `reg:${reg.id}` ? 'Copied' : 'Copy'}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
+                            onclick={() => clearRevealedRegistry(reg.id)}
+                          >
+                            Hide
+                          </button>
+                        </div>
+                        <p class="text-[11px]" style="color: var(--muted);">
+                          Decrypted in memory · Recorded in audit log
+                        </p>
+                      </div>
+                    </td>
+                  </tr>
+                {/if}
                 {#if rotatingRegId === reg.id}
                   <tr>
                     <td colspan="6" class="px-4 py-3" style="background-color: var(--bg);">

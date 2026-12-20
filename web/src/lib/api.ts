@@ -591,6 +591,17 @@ export async function deleteCredential(id: string): Promise<{ deleted: boolean }
   });
 }
 
+export async function revealCredential(
+  id: string,
+): Promise<{ id: string; secret: string; key_version: number }> {
+  return apiFetch<{ id: string; secret: string; key_version: number }>(
+    `/api/v1/credentials/${encodeURIComponent(id)}/reveal`,
+    {
+      method: 'POST',
+    },
+  );
+}
+
 export interface RegistryCredentialView {
   id: string;
   name: string;
@@ -653,6 +664,17 @@ export async function deleteRegistryCredential(id: string): Promise<{ deleted: b
     `/api/v1/registry-credentials/${encodeURIComponent(id)}`,
     {
       method: 'DELETE',
+    },
+  );
+}
+
+export async function revealRegistryCredential(
+  id: string,
+): Promise<{ id: string; password_or_token: string; key_version: number }> {
+  return apiFetch<{ id: string; password_or_token: string; key_version: number }>(
+    `/api/v1/registry-credentials/${encodeURIComponent(id)}/reveal`,
+    {
+      method: 'POST',
     },
   );
 }

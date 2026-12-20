@@ -29,6 +29,20 @@ fn cli_json_req(method: Method, uri: &str, body: serde_json::Value) -> Request<B
     req
 }
 
+async fn fetch_json(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(PeerInfo::UnixCli { uid: 0 });
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let val = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, val)
+}
+
 #[tokio::test]
 async fn deploy_succeeds_then_failed_healthcheck_triggers_automatic_rollback_and_blocks_ssrf() {
     let dir = TempDir::new().unwrap();
@@ -1011,20 +1025,6 @@ async fn cancel_delete_and_clear_queued_deployments_stay_in_sync_with_jobs() {
         )
     }
 
-    async fn fetch_json(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
-        let mut req = Request::builder()
-            .method(Method::GET)
-            .uri(uri)
-            .body(Body::empty())
-            .unwrap();
-        req.extensions_mut().insert(PeerInfo::UnixCli { uid: 0 });
-        let resp = app.clone().oneshot(req).await.unwrap();
-        let status = resp.status();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let val = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-        (status, val)
-    }
-
     // 1. Cancel a queued deployment via /api/v1/deployments/{id}/cancel -> both deployment & job become cancelled.
     let (dep1, job1) = enqueue_dep(&app, "alpha").await;
     let cancel_resp = app
@@ -1167,4 +1167,251 @@ async fn cancel_delete_and_clear_queued_deployments_stay_in_sync_with_jobs() {
 
     shutdown.cancel();
     let _ = handle.await;
+}
+
+#[tokio::test]
+async fn credential_and_registry_reveal_requires_auth_disables_cache_and_audits_metadata_only() {
+    let dir = TempDir::new().unwrap();
+    let db = DbPools::connect(&dir.path().join("rustops.db"))
+        .await
+        .unwrap();
+    let agent = Arc::new(FakeAgentClient::new());
+    let events = Arc::new(EventBus::new());
+    let cipher = SecretsCipher::ephemeral();
+    let runner = JobRunner::new(db.clone(), agent.clone(), (*events).clone())
+        .with_cipher(cipher.clone())
+        .with_staging_root(dir.path().join("staging"));
+
+    let state = Arc::new(AppState {
+        db: db.clone(),
+        agent,
+        jobs: runner,
+        events,
+        config: ServerConfig::default(),
+        cipher,
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+    });
+    let app = build_router(state);
+
+    let git_secret_v1 = "ghp_reveal_test_initial_111";
+    let git_secret_v2 = "ghp_reveal_test_rotated_222";
+    let reg_secret_v1 = "dckr_pat_reveal_initial_333";
+    let reg_secret_v2 = "dckr_pat_reveal_rotated_444";
+
+    // Create Git credential & Registry credential (responses stay masked)
+    let cred_resp = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            "/api/v1/credentials",
+            json!({
+                "name": "Reveal GitHub",
+                "provider": "github",
+                "secret": git_secret_v1
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cred_resp.status(), StatusCode::CREATED);
+    let cred_body = String::from_utf8(
+        cred_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!cred_body.contains(git_secret_v1));
+    let cred_json: serde_json::Value = serde_json::from_str(&cred_body).unwrap();
+    let cred_id = cred_json["credential"]["id"].as_str().unwrap().to_owned();
+
+    let reg_resp = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            "/api/v1/registry-credentials",
+            json!({
+                "name": "Reveal Docker Hub",
+                "registry": "docker.io",
+                "username": "revealuser",
+                "password_or_token": reg_secret_v1
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), StatusCode::CREATED);
+    let reg_body = String::from_utf8(
+        reg_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!reg_body.contains(reg_secret_v1));
+    let reg_json: serde_json::Value = serde_json::from_str(&reg_body).unwrap();
+    let reg_id = reg_json["registry_credential"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Unauthenticated reveal requests -> 401
+    for path in [
+        format!("/api/v1/credentials/{cred_id}/reveal"),
+        format!("/api/v1/registry-credentials/{reg_id}/reveal"),
+    ] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(&path)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path={path}");
+    }
+
+    // Unknown IDs -> 404
+    for path in [
+        "/api/v1/credentials/nonexistent-id/reveal",
+        "/api/v1/registry-credentials/nonexistent-id/reveal",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(cli_json_req(Method::POST, path, json!({})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path={path}");
+    }
+
+    // Authenticated reveal returns no-store + exact initial secrets
+    let git_rev1 = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            &format!("/api/v1/credentials/{cred_id}/reveal"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(git_rev1.status(), StatusCode::OK);
+    assert_eq!(
+        git_rev1
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let git_rev1_json: serde_json::Value =
+        serde_json::from_slice(&git_rev1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(git_rev1_json["id"], cred_id);
+    assert_eq!(git_rev1_json["secret"], git_secret_v1);
+
+    let reg_rev1 = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            &format!("/api/v1/registry-credentials/{reg_id}/reveal"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reg_rev1.status(), StatusCode::OK);
+    assert_eq!(
+        reg_rev1
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let reg_rev1_json: serde_json::Value =
+        serde_json::from_slice(&reg_rev1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(reg_rev1_json["id"], reg_id);
+    assert_eq!(reg_rev1_json["password_or_token"], reg_secret_v1);
+
+    // Rotate both -> reveal returns rotated secrets; GET lists remain masked
+    let rot_git = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::PATCH,
+            &format!("/api/v1/credentials/{cred_id}"),
+            json!({ "secret": git_secret_v2 }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rot_git.status(), StatusCode::OK);
+
+    let rot_reg = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::PATCH,
+            &format!("/api/v1/registry-credentials/{reg_id}"),
+            json!({ "password_or_token": reg_secret_v2 }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rot_reg.status(), StatusCode::OK);
+
+    let (st_list_g, list_g) = fetch_json(&app, "/api/v1/credentials").await;
+    assert_eq!(st_list_g, StatusCode::OK);
+    assert!(!list_g.to_string().contains(git_secret_v2));
+
+    let (st_list_r, list_r) = fetch_json(&app, "/api/v1/registry-credentials").await;
+    assert_eq!(st_list_r, StatusCode::OK);
+    assert!(!list_r.to_string().contains(reg_secret_v2));
+
+    let git_rev2 = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            &format!("/api/v1/credentials/{cred_id}/reveal"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(git_rev2.status(), StatusCode::OK);
+    let git_rev2_json: serde_json::Value =
+        serde_json::from_slice(&git_rev2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(git_rev2_json["secret"], git_secret_v2);
+
+    let reg_rev2 = app
+        .clone()
+        .oneshot(cli_json_req(
+            Method::POST,
+            &format!("/api/v1/registry-credentials/{reg_id}/reveal"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reg_rev2.status(), StatusCode::OK);
+    let reg_rev2_json: serde_json::Value =
+        serde_json::from_slice(&reg_rev2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(reg_rev2_json["password_or_token"], reg_secret_v2);
+
+    // Audit records exist for both reveal actions and contain NO plaintext secrets
+    let (st_audit, audit_json) = fetch_json(&app, "/api/v1/audit").await;
+    assert_eq!(st_audit, StatusCode::OK);
+    let audit_str = audit_json.to_string();
+    for secret in [git_secret_v1, git_secret_v2, reg_secret_v1, reg_secret_v2] {
+        assert!(
+            !audit_str.contains(secret),
+            "plaintext secret leaked into audit log"
+        );
+    }
+    let actions: Vec<&str> = audit_json["entries"]
+        .as_array()
+        .expect("audit entries array")
+        .iter()
+        .filter_map(|e| e["action"].as_str())
+        .collect();
+    assert!(
+        actions.contains(&"credential.reveal"),
+        "missing credential.reveal in {actions:?}"
+    );
+    assert!(
+        actions.contains(&"registry_credential.reveal"),
+        "missing registry_credential.reveal in {actions:?}"
+    );
 }
