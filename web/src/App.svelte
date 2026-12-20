@@ -579,7 +579,7 @@
             <div class="min-w-0">
               <div class="text-sm font-semibold leading-tight truncate">RustOps</div>
               <div class="text-[11px] mono-tabular" style="color: var(--muted);">
-                v{updateInfo?.current_version ?? '2.5.1'}
+                v{updateInfo?.current_version ?? '2.5.2'}
               </div>
             </div>
           </div>

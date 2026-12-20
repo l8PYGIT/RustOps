@@ -605,15 +605,14 @@ pub async fn reveal_registry_credential(
             ApiError::not_found(&request_id, format!("registry credential '{id}' not found"))
         })?;
 
-    let Some(auth) =
-        RegistryCredentialRepo::decrypt_by_id(&state.db.reader, &state.cipher, &id)
-            .await
-            .map_err(|err| {
-                ApiError::internal(
-                    &request_id,
-                    format!("failed decrypting registry credential: {err}"),
-                )
-            })?
+    let Some(auth) = RegistryCredentialRepo::decrypt_by_id(&state.db.reader, &state.cipher, &id)
+        .await
+        .map_err(|err| {
+            ApiError::internal(
+                &request_id,
+                format!("failed decrypting registry credential: {err}"),
+            )
+        })?
     else {
         return Err(ApiError::not_found(
             &request_id,

@@ -2,6 +2,16 @@
 
 All notable changes to RustOps are documented in this file.
 
+## [2.5.2] - 2026-12-20 — Credential Token Reveal, Optimizer Safety Warnings & Retention Guards
+
+### Added
+- **Audited Credential & Registry Token Reveal (`Credentials.svelte`, `api/credentials.rs`, `api/mod.rs`, `web/src/lib/api.ts`):** Added CSRF-protected `POST /api/v1/credentials/{id}/reveal` and `POST /api/v1/registry-credentials/{id}/reveal` endpoints (`Cache-Control: no-store`, metadata-only `credential.reveal` and `registry_credential.reveal` audit entries without logging secret values) and an inline `Reveal`/`Hide` sub-row plus `Copy token` action in `Credentials & Registries` while keeping list/create/update responses masked by default.
+- **Explicit Risk Badges & Inline Warnings (`Overview.svelte`):** Added `Safe`, `Logs`, and `Caution` badges to System Optimizer toggles, immediate warning callouts when `Remove unused Docker images` (digest-pinned rollback/base image re-pull risk) or `Trim Journal logs` is checked, and explicit `/swapfile` disable/resize warnings before confirmation.
+
+### Fixed
+- **Preserve Previous Live Release on Retention (`deploy/mod.rs`):** Captures the previous `current` symlink target inside `releases/` before swapping symlinks and passes it into `prune_old_releases`, preventing rollback targets from being evicted after multiple consecutive failed deploys.
+- **Staging Cleanup Release-ID Guard (`jobs/mod.rs`):** Restricts `cleanup_orphaned_staging_dirs` to generated `rel-<8..20 lower-hex>` directories so manual `working_dir` folders under `/var/lib/rustops/staging` can never be deleted on startup.
+
 ## [2.5.1] - 2026-12-19 — Safe Disk Hygiene, Release Retention & UI Form Fixes
 
 ### Added
